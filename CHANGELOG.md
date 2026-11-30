@@ -16,8 +16,9 @@ Works with **SbAe9-SBC v0.24.0** and **SbAe9-AudioMon v0.5.0**.
   off. They now go off first, also before a suspend and between two resume
   attempts. Found, diagnosed and first fixed by
   [craciunoiuc](https://github.com/craciunoiuc) on his AE-7. Confirmed on an
-  AE-9 (Tsi381 bridge); on the AE-7 and on ASMedia-bridged cards the shutdown
-  fix is not yet confirmed. After the update the first reboot can still show
+  AE-9 (Tsi381 bridge) by a recorded shutdown; craciunoiuc reports the warning
+  gone on his AE-7 (ASMedia bridge). Not yet checked on an ASMedia AE-9 or a
+  Tsi381 AE-7. After the update the first reboot can still show
   the warning (the old module is the one shutting down).
 - **A reboot stops every stream that still runs** (optical out, optical in,
   What U Hear, the rear RCA input), not only the main playback and the mic.

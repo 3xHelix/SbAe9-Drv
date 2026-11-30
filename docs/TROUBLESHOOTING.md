@@ -140,8 +140,9 @@ reported so far. To boot:
 older; `creative_ae9_irq_handler` under `handlers:`, then
 `Disabling IRQ #N`). A kernel warning, not a panic: the driver stopped
 answering the card's interrupts before switching them off. Fixed in 0.13.1
-(confirmed on an AE-9 with a Tsi381 bridge; not yet confirmed on an AE-7 or
-an ASMedia-bridged card, so tell us if you still see it).
+(confirmed on an AE-9 with a Tsi381 bridge by a recorded shutdown; reported
+gone on an AE-7 with an ASMedia bridge; not yet checked on an ASMedia AE-9 or
+a Tsi381 AE-7, so tell us if you still see it).
 After an update, the first reboot can still show it (the old module is the
 one shutting down).
 
