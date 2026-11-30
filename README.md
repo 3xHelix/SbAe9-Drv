@@ -9,9 +9,15 @@ this one does, by doing what Creative's Windows driver does, step by step.
 Since v0.13.0 it also runs the **Sound Blaster AE-7**, experimental and
 opt-in.
 
-**Latest: v0.13.0** (2026-11-25) · [Changelog](CHANGELOG.md) ·
+**Latest: v0.13.1** (2026-11-30) · [Changelog](CHANGELOG.md) ·
 [Releases](https://github.com/3xHelix/SbAe9-Drv/releases) ·
-Pre-releases, tested on two AE-9s and one AE-7.
+Pre-releases, tested on two AE-9s and three AE-7s; 0.13.1's own
+card test ran on one AE-9 (Tsi381 bridge).
+
+**v0.13.1 is a fix release:** no more interrupt storm ("nobody cared") at
+reboot and power-off, custom headphone profiles on an AE-7-only PC, and bug
+reports that mask what identifies you. What changed, and what isn't
+confirmed yet, is in the [changelog](CHANGELOG.md).
 
 ## New in v0.13.0: Sound Blaster AE-7 (experimental)
 
@@ -116,7 +122,7 @@ Creative stops at DSD64 too. Those files still play, as PCM.
 - **[SbAe9-AudioMon](https://github.com/3xHelix/SbAe9-AudioMon)**: level
   meters for every AE-9 input and output, with a debug log.
 
-Driver v0.13.0 works with **SbAe9-SBC v0.24.0** and
+Driver v0.13.1 works with **SbAe9-SBC v0.24.0** and
 **SbAe9-AudioMon v0.5.0**. Older app versions still
 work on the AE-9, with fewer controls. Earlier pairings are in the
 [changelog](CHANGELOG.md).
@@ -132,8 +138,9 @@ work on the AE-9, with fewer controls. Earlier pairings are in the
   packages on Ubuntu 24.04 to 26.10, Debian 13, openSUSE and AlmaLinux 10
   (kernels 6.8 to 7.3). No `iommu=pt` needed.
 - **Sound Blaster AE-7** (experimental, opt-in): PCI `1102:0010`, subsystem
-  `0x0081`. Tested on one card (ASMedia bridge) on Linux Mint 22 with a
-  XanMod 7.3 kernel. See [docs/AE7.md](docs/AE7.md).
+  `0x0081`. Tested on two cards: one with the ASMedia bridge (Linux Mint 22,
+  XanMod 7.3 kernel) and one with the Tsi381 bridge (Fedora 45, kernel 7.4;
+  headphones, DSP mode and Direct Mode so far). See [docs/AE7.md](docs/AE7.md).
 
 To see which bridge your card has:
 
@@ -186,7 +193,7 @@ Download `creative-ae9-dkms_<version>-1_all.deb` from the
 [latest release](https://github.com/3xHelix/SbAe9-Drv/releases), then:
 
 ```sh
-sudo apt install ./creative-ae9-dkms_0.13.0-1_all.deb innoextract
+sudo apt install ./creative-ae9-dkms_0.13.1-1_all.deb innoextract
 ```
 
 Secure Boot: `sudo mokutil --import /var/lib/dkms/mok.pub` once, then
@@ -267,8 +274,8 @@ Clarity, optical, low latency): **[docs/USING.md](docs/USING.md)**.
   PSU off (or unplug) for 15-30 s. A warm reboot isn't enough.
 - **Report it:** `ae9-full-dump --report` saves a read-only report
   (in `~/ae9-dumps/`) and one `.tar.gz` of it to attach to
-  an [issue](https://github.com/3xHelix/SbAe9-Drv/issues). Stop the audio
-  first.
+  an [issue](https://github.com/3xHelix/SbAe9-Drv/issues). It can run while
+  audio plays.
 
 Known issues and more help: **[docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md)**.
 
@@ -312,6 +319,16 @@ This driver stands on other people's work:
   played.
 - **arkhodakov**: the head unit's start-up race (PR #3) and the source
   install's early load.
+- **[mstreurman](https://github.com/mstreurman)**: testing and reports on a
+  Tsi381-bridge AE-7, and a headphone profile measured with an ear cup
+  against a microphone.
+- **HandsomeHans**: help decoding the boot tables, and the report behind the
+  source install's command-line tools.
+- **[craciunoiuc](https://github.com/craciunoiuc)**
+  ([sound-blaster-ae7-linux](https://github.com/craciunoiuc/sound-blaster-ae7-linux)):
+  the shutdown interrupt storm, found and diagnosed on his AE-7 with the fix
+  this driver's is built on, the source install's firmware extractors, and
+  the softdep that switches the hand-over's fallback off.
 
 Everything Windows-side (timings, verb order, the head unit protocol) comes
 from our own VFIO captures of Creative's Windows driver; none of its code is

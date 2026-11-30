@@ -72,15 +72,20 @@ BIN=/usr/local/bin
 # the Sound Blaster AE-7's opt-in pair (experimental), where ae9-ae7-enable
 # in /usr/local/bin finds it (the packages: /usr/share/creative-ae9/ae7)
 AE7SHARE=/usr/local/share/creative-ae9/ae7
+# the firmware extractors, where ae9-get-firmware in /usr/local/bin finds them
+EXTRACTORS=(extract_firmware.py extract_overlay.py extract_hpeq.py)
+SHARE=/usr/local/share/creative-ae9
 tools_install() {
 	local t
 	for t in "${TOOLS[@]}"; do install -Dm755 "$SRC/scripts/$t" "$BIN/${t%.sh}"; done
+	for t in "${EXTRACTORS[@]}"; do install -Dm644 "$SRC/$t" "$SHARE/$t"; done
 	install -Dm644 "$SRC/config/ae7/00-ae7-override.rules" "$AE7SHARE/00-ae7-override.rules"
 	install -Dm644 "$SRC/config/ae7/ae7-override.conf" "$AE7SHARE/ae7-override.conf"
 }
 tools_remove() {
 	local t
 	for t in "${TOOLS[@]}"; do rm -f "$BIN/${t%.sh}"; done
+	for t in "${EXTRACTORS[@]}"; do rm -f "$SHARE/$t"; done
 	rm -f /usr/local/share/creative-ae9/ae7/00-ae7-override.rules /usr/local/share/creative-ae9/ae7/ae7-override.conf
 	rmdir /usr/local/share/creative-ae9/ae7 /usr/local/share/creative-ae9 2>/dev/null || true
 }

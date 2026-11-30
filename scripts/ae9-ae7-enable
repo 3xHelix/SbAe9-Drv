@@ -157,6 +157,28 @@ ae7_cards() {
 	done
 	return 0
 }
+# one AE-7's sound card, found by its PCI device: the ALSA id is AE7, or
+# AE7_1 for a second one, or what the user set
+card_words() {
+	local d=$ROOT/sys/bus/pci/devices/$1 f drv=""
+	[ -L "$d/driver" ] && drv=$(basename "$(readlink "$d/driver")")
+	for f in "$d"/sound/card*/id; do
+		[ -r "$f" ] || continue
+		if [ "$drv" = "$MOD" ]; then echo "registered (ALSA id $(cat "$f"))"
+		else echo "registered by another driver (ALSA id $(cat "$f"))"; fi
+		return 0
+	done
+	echo "not registered by this driver"
+}
+has_ae9() {	# an AE-9 in the PC?
+	local d
+	for d in "$ROOT"/sys/bus/pci/devices/*; do
+		[ -r "$d/subsystem_device" ] || continue
+		if [ "$(cat "$d/vendor")" = 0x1102 ] && [ "$(cat "$d/device")" = 0x0010 ] &&
+		   [ "$(cat "$d/subsystem_device")" = 0x0071 ]; then return 0; fi
+	done
+	return 1
+}
 # any PCI device to be seen? (not in a container or chroot without /sys:
 # there an AE-7 can't be ruled out)
 pci_visible() {
@@ -293,6 +315,104 @@ early_load() {
 	return 0
 }
 
+# The modprobe side of the hand-over (the "install snd_hda_intel" line of
+# ae7-override.conf, ae7-park.conf or the AE-9's ae9-override.conf): does
+# modprobe really run it? A softdep on snd_hda_intel beats any install line
+# (modprobe.d(5)), and then only the udev rule keeps the card from
+# snd_hda_intel, a race it can lose (reported by craciunoiuc, 0.13.0). Asked
+# of modprobe itself (a dry run); "starts with install" isn't enough: the
+# line must be one that marks this card. hook_state <subsystem>: "ok",
+# "softdep", "other" (another install line runs), "none", "builtin" or
+# "unknown" (modprobe can't say).
+modprobe_dry() {
+	local d a=()
+	if [ -n "$ROOT" ]; then	# tests: the fake root's configuration only
+		for d in etc run usr/local/lib usr/lib lib; do
+			if [ -d "$ROOT/$d/modprobe.d" ]; then a+=(-C "$ROOT/$d/modprobe.d"); fi
+		done
+		[ "${#a[@]}" -gt 0 ] || a=(-C /dev/null)
+	fi
+	PATH=$PATH:/usr/sbin:/sbin modprobe ${a[@]+"${a[@]}"} --show-depends snd_hda_intel 2>/dev/null
+}
+softdep_lines() {	# "<file>: <line>" of each softdep on snd_hda_intel
+	local d f
+	for d in etc run usr/local/lib usr/lib lib; do
+		[ ! -L "$ROOT/$d" ] || continue	# /lib -> usr/lib: once
+		for f in "$ROOT/$d"/modprobe.d/*.conf; do
+			[ -r "$f" ] || continue
+			sed -nE 's|^[[:space:]]*(softdep[[:space:]]+snd[-_]hda[-_]intel([[:space:]].*)?)$|\1|p' "$f" |
+				while read -r l; do echo "${f#"$ROOT"}: $l"; done
+		done
+	done
+	return 0
+}
+hook_state() {
+	local last
+	last=$(modprobe_dry | tail -n 1) || last=""
+	# the running kernel's modules gone (a kernel update, not rebooted yet):
+	# modprobe can't resolve a softdep's module and leaves the softdep out,
+	# so its answer isn't the next boot's
+	if [ ! -e "/lib/modules/$(uname -r)/modules.dep" ] && [ -n "$(softdep_lines)" ]; then
+		echo softdep
+		return 0
+	fi
+	case $last in
+	"install "*"$1"*"$MOD"*) echo ok ;;
+	"install "*) if [ -n "$(softdep_lines)" ]; then echo softdep; else echo other; fi ;;
+	"insmod "*) if [ -n "$(softdep_lines)" ]; then echo softdep; else echo none; fi ;;
+	"builtin "*) echo builtin ;;
+	*) echo unknown ;;
+	esac
+}
+hook_words() {	# why the hook doesn't run, for <state>
+	case $1 in
+	softdep) echo "a softdep line on snd_hda_intel switches it off" ;;
+	other) echo "another \"install snd_hda_intel\" line runs instead" ;;
+	none) echo "modprobe doesn't run an install line for snd_hda_intel" ;;
+	builtin) echo "snd_hda_intel is built into this kernel" ;;
+	esac
+}
+# after "on" or a park: say so when the fallback doesn't work
+hook_warn() {
+	local st l
+	st=$(hook_state 0x0081)
+	case $st in ok|unknown) return 0 ;; esac
+	{
+		echo "warning: the hand-over's modprobe fallback doesn't work here: $(hook_words "$st")."
+		softdep_lines | while read -r l; do echo "  $l"; done
+		echo "Only the udev rule keeps the AE-7 from snd_hda_intel now. It can lose that race, and"
+		echo "snd_hda_intel hangs the PC at boot on an AE-7 with an ASMedia bridge. See"
+		echo "\"A softdep on snd_hda_intel\" in docs/AE7.md before you reboot."
+	} >&2
+	return 0
+}
+
+# What other AE-7 fixes leave behind (docs/AE7.md, "Coming from another AE-7
+# fix"), one "<path>: <what it does>" per line. Only reported.
+other_fixes() {
+	local f h
+	f=/etc/modprobe.d/ae7-vfio.conf
+	if [ -e "$ROOT$f" ]; then echo "$f: gives the AE-7 to vfio-pci, and can hold a softdep on snd_hda_intel"; fi
+	for f in "$ROOT"/var/lib/dkms/ae7-hda "$ROOT"/usr/src/ae7-hda-*; do
+		if [ -d "$f" ]; then echo "${f#"$ROOT"}: ae7-hda, patched in-tree modules (a fallback for the AE-7)"; fi
+	done
+	h=${HOME:-}
+	if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ]; then
+		h=$(getent passwd "$SUDO_USER" | cut -d: -f6) || h=${HOME:-}
+	fi
+	for f in "$ROOT${h:-/root}"/.config/wireplumber/wireplumber.conf.d/*.conf \
+		 "$ROOT"/etc/wireplumber/wireplumber.conf.d/*.conf \
+		 "$ROOT"/usr/share/wireplumber/wireplumber.conf.d/*.conf; do
+		[ -r "$f" ] || continue
+		# awk reads to the end: a grep -q that stops early, under pipefail, read as no match
+		if awk '/^[[:space:]]*#/ {next} /disable-mixer-path/ {a = 1} tolower($0) ~ /0x0010/ {b = 1}
+			END {exit !(a && b)}' "$f"; then
+			echo "${f#"$ROOT"}: may take the desktop volume off the card's own (headphones off, then check)"
+		fi
+	done
+	return 0
+}
+
 state_of() {	# installed / not installed / differs from the packaged copy
 	local dst=$1 src=$2
 	if [ ! -e "$dst" ]; then echo "not installed"
@@ -334,7 +454,7 @@ bridge_words() {
 }
 
 do_status() {
-	local src="" cards kit mod el v pset prule f pci drv ovr ba bid bn plan
+	local src="" cards kit mod el v pset prule f pci drv ovr ba bid bn plan id hk oth mode
 	src=$(src_dir) || src=""
 	echo "AE-7 support (experimental):"
 	echo "  $(state_of "$ROOT$OPT_RULES" "${src:+$src/00-ae7-override.rules}"): $OPT_RULES"
@@ -369,9 +489,8 @@ do_status() {
 			*) if [ "$bid" = - ]; then echo "    bridge: can't be read"
 			   else echo "    bridge: $ba, $bid (unknown): not known to work with the in-tree driver"; fi ;;
 			esac
+			echo "    card: $(card_words "$pci")"
 		done <<< "$cards"
-		if [ -e "$ROOT/proc/asound/AE7" ]; then echo "  card: registered (ALSA id AE7)"
-		else echo "  card: not registered by this driver (no /proc/asound/AE7)"; fi
 	fi
 	plan=$(off_plan)
 	case $plan in
@@ -381,6 +500,36 @@ do_status() {
 	stock) echo "  off here (--disable): the in-tree driver takes the AE-7 (Tsi381 bridge)" ;;
 	none) echo "  off here (--disable): nothing to do (no AE-7 found, no opt-in files; park files stay as they are)" ;;
 	esac
+	# whose fallback: the AE-7's when it's on or parked, else the AE-9's
+	id=""
+	mode=0	# 1: on or parked (also half of it), so the AE-7 needs the fallback
+	for f in "$OPT_RULES" "$OPT_CONF" "$PARK_RULES" "$PARK_CONF"; do
+		if [ -e "$ROOT$f" ]; then mode=1; fi
+	done
+	if [ "$mode" = 1 ]; then id=0x0081
+	elif has_ae9; then id=0x0071
+	elif [ -n "$cards" ]; then	# off: the AE-7 is left to snd_hda_intel on purpose
+		echo "  hand-over fallback (modprobe): not used (the AE-7 support is off)"
+		if [ -n "$(softdep_lines)" ]; then
+			echo "    it wouldn't work with the support on or the AE-7 parked: $(hook_words softdep):"
+			softdep_lines | while read -r f; do echo "    $f"; done
+		fi
+	fi
+	if [ -n "$id" ]; then
+		hk=$(hook_state "$id")
+		case $hk in
+		ok) echo "  hand-over fallback (modprobe): works" ;;
+		unknown) echo "  hand-over fallback (modprobe): can't be checked here" ;;
+		*)
+			echo "  hand-over fallback (modprobe): NOT WORKING: $(hook_words "$hk"); only the udev rule is left"
+			softdep_lines | while read -r f; do echo "    $f"; done ;;
+		esac
+	fi
+	oth=$(other_fixes)
+	if [ -n "$oth" ] && { [ "$mode" = 1 ] || [ -n "$cards" ]; }; then
+		echo "  from another AE-7 fix (docs/AE7.md has what to do, and in which order):"
+		while read -r f; do echo "    $f"; done <<< "$oth"
+	fi
 	[ -n "$cards" ] || return 0	# the rest only matters with an AE-7
 	pset=/usr/share/alsa-card-profile/mixer/profile-sets/creative-ae7.conf
 	prule=""
@@ -484,6 +633,10 @@ MSG
 	if [ -n "$(kit_module)" ]; then
 		echo "note: a hand-installed module (a test kit's?) loads instead of the packaged one: $ME --status" >&2
 	fi
+	if [ -n "$(other_fixes)" ]; then
+		echo "note: files from another AE-7 fix are still here: $ME --status, and docs/AE7.md (\"Coming from another AE-7 fix\")" >&2
+	fi
+	hook_warn
 	echo "AE-7 support is on from the next boot: reboot now. Then check with: $ME --status"
 	echo "(Off again: sudo $ME --disable)"
 }
@@ -570,6 +723,7 @@ do_disable() {
 		elif [ "$CHANGED" -gt 0 ]; then echo "The AE-7 is parked from the next boot: no driver takes it."
 		else echo "AE-7 support is already off, and the AE-7 stays parked: no driver takes it."; fi
 		unpark_hint
+		hook_warn
 		;;
 	stock)
 		if [ -z "$cards" ]; then

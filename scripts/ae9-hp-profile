@@ -11,7 +11,8 @@ publishes for thousands of headphones (https://github.com/jaakkopasanen/AutoEq,
 MIT licence; the measurements are by oratory1990, crinacle, Rtings and others),
 and installs it into one of the four custom slots of the driver's
 "Headphone Profile" control (driver 0.12.2 or later), where it shows under
-its own name, in SbAe9-SBC too.
+its own name, in SbAe9-SBC too. The Sound Blaster AE-7 (experimental) takes
+them the same way (use -c AE7 in the amixer line below).
 
   sudo ae9-hp-profile add "Beyerdynamic DT 990 Pro" DT990
         all in one: fetch AutoEQ's correction, make the filter, install it
@@ -423,7 +424,7 @@ def install(path, key, name=None):
     slots[n] = (key, name)
     write_slots(slots)
     print(f'{dst}: installed as "{name}" (custom slot {n + 1}). Pick it in SbAe9-SBC or with\n'
-          f"  amixer -c AE9 cset name='Headphone Profile' '{name}'\n"
+          f"  amixer -c {card_id()} cset name='Headphone Profile' '{name}'\n"
           '(if it was already picked, the new file loads by itself once nothing plays)')
     if atomic():
         try:
@@ -473,17 +474,16 @@ def add(model, key, name=None):
         install(binp, key, name or model)
 
 
-def ae7_only():
-    """A Sound Blaster AE-7 (experimental) and no AE-9: custom profiles are
-    made and tested for the AE-9 only."""
-    return (not os.path.exists('/proc/asound/AE9')
-            and os.path.exists('/proc/asound/AE7'))
+def card_id():
+    """The ALSA id to name in hints: AE9, or AE7 on a PC with only the
+    Sound Blaster AE-7 (custom profiles work there too, tested on a Tsi381
+    card)."""
+    if not os.path.exists('/proc/asound/AE9') and os.path.exists('/proc/asound/AE7'):
+        return 'AE7'
+    return 'AE9'
 
 
 def main(a):
-    if a[:1] in (['add'], ['install']) and ae7_only():
-        sys.exit("ae9-hp-profile: installing a profile is for the AE-9 only; this "
-                 "PC's card is a Sound Blaster AE-7 (experimental)")
     if len(a) >= 2 and a[0] == 'fetch':
         fetch(a[1], a[2] if len(a) > 2 else None)
     elif len(a) == 3 and a[0] == 'make':

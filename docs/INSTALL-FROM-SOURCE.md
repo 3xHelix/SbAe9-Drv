@@ -56,6 +56,8 @@ version). It also:
 - puts the command-line tools (`ae9-reload`, `ae9-hp-profile`,
   `ae9-full-dump`, `ae9-get-firmware`, `ae9-ae7-enable` and the others the packages install) in
   `/usr/local/bin`; SbAe9-SBC's "Make custom profile…" needs `ae9-hp-profile`;
+- puts the firmware extractors `ae9-get-firmware` uses in
+  `/usr/local/share/creative-ae9/` (since 0.13.1);
 - installs `/etc/modules-load.d/creative-ae9.conf` (since 0.12.10), so the
   driver loads early at boot as with the packages (an existing file is left
   alone).

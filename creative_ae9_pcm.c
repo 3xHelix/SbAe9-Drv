@@ -247,6 +247,32 @@ void creative_ae9_dma_quiesce(struct creative_chip *chip)
 }
 
 /*
+ * Stop every stream descriptor that runs, its interrupts too, and wait for
+ * each. Returns which: bit n = stream descriptor n. An all-ones control
+ * register is a card off the bus or a bad read: nothing to write back.
+ */
+unsigned int creative_ae9_sd_stop_running(struct creative_chip *chip, const char *why)
+{
+	unsigned int n, i, stopped = 0;
+	u32 ctl;
+
+	n = ae9_sd_count(creative_hda_readw(chip, AZX_REG_GCAP));
+	for (i = 0; i < n; i++) {
+		unsigned int base = 0x80 + i * 0x20;
+
+		ctl = creative_hda_readl(chip, base + AZX_REG_SD_CTL);
+		if (ctl == ~0U || !(ctl & SD_CTL_DMA_START))
+			continue;
+		/* RUN, IOCE, FEIE, DEIE off */
+		creative_hda_writel(chip, base + AZX_REG_SD_CTL,
+				    ctl & SD_CTL_WMASK & ~(SD_CTL_DMA_START | 0x1c));
+		ae9_sd_wait_stopped(chip, base, why);
+		stopped |= BIT(i);
+	}
+	return stopped;
+}
+
+/*
  * Before a secondary bus reset (core.c, the bring-up): the Tsi381 manual
  * (10.1.2) wants no request pending when the reset bit is set, and a
  * running DMA engine keeps making them. So every stream descriptor that
@@ -260,24 +286,11 @@ void creative_ae9_dma_quiesce(struct creative_chip *chip)
 unsigned int creative_ae9_dma_stop_all(struct creative_chip *chip)
 {
 	u32 gctl = creative_hda_readl(chip, AZX_REG_GCTL);
-	unsigned int n, i, t, stopped = 0;
-	u32 ctl;
+	unsigned int t, stopped;
 
 	if (gctl == ~0U || !(gctl & AZX_GCTL_RESET))
 		return 0;
-	n = ae9_sd_count(creative_hda_readw(chip, AZX_REG_GCAP));
-	for (i = 0; i < n; i++) {
-		unsigned int base = 0x80 + i * 0x20;
-
-		ctl = creative_hda_readl(chip, base + AZX_REG_SD_CTL);
-		if (!(ctl & SD_CTL_DMA_START))
-			continue;
-		/* RUN, IOCE, FEIE, DEIE off */
-		creative_hda_writel(chip, base + AZX_REG_SD_CTL,
-				    ctl & SD_CTL_WMASK & ~(SD_CTL_DMA_START | 0x1c));
-		ae9_sd_wait_stopped(chip, base, "before the bus reset");
-		stopped |= BIT(i);
-	}
+	stopped = creative_ae9_sd_stop_running(chip, "before the bus reset");
 	if (creative_hda_readb(chip, AZX_REG_CORBCTL) & AZX_CORBCTL_RUN) {
 		creative_hda_writeb(chip, AZX_REG_CORBCTL, 0);
 		stopped |= BIT(16);

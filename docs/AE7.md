@@ -4,8 +4,9 @@ Since 0.13.0 the driver also runs the **Creative Sound Blaster AE-7** (PCI
 `1102:0010`, subsystem `1102:0081`). Back to the [README](../README.md).
 
 It's **experimental and opt-in**: the driver leaves an AE-7 alone until you
-turn it on. So far it has been tested on **one card**, by
-[s3boun3t](https://github.com/s3boun3t), through eleven rounds of test kits.
+turn it on. So far it has been tested on **two cards**: one by
+[s3boun3t](https://github.com/s3boun3t), through eleven rounds of test kits
+(ASMedia bridge), and one by Kyr (Tsi381 bridge).
 If you have an AE-7, reports are very welcome, good or bad
 ([issues](https://github.com/3xHelix/SbAe9-Drv/issues)).
 
@@ -21,6 +22,7 @@ an AE-7.
 - [Turning it on](#turning-it-on)
 - [Checking that it works](#checking-that-it-works)
 - [Coming from a test kit](#coming-from-a-test-kit)
+- [Coming from another AE-7 fix](#coming-from-another-ae-7-fix)
 - [Going back](#going-back)
 - [Reporting a problem](#reporting-a-problem)
 - [Known limits](#known-limits)
@@ -60,6 +62,10 @@ On the tester's card, in 0.13.0:
   off, or use **Direct Mode**, which skips the DSP: the ways Creative's
   software offers on the AE-7. The separate switch put the card in a state
   no Windows capture showed.
+- **Headphone profiles**, Creative's and your own made with
+  `ae9-hp-profile` (as on the AE-9; pick one with
+  `amixer -c AE7 cset name='Headphone Profile' '...'` or in SbAe9-SBC).
+  Tested on Kyr's card.
 - **CrystalVoice:** Voice Clarity, echo cancellation, noise reduction, mic
   Smart Volume, Mic EQ and Voice Morphing, with the AE-9's controls.
 - **Jack detection** for the Front, Rear, Headphone / Headset-out and
@@ -228,6 +234,35 @@ If you ran one of the AE-7 test kits:
 A kit's `ae7=2` to `ae7=5` left somewhere still works: 0.13.0 treats it as
 `ae7=1`, with one line in the kernel log.
 
+## Coming from another AE-7 fix
+
+Other projects make the kernel's own driver work on an ASMedia AE-7, for
+example [craciunoiuc/sound-blaster-ae7-linux](https://github.com/craciunoiuc/sound-blaster-ae7-linux)
+(the `ae7-hda` DKMS package). What they install stays when you add this
+driver. `ae9-ae7-enable --status` lists what it finds and changes none of
+it:
+
+- **A WirePlumber rule with `api.alsa.disable-mixer-path`**
+  (`51-ae7.conf`). It matches the AE-7 on this driver too, and may
+  disconnect the desktop's volume from the card's own. **Check this first,
+  headphones off your head and nothing playing:** run
+  `amixer -c AE7 cget name='Master Playback Volume'` before and after moving
+  the desktop slider. If the number doesn't follow, move the rule out of the
+  folder, run `systemctl --user restart wireplumber` and check again. Keep
+  the file: the other driver needs it if you go back.
+- **`/etc/modprobe.d/ae7-vfio.conf`.** It can give the card to `vfio-pci`,
+  and its `softdep snd_hda_intel` line switches off part of this driver's
+  hand-over ([below](#known-limits)).
+- **`ae7-hda`, the patched modules.** They don't disturb this driver, and
+  they catch the card if this driver doesn't get it. So sound alone doesn't
+  prove that this driver is running: `--status` names the driver.
+
+**On an ASMedia card, don't remove `ae7-hda` or `ae7-vfio.conf` until
+`--status` shows this driver on the AE-7**: they may be what keeps the
+unpatched `snd_hda_intel`, and its boot hang, away. Remove them with their
+own project's instructions, then run `--status` again **before** you reboot:
+the hand-over fallback must read `works`.
+
 ## Going back
 
 - **Turn the AE-7 support off:** `sudo ae9-ae7-enable --disable`, then
@@ -274,19 +309,28 @@ A kit's `ae7=2` to `ae7=5` left somewhere still works: 0.13.0 treats it as
 
 `ae9-full-dump --report` works on the AE-7 too: it saves a read-only report
 in `~/ae9-dumps/` and one `.tar.gz` of it to attach to an
-[issue](https://github.com/3xHelix/SbAe9-Drv/issues). Stop the audio first.
+[issue](https://github.com/3xHelix/SbAe9-Drv/issues). It reads everything
+while audio plays too, so take it while the problem is audible if you can.
 Put "AE-7" in the issue's title, and say what you did right before it went
 wrong, and whether a reload (`ae9-reload`) or a power-off fixed it. More in
 [TROUBLESHOOTING.md](TROUBLESHOOTING.md#reporting-a-problem).
 
 ## Known limits
 
-- **One Creative card per PC** is the supported setup in 0.13.0. An AE-9 and
+- **One Creative card per PC** is the supported setup in 0.13.x. An AE-9 and
   an AE-7 in the same PC haven't been tested together, and some of the
   driver's debug and global state is shared between cards; that's for a
   later release.
 - **The Rear jack and the C/Sub jack's center channel** haven't been
   confirmed by ear yet (the subwoofer channel has).
+- **A recording can freeze and loop the same short piece of sound** (one
+  ASMedia AE-7 so far, after minutes to hours, with or without load).
+  Closing and reopening the recording brings it back, for example
+  `pactl suspend-source <source> 1`, then the same with `0`. Booting with
+  `iommu=pt` seemed to make it rarer but didn't stop it, so it isn't a fix.
+  The cause is under investigation. Reported by
+  [craciunoiuc](https://github.com/craciunoiuc). If it happens to you,
+  `ae9-full-dump --report` while it's frozen helps.
 - **No Line-In mode** yet: the Line-in / Mic-in jack is a mic input.
 - **The volume jumps for a few seconds at login:** the login screen's own
   PipeWire sets the card's volume to its level, then your desktop restores
@@ -297,10 +341,12 @@ wrong, and whether a reload (`ae9-reload`) or a power-off fixed it. More in
   before the driver unmutes it.
 - **"Refused to change power state from D0 to D3hot"** at every suspend is
   harmless, as on the AE-9.
-- **Tested on:** one AE-7 (board revision 0x09, ASMedia ASM1083/1085 PCIe
-  bridge), Linux Mint 22 with a XanMod 7.3 kernel, WirePlumber 0.4.17, with
-  the IOMMU on and off. Other distributions, kernels and AE-7s with another
-  bridge haven't been tried yet.
+- **Tested on:** two AE-7s. s3boun3t's (board revision 0x09, ASMedia
+  ASM1083/1085 PCIe bridge): Linux Mint 22 with a XanMod 7.3 kernel,
+  WirePlumber 0.4.17, with the IOMMU on and off. Kyr's (board revision 0x06,
+  IDT/Tundra Tsi381 bridge): Fedora 45 with a 7.4 kernel (the COPR akmod),
+  WirePlumber 0.5.19; headphones, DSP mode with SBX, Direct Mode at 44.1
+  and 48 kHz so far (its speakers, mic and What U Hear not tried yet).
 - **Parking covers the start-up only.** A parked AE-7 that appears while
   the PC runs (plugged in or re-scanned, for example
   `echo 1 > /sys/bus/pci/rescan`, or in a Thunderbolt PCIe box) is taken by
@@ -311,6 +357,18 @@ wrong, and whether a reload (`ae9-reload`) or a power-off fixed it. More in
   one package with another (for example `dnf swap creative-ae9
   creative-ae9-dkms`) removes the old one, which turns the support off and
   parks an ASMedia AE-7. Run `sudo ae9-ae7-enable` again afterwards.
+- **A softdep on `snd_hda_intel`** (a line like
+  `softdep snd_hda_intel pre: vfio-pci` in `/etc/modprobe.d/`, common in
+  GPU-passthrough setups) switches off the `install snd_hda_intel` line that
+  the AE-7 support and the parking use as their fallback: modprobe ignores
+  it. Only the udev rule is left to keep the AE-7 from `snd_hda_intel`, and
+  it can lose that race at boot. `ae9-ae7-enable` warns, and `--status`
+  shows the line. If you don't need it, remove it and rebuild the initramfs.
+  If you need `vfio-pci` loaded early, load it from the initramfs instead
+  (your distribution's `vfio-pci` early-load setting), then check that
+  `--status` says the fallback `works`. Until then, on an ASMedia card,
+  `module_blacklist=snd_hda_intel` on the kernel's line is the full guard
+  (it also turns off the onboard and HDMI sound).
 - **Your own `install snd_hda_intel` line** in `/etc/modprobe.d/` runs only
   from a file whose name sorts before `ae7-park.conf` (for example
   `00-local.conf`); a later one is skipped while the AE-7 is parked. An

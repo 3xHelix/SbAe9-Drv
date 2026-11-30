@@ -136,6 +136,21 @@ reported so far. To boot:
    source parks it too
    ([AE7.md](AE7.md#the-asmedia-bridge-and-the-kernels-driver)).
 
+**`irq N: nobody cared` at reboot or power-off** (any card, 0.13.0 and
+older; `creative_ae9_irq_handler` under `handlers:`, then
+`Disabling IRQ #N`). A kernel warning, not a panic: the driver stopped
+answering the card's interrupts before switching them off. Fixed in 0.13.1
+(confirmed on an AE-9 with a Tsi381 bridge; not yet confirmed on an AE-7 or
+an ASMedia-bridged card, so tell us if you still see it).
+After an update, the first reboot can still show it (the old module is the
+one shutting down).
+
+**`snd_hda_intel` sometimes takes the card at boot, with a
+`softdep snd_hda_intel` line in `/etc/modprobe.d/`.** That line switches off
+this driver's modprobe fallback (AE-9 and AE-7). `ae9-ae7-enable --status`
+shows it, on an AE-9 too; what to do is in
+[AE7.md](AE7.md#known-limits).
+
 **The volume jumps for a few seconds at login** (any card): the login
 screen (LightDM, GDM, ...) runs its own PipeWire and WirePlumber, which set
 the card's hardware volume ("Master") to their own level; when your desktop
@@ -182,12 +197,21 @@ files to read in `~/ae9-dumps/ae9-report-<time>/` and one
 `ae9-report-<time>.tar.gz` of them to attach. Both work on an AE-7 too
 (0.13.0+).
 
-- Stop all audio first: while something plays it skips the chip readings,
-  which can freeze the audio during playback.
+- It reads everything while audio plays too (AE-9 and AE-7; 0.13.1+), so
+  take it while the problem is audible if you can. Tested while playing on
+  cards with a Tsi381 bridge, not yet with an ASMedia bridge;
+  `ALLOW_PLAYING_CHIPIO=0 ae9-full-dump` leaves those reads out while a
+  stream runs.
+- Two cards on the driver (an AE-9 and an AE-7): `--card AE7` (or `AE9`)
+  picks one; without it, the dump takes the card the driver's debugfs
+  reads.
 - Take one while the problem is happening (and one when it's fine, if you
   can) and attach them to your
   [issue](https://github.com/3xHelix/SbAe9-Drv/issues).
-- It only names the apps that are playing; look it over before posting.
+- It shows the apps that are playing, your sound devices and audio config
+  files with the lines in them that touch the card; home folders, Bluetooth
+  addresses, USB device names and disk or machine ids are masked (0.13.1+).
+  Look it over before posting.
 - Say what you did right before it went wrong, and whether a reload or a
   power-off fixed it.
 - Without `--report` (an older version), also include, if you can (each is
@@ -221,8 +245,11 @@ Two more tools for volunteers (read-only):
   back wrong on your card.
 
 Both refuse to run while audio plays unless you add `--playing`: reading the
-card's chip during playback can freeze the audio until a full power-off (PSU
-switch; a reboot isn't enough). Only add it if that's OK.
+card's chip in quick succession during playback froze the audio once until a
+full power-off (PSU switch; a reboot isn't enough), on a driver older than
+0.12.10. `ae9-full-dump` has read it while playing without trouble since, on
+two cards with a Tsi381 bridge (an AE-9 and an AE-7). Only add it if that's
+OK.
 
 For more detail in the kernel log:
 `echo 1 | sudo tee /sys/module/snd_hda_codec_creative_ae9/parameters/debug`
@@ -268,6 +295,8 @@ For more detail in the kernel log:
   every suspend: the PCI core asking the card (behind its bridge) to sleep,
   which it declines; harmless, a suspend cuts the card's power anyway and the
   driver brings it back up at resume. The AE-7 logs it too.
+- **AE-7: a recording freezes and loops the same short piece of sound** (one
+  card so far): close and reopen it; see [AE7.md](AE7.md#known-limits).
 - **AE-7: "waiting for the DAC to lock to its S/PDIF input"** at the start
   of a 44.1 or 88.2 kHz stream in Direct Mode is normal: at those rates the
   DAC takes a moment to lock before the driver unmutes it (within about

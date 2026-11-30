@@ -29,7 +29,9 @@
 # writes /etc/udev/rules.d/00-ae7-park.rules and /etc/modprobe.d/ae7-park.conf
 # (they stay: the card gets no driver). --stock hands it to the stock
 # drivers anyway (and removes park files left from before).
-# The firmware in /lib/firmware and this source tree are left alone.
+# The firmware in /lib/firmware, this source tree and the tools in
+# /usr/local/bin (with the extractors ae9-get-firmware needs) are left alone;
+# "scripts/dkms-install.sh --remove" takes those tools out.
 #
 # Usage: sudo ./restore-stock-audio.sh [--stock]
 

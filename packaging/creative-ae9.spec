@@ -6,7 +6,7 @@
 %global srcname SbAe9-Drv
 
 Name:           creative-ae9
-Version:        0.13.0
+Version:        0.13.1
 Release:        1%{?dist}
 Summary:        Creative Sound Blaster AE-9 driver: boot setup, firmware helper, tools
 License:        GPL-2.0-or-later
@@ -124,6 +124,11 @@ udevadm control --reload >/dev/null 2>&1 || :
 %{_datadir}/%{name}/
 
 %changelog
+* Mon Nov 30 2026 3xHelix <86426476+3xHelix@users.noreply.github.com> - 0.13.1-1
+- Driver 0.13.1: no interrupt storm at reboot and power-off; custom headphone
+  profiles on an AE-7-only PC; ae9-full-dump reads while audio plays and masks
+  private data; ae9-ae7-enable warns about a softdep on snd_hda_intel
+
 * Wed Nov 25 2026 3xHelix <86426476+3xHelix@users.noreply.github.com> - 0.13.0-1
 - Driver 0.13.0 "AE-7 experimental": Sound Blaster AE-7 support
   (experimental, opt-in: ae9-ae7-enable). With it on, the driver runs an

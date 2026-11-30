@@ -5742,6 +5742,9 @@ static void creative_ae9_win_shutdown(struct creative_chip *chip, const char *wh
 	writel((ctl & ~SD_CTL_DMA_START) & SD_CTL_WMASK, chip->hda_regs + 0x80 + AZX_REG_SD_CTL);
 	ctl = readl(chip->hda_regs + 0x100 + AZX_REG_SD_CTL);
 	writel((ctl & ~SD_CTL_DMA_START) & SD_CTL_WMASK, chip->hda_regs + 0x100 + AZX_REG_SD_CTL);
+	/* and any other that still runs (a reboot can find optical out or a
+	 * capture open): until 0.13.1 it ran through the whole power-down */
+	creative_ae9_sd_stop_running(chip, "at shutdown");
 
 	if (chip->corb_buf) {
 		/* the AFGs go to D3cold (705 p=4) only at power-off; Windows
@@ -5805,6 +5808,27 @@ static void creative_ae9_stop_works(struct creative_chip *chip)
 	ae9_cancel_timed_works(chip);
 }
 
+/*
+ * The card's interrupts off, then the IRQ handler's hands off. In this order:
+ * the line is a level-triggered INTx, and a handler that returns IRQ_NONE
+ * acknowledges nothing, so an answer landing with GIE still on (the
+ * power-down's last one before its long wait) held the line up until the
+ * kernel gave up on it ("irq 41: nobody cared" at every reboot, reported and
+ * diagnosed by craciunoiuc, 0.13.0). The commands after this don't need the
+ * interrupt: they poll the RIRB. chip->lock against the stream start's
+ * INTCTL read-modify-write; the read-back so the write has landed first.
+ */
+static void ae9_irq_hands_off(struct creative_chip *chip)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&chip->lock, flags);
+	creative_hda_writel(chip, AZX_REG_INTCTL, 0);
+	(void)creative_hda_readl(chip, AZX_REG_INTCTL);
+	chip->suspended = true;
+	spin_unlock_irqrestore(&chip->lock, flags);
+}
+
 /* Reboot / power-off: same as Windows shutting down. */
 static void creative_ae9_shutdown(struct pci_dev *pdev)
 {
@@ -5815,7 +5839,7 @@ static void creative_ae9_shutdown(struct pci_dev *pdev)
 	creative_ae9_set_unloading(chip);
 	creative_ae9_stop_works(chip);
 	creative_ae9_dsd_abort(chip, "reboot/power-off");	/* native DSD (pcm_dsd) off */
-	chip->suspended = true;		/* IRQ handler: hands off */
+	ae9_irq_hands_off(chip);
 	creative_ae9_win_shutdown(chip, "reboot/power-off");
 }
 
@@ -5894,8 +5918,7 @@ static int creative_ae9_suspend(struct device *dev)
 	cancel_delayed_work_sync(&chip->hp_work);
 	chip->dsp_active = false;
 	AE9_CALL(chip, quiesce, chip);
-	chip->suspended = true;
-	writel(0, chip->hda_regs + AZX_REG_INTCTL);
+	ae9_irq_hands_off(chip);
 	creative_ae9_corb_free(chip);
 	/* GPIO back to its cold power-on value (speakers mode leaves 0x103,
 	 * headphones 0x003); in case the card keeps it through the sleep */
@@ -5942,7 +5965,7 @@ static void creative_ae9_resume_work(struct work_struct *work)
 			 * missed its handshake; a bare second bring-up didn't */
 			cancel_delayed_work_sync(&chip->acm_work);
 			cancel_delayed_work_sync(&chip->hb_work);
-			chip->suspended = true;
+			ae9_irq_hands_off(chip);
 			creative_ae9_win_shutdown(chip, "resume retry");
 		}
 		msleep(AE9_RESUME_DELAY_MS);

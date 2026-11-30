@@ -26,10 +26,10 @@ SHA_OVERLAY=ecc0740bde7ead2be16526edb9d6089ca6413c672679ceeb33b0f13b712dfe1c
 SIZE_DESKTOP=655436
 SIZE_OVERLAY=432
 
-# The extractors: next to this script in a git checkout, or where the
-# creative-ae9 package puts them.
+# The extractors: next to this script in a git checkout, where the
+# creative-ae9 package puts them, or where dkms-install.sh puts them.
 HERE=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
-for d in "$HERE/.." "$HERE" /usr/share/creative-ae9; do
+for d in "$HERE/.." "$HERE" /usr/share/creative-ae9 /usr/local/share/creative-ae9; do
 	[ -f "$d/extract_firmware.py" ] && [ -f "$d/extract_overlay.py" ] && [ -f "$d/extract_hpeq.py" ] &&
 		{ EX=$(cd "$d" && pwd); break; }
 done
