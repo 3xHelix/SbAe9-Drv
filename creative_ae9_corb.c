@@ -167,10 +167,13 @@ int creative_ae9_corb_init(struct creative_chip *chip)
 
 	/* Step 4: INTCTL — CIE (bit 30), then GIE (bit 31) + CIE, as Windows
 	 * does. Stream interrupt enables (bits 0-29) are set per stream in
-	 * creative_ae9_stream_start.
+	 * creative_ae9_stream_start. GIE not before the handler is there (the
+	 * probe's bring-up, whose commands poll): the card's INTx line may be
+	 * shared, and nobody would answer it. creative_ae9_probe() sets it.
 	 */
 	creative_hda_writel(chip, AZX_REG_INTCTL, 0x40000000);
-	creative_hda_writel(chip, AZX_REG_INTCTL, 0xc0000000);
+	if (chip->irq_on)
+		creative_hda_writel(chip, AZX_REG_INTCTL, 0xc0000000);
 
 	/* Step 5: RINTCNT (0x5a) = 0xc0: response interrupt every 192
 	 * responses (CtxHda.sys tables and the live MMIO dump both use 0xc0).
@@ -253,7 +256,7 @@ int creative_ae9_corb_init(struct creative_chip *chip)
 	dev_info(chip->dev, "RIRBCTL=0x%02x (expected 0x%02x)\n",
 		 creative_hda_readb(chip, AZX_REG_RIRBCTL), 0x07);
 	dev_info(chip->dev, "INTCTL=0x%08x (expected 0x%08x)\n",
-		 creative_hda_readl(chip, AZX_REG_INTCTL), 0xc0000000);
+		 creative_hda_readl(chip, AZX_REG_INTCTL), chip->irq_on ? 0xc0000000 : 0x40000000);
 
 	dev_info(chip->dev, "CORB at DMA 0x%llx, RIRB at DMA 0x%llx\n",
 		 (unsigned long long)chip->corb_dma,
@@ -269,6 +272,9 @@ int creative_ae9_corb_init(struct creative_chip *chip)
 /* ------------------------------------------------------------------ */
 void creative_ae9_corb_free(struct creative_chip *chip)
 {
+	/* not under a verb that is being sent or waited for: it reads the
+	 * ring through corb_buf and rirb_buf, cleared below */
+	mutex_lock(&chip->corb_mutex);
 	/* Disable CORB DMA */
 	creative_hda_writeb(chip, AZX_REG_CORBCTL, 0);
 	/* Disable RIRB DMA */
@@ -294,6 +300,7 @@ void creative_ae9_corb_free(struct creative_chip *chip)
 	chip->corb_dma = 0;
 	chip->rirb_buf = NULL;
 	chip->rirb_dma = 0;
+	mutex_unlock(&chip->corb_mutex);
 }
 
 /* ------------------------------------------------------------------ */

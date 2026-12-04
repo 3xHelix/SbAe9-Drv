@@ -170,6 +170,8 @@ static void creative_ae7_defaults(struct creative_chip *chip)
 	chip->ae7.dac01 = chip->ae7.dac0a = chip->ae7.dac0b = chip->ae7.dac40 = -1;
 	chip->ae7.pin43 = chip->ae7.i2s_clk = chip->ae7.i2s_rate = chip->ae7.tx_ctl = -1;
 	chip->ae7.out_sent = chip->ae7.gain_sent = chip->ae7.filter_sent = -1;
+	chip->ae7.input = AE7_IN_MIC;			/* Windows' default */
+	chip->ae7.input_sent = -1;
 	chip->ae7.att_sent = -1;
 	chip->ae7.pins_state = -1;
 	memcpy(chip->ae7.lane_port, ae7_lane_win, sizeof(chip->ae7.lane_port));
@@ -341,6 +343,7 @@ static void creative_ae7_post_fw(struct creative_chip *chip)
 	 * switches start from here; a resume's bring-up too) */
 	chip->ae7.direct = false;
 	chip->ae7.path_rate = AE7_DSP_RATE;
+	WRITE_ONCE(chip->ae7.spdif_hold, false);	/* optical free again (kit 12) */
 	chip->ae7.spdif_reclock = false;
 	chip->ae7.path_ok = true;
 	chip->ae7.bound = false;
@@ -363,6 +366,9 @@ static void creative_ae7_post_fw(struct creative_chip *chip)
 	bad = creative_ae7_select(chip, out, false);
 	bad += creative_ae7_volume(chip, out);
 	chip->ae7.filter_sent = chip->ae7.filter;	/* every 48/07 carries it (dsp.c) */
+	/* the start-up wrote 30/28 = 0 (ae7_dsp_loaded()): Line-In, when it is
+	 * the mode, from the heartbeat (or a recording's open, first) */
+	chip->ae7.input_sent = AE7_IN_MIC;
 	/* the select wrote Low's trim (Windows' first); a saved gain other than
 	 * Low comes from the heartbeat, and the gate after it */
 	if (!bad && (chip->ae7.out_sent != 1 || chip->ae7.gain_sent == chip->ae7.gain))
@@ -550,6 +556,13 @@ static int ae7_direct_start(struct creative_chip *chip, const struct ae7_rate *r
 	chip->ae7.path_ok = false;
 	if (change)
 		chip->ae7.path_switches++;
+	/* the 44.1 kHz family goes through the S/PDIF transmitter: optical
+	 * out's converter 0x05 unbound before the transmitter is set up (kit
+	 * 12; ae7_spdif_hold_end() lets it go when the path changes) */
+	if (row->spdif && !chip->ae7.spdif_hold) {
+		WRITE_ONCE(chip->ae7.spdif_hold, true);
+		creative_ae9_spdif_out_refresh(chip);
+	}
 	creative_ae7_stream_unmute(chip);
 	creative_ae7_hold_off(chip);
 	s18 = creative_ae7_dsp_out_off(chip, &bad);
@@ -607,7 +620,7 @@ static int ae7_direct_start(struct creative_chip *chip, const struct ae7_rate *r
 }
 
 /*
- * Back to DSP mode (a 48 kHz stream's start with Direct Mode off, from its
+ * Back to DSP mode (a DSP-mode rate's start with Direct Mode off, from its
  * prepare): the DAC muted and confirmed first (else -EIO, nothing
  * switched), stream 0x14 off if it still runs (stage 0), Windows'
  * SetDirect(0) (creative_ae7_dsp_path()), ours: the 8051 idle, any host
@@ -742,9 +755,10 @@ static int ae7_lanes_rewalk(struct creative_chip *chip)
 
 /*
  * A playback start (the prepare, once per open, rate and format): Direct
- * Mode at level 4 when its switch is on, or for any rate but 48 kHz (the
- * open offered those only with the switch on: a stream opened so stays in
- * Direct Mode until it stops); else DSP mode, leaving Direct Mode first if
+ * Mode at level 4 when its switch is on, or for a rate DSP mode doesn't
+ * play (192/384 kHz: creative_ae7_dsp_rate(); the open offered those only
+ * with the switch on: a stream opened so stays in Direct Mode until it
+ * stops); else DSP mode, leaving Direct Mode first if
  * the card is in it. A start sent before on this open (a restart after a
  * Direct Mode switch, or new hw_params) is stopped first. -EINVAL: a rate
  * the level refuses (creative_ae7_rate_row()). A 6-channel stream (level 4,
@@ -754,11 +768,11 @@ static int ae7_lanes_rewalk(struct creative_chip *chip)
  */
 static int ae7_play_start(struct creative_chip *chip, const struct ae7_rate *row, u16 format)
 {
-	/* 6 channels: the link format's count (a DSP-mode stream: 48 kHz;
+	/* 6 channels: the link format's count (a DSP-mode stream: 44.1-96 kHz;
 	 * 384 kHz stereo is 4 channels at 192 kHz on the link) */
 	unsigned int ch = (format & 0xf) == 5 ? 6 : 2;
 	bool direct = ae9_ae7_mode >= AE7_MODE_DIRECT && ch == 2 &&
-		      (READ_ONCE(chip->ae7.direct_want) || row->rate != 48000);
+		      (READ_ONCE(chip->ae7.direct_want) || !creative_ae7_dsp_rate(row->rate, ae9_ae7_mode));
 	int err;
 
 	creative_ae7_play_stop(chip);
@@ -795,6 +809,22 @@ static int ae7_play_start(struct creative_chip *chip, const struct ae7_rate *row
 	return 0;
 }
 
+/*
+ * Optical out's hold (kit 12) ends once the card's path is no longer Direct
+ * Mode at 44.1/88.2 kHz (a start on another path or rate): converter 0x05
+ * may play again (pcm.c)
+ */
+static void ae7_spdif_hold_end(struct creative_chip *chip)
+{
+	/* (in Direct Mode a rate of 0 is unknown: a clock set-up that went
+	 * wrong; the hold stays until a start confirms another rate) */
+	if (!chip->ae7.spdif_hold || (chip->ae7.direct &&
+	    (!chip->ae7.path_rate || chip->ae7.path_rate == 44100 || chip->ae7.path_rate == 88200)))
+		return;
+	WRITE_ONCE(chip->ae7.spdif_hold, false);
+	creative_ae9_spdif_out_refresh(chip);
+}
+
 int creative_ae7_play_start(struct creative_chip *chip, unsigned int rate, u16 format)
 {
 	const struct ae7_rate *row = creative_ae7_rate_row(rate, ae9_ae7_mode);
@@ -807,6 +837,7 @@ int creative_ae7_play_start(struct creative_chip *chip, unsigned int rate, u16 f
 	}
 	mutex_lock(&chip->ae7.path_mutex);
 	err = ae7_play_start(chip, row, format);
+	ae7_spdif_hold_end(chip);
 	mutex_unlock(&chip->ae7.path_mutex);
 	return err;
 }
@@ -896,6 +927,10 @@ static void ae7_tick(struct creative_chip *chip)
 	}
 	if (chip->ae7.filter_sent != chip->ae7.filter)
 		bad += creative_ae7_filter(chip);
+	/* the input select, never under a recording (the control refuses one;
+	 * the recording's open applies a pending mode itself) */
+	if (chip->ae7.input_sent != chip->ae7.input && !chip->capture_substream)
+		bad += creative_ae7_input(chip);
 	/* read again here: a Master write during the bracket (~0.3 s) goes
 	 * out in this tick, at the level the gate below wants (kit 10's load
 	 * compared a reading from before the bracket with the gate's own: a
@@ -916,13 +951,13 @@ static void ae7_tick(struct creative_chip *chip)
 	 * an xrun (core.c's creative_ae9_pb_restart_work(), as the AE-9's
 	 * Direct Mode switch does it): its player prepares it again and the
 	 * prepare switches (creative_ae7_play_start()); the gate waits for that
-	 * start. A stream above 48 kHz has no DSP path: it stays in Direct Mode
+	 * start. A stream at 192 or 384 kHz has no DSP path: it stays in Direct Mode
 	 * until it stops; a 6-channel stream (kit 10) has no Direct path: it
 	 * stays in DSP mode until it stops.
 	 */
 	if (ae9_ae7_mode >= AE7_MODE_DIRECT && chip->ae7.bound && chip->pcm_start_sent &&
 	    READ_ONCE(chip->ae7.direct_want) != chip->ae7.start_direct) {
-		if (!chip->ae7.direct_want && chip->pcm_start_rate != 48000) {
+		if (!chip->ae7.direct_want && !creative_ae7_dsp_rate(chip->pcm_start_rate, ae9_ae7_mode)) {
 			if (!chip->ae7.stay_logged)
 				dev_info(chip->dev, "AE-7: Direct Mode off: the stream plays at %u Hz, which only Direct Mode plays; it stays in Direct Mode until it stops\n",
 					 chip->pcm_start_rate);
@@ -1200,6 +1235,60 @@ static int ae7_filter_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv
 }
 
 /*
+ * "Multipurpose Input Select" (Creative's name; W5/W6): Microphone (the
+ * default) or Line-In for the Line-in / Mic-in jack. Refused (-EBUSY) while
+ * a recording is open: Windows stops the recording at every switch (W5
+ * §2), and the two modes record from different converters (ADC 0x07 /
+ * 0x08, W6). The heartbeat applies it (creative_ae7_input()), or a
+ * recording's open first.
+ */
+static int ae7_input_info(struct snd_kcontrol *kc, struct snd_ctl_elem_info *ui)
+{
+	static const char * const names[] = { "Microphone", "Line-In" };
+
+	return snd_ctl_enum_info(ui, 1, ARRAY_SIZE(names), names);
+}
+
+static int ae7_input_get(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
+{
+	uv->value.enumerated.item[0] = ((struct creative_chip *)snd_kcontrol_chip(kc))->ae7.input;
+	return 0;
+}
+
+static int ae7_input_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
+{
+	struct creative_chip *chip = snd_kcontrol_chip(kc);
+	unsigned int v = uv->value.enumerated.item[0];
+	int ret = 1;
+
+	if (creative_ae9_dead(chip))
+		return -ENODEV;
+	if (v > AE7_IN_LINE)
+		return -EINVAL;
+	mutex_lock(&chip->ae7.path_mutex);
+	if (v == chip->ae7.input) {
+		ret = 0;
+	} else if (chip->capture_substream) {
+		dev_info_ratelimited(chip->dev, "AE-7: Multipurpose Input Select refused: a recording is open (close it first)\n");
+		ret = -EBUSY;
+	} else {
+		chip->ae7.input = v;
+	}
+	mutex_unlock(&chip->ae7.path_mutex);
+	if (ret > 0)
+		creative_ae7_kick(chip);
+	return ret;
+}
+
+static const struct snd_kcontrol_new ae7_input_control = {
+	.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
+	.name = "Multipurpose Input Select",
+	.info = ae7_input_info,
+	.get = ae7_input_get,
+	.put = ae7_input_put,
+};
+
+/*
  * "Direct Mode Switch" (level 4, ae7=1; the AE-9's control name): on, the
  * next stream plays straight to the DAC at its own rate, stereo; a
  * started stream is restarted on the new path by the heartbeat
@@ -1302,6 +1391,9 @@ static void creative_ae7_controls_add(struct creative_chip *chip)
 		chip->ae7.direct_ctl = snd_ctl_new1(&ae7_direct_control, chip);
 		if (snd_ctl_add(chip->card, chip->ae7.direct_ctl) < 0)
 			chip->ae7.direct_ctl = NULL;
+		chip->ae7.input_ctl = snd_ctl_new1(&ae7_input_control, chip);
+		if (snd_ctl_add(chip->card, chip->ae7.input_ctl) < 0)
+			chip->ae7.input_ctl = NULL;
 	}
 	chip->answer_ctl = snd_ctl_new1(&answer_control, chip);
 	if (snd_ctl_add(chip->card, chip->answer_ctl) < 0)
@@ -1751,20 +1843,28 @@ const struct ae9_board ae9_board_ae9 = {
  *	AE-7's own path state is ae7.direct, debugfs state's "AE-7 path" line.
  * TODO(ae7 P4): DSD64, AE9_CAP_DSD: the AE-9's I2S-wrapper path with 48/01 =
  *	0x83 and 30/2b = 0x3f in place of GPIO pin 1 (report 4.9 DSD, P8).
- * TODO(ae7 P3): Line-In on the combo jack ("Multipurpose Input Select"):
- *	30/28 = 0x3f, pin 0x11 -> ADC 0x08 (P10; W3.5/3.6 not captured);
- *	optical out, codec 1 converter 0x05 -> pin 0x0c, AE9_CAP_OPTICAL (P12).
+ * Line-In on the combo jack ("Multipurpose Input Select", W5/W6): 30/28 =
+ *	0x3f, pin 0x11 -> ADC 0x08 (creative_ae7_input(), the recording's
+ *	converter by mode: creative_ae7_pcm.c). Its level isn't a control yet
+ *	(0 dB, Windows' switch value).
+ * Optical out (kit 12, W7): the AE-9's device 4 and controls on codec 1's
+ *	converter 0x05 -> pin 0x0c (pcm.c's ae9_spdif_cad()), held unbound while
+ *	Direct Mode plays 44.1/88.2 kHz through the S/PDIF transmitter
+ *	(ae7.spdif_hold). The encoder (Dolby / DTS) needs 6-channel What U Hear
+ *	first: not yet.
  * Kit 10: SBX, the EQ, the headphone profiles and Speaker Config on the
  *	AE-9's controls (AE9_CAP_SBX; creative_ae7_fx.c: the output block and
  *	the select's preset in every bracket); the Rear and C/Sub converters
- *	behind the DAC's gate. Not yet: AE9_CAP_SURROUND (the jack map, L5),
- *	AE9_CAP_SPK_SETUP (Bass Redirect, speaker levels and distances: not
- *	captured).
+ *	behind the DAC's gate. Kit 12 (W7): AE9_CAP_SPK_SETUP (Bass Redirect,
+ *	its crossover and sub boost, the speakers' levels (cut only) and
+ *	distances: the AE-9's controls; the output block sends the user's).
+ *	Not yet: AE9_CAP_SURROUND (the jack map, L5/L51).
  * Kit 11: CrystalVoice on the AE-9's controls and code (AE9_CAP_CV; its
  *	boot table in creative_ae7_tail()). Not yet: AE9_CAP_MIC_MON (the
  *	DSP's mic monitor, 0x80/0x0d: Windows' AE-7 "listen" is a host loop,
  *	the DSP monitor never captured).
- * TODO(ae7 P3): an LED control (GPIO pin 1, P17); the pin 0x11 headset probe (4.11, P15).
+ * TODO(ae7 P3): the pin 0x11 headset probe (4.11, P15). No LED control: Sound
+ *	Blaster Command has none on the AE-7 (W7); GPIO pin 1 stays at Windows' on.
  */
 
 /*
@@ -1773,7 +1873,10 @@ const struct ae9_board ae9_board_ae9 = {
  * headphone profiles / Speaker Config (AE9_CAP_SBX); recording from the
  * Line-in / Mic-in jack and What U Hear (AE9_CAP_INPUTS: "Capture Volume",
  * "Mic Gain Capture Volume" up to +20 dB); CrystalVoice (AE9_CAP_CV, kit
- * 11). Not yet: DSD64, Line-In, optical out, the mic monitor; their caps
+ * 11); "Multipurpose Input Select" (Line-In on ADC 0x08, W6; level 4's
+ * controls, creative_ae7_controls_add()); kit 12: the speaker setup
+ * (AE9_CAP_SPK_SETUP) and optical out (AE9_CAP_OPTICAL, PCM device 4). Not
+ * yet: DSD64, the encoder, the mic monitor; their caps
  * stay off (docs/dev/AE7.md lists what each needs). AE7_BOARD_CAPS
  * (creative_ae9_board.h): tools/tablesc's glue uses the same.
  */

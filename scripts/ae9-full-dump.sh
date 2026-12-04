@@ -48,7 +48,9 @@ done
 set -- "${args[@]}"
 [ "$(id -u)" = 0 ] || exec sudo ${AE9_DUMP_DIR:+AE9_DUMP_DIR="$AE9_DUMP_DIR"} \
 	${ALLOW_PLAYING_CHIPIO:+ALLOW_PLAYING_CHIPIO="$ALLOW_PLAYING_CHIPIO"} "$0" "$@"
-U=${SUDO_USER:-$USER}
+# who to give the files to: the sudo caller; run as root directly, root
+# (USER can be unset there: a root service, env -i)
+U=${SUDO_USER:-${USER:-$(id -un)}}
 H=$(getent passwd "$U" | cut -d: -f6)
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 if [ -n "${AE9_DUMP_DIR:-}" ]; then LOGS=$AE9_DUMP_DIR
@@ -56,9 +58,22 @@ elif [ -d "$REPO/.tmp" ]; then LOGS=$REPO/.tmp/logs	# a development checkout
 else LOGS=$H/ae9-dumps; fi
 CMD=/sys/kernel/debug/creative_ae9/cmd
 P=/sys/module/snd_hda_codec_creative_ae9/parameters
-[ -w "$CMD" ] || { echo "driver not loaded or no debugfs ($CMD)" >&2; exit 1; }
+[ -e "$CMD" ] || { echo "driver not loaded or no debugfs ($CMD)" >&2; exit 1; }
+# debugfs there but not usable: kernel lockdown (Secure Boot) refuses every
+# open, root's too. The rest of the dump (ALSA, PipeWire, the log) still runs.
+DBGLOCK=""
+cat "$CMD" > /dev/null 2>&1 ||
+	DBGLOCK="the kernel refuses the driver's debugfs files (kernel lockdown, with Secure Boot)"
 
-dbg() { echo "$1" > $CMD; cat $CMD; }
+# one debugfs command: its reply, or nothing (a refused write leaves the
+# previous command's reply in the file: never print that)
+dbg() { [ -z "$DBGLOCK" ] && echo "$1" > $CMD 2>/dev/null && cat $CMD; }
+# a register read (r0/r2 OFF): "= 0x...", only from a reply naming that
+# offset (the driver prints it as 0x%x: 0x08 comes back as 0x8)
+reg() { dbg "$1 $2" | grep -oE "^$1 $(printf 0x%x $(($2))) = 0x[0-9a-f]+\$" | grep -oE '= 0x[0-9a-f]+$' || echo "read failed"; }
+# a ChipIO read: "=0x...", only from a reply naming that address with ret=0
+# (a failed one says "=0x0 ret=-19": no value, not a 0)
+cio() { dbg "chipior $1" | grep -oE "^chipio\[$(printf 0x%x $(($1)))\]=0x[0-9a-f]+ ret=0\$" | grep -oE '=0x[0-9a-f]+' || echo "read failed"; }
 asuser() { sudo -u "$U" XDG_RUNTIME_DIR=/run/user/$(id -u "$U") "$@"; }
 exec 3>&2	# the terminal, while the dump's own output goes to the file
 sec() { printf '\n===== %s =====\n' "$1"; }
@@ -120,7 +135,9 @@ if [ -n "$WANTCARD" ] && [ -z "$SCARD" ]; then
 	echo "no card \"$WANTCARD\" on this driver; it runs: $(for c in "${CARDS[@]}"; do printf '%s (%s) ' "$(cat /sys/class/sound/$c/id)" "${c#card}"; done)" >&2
 	exit 1
 fi
-mkdir -p "$LOGS" && chown "$U": "$LOGS"
+# a folder we make is the user's; one that exists (AE9_DUMP_DIR=/tmp, a shared
+# mount) keeps its owner
+[ -d "$LOGS" ] || { mkdir -p "$LOGS" && chown "$U": "$LOGS"; } || exit 1
 STAMP=$(date +%Y%m%d-%H%M%S)
 if [ $REPORT = 1 ]; then
 	RDIR=$LOGS/ae9-report-$STAMP
@@ -149,7 +166,9 @@ esac
 # NODBG: with two cards, the debugfs sections would read the other one, or
 # nobody knows which: skip them. DBGWHY says it.
 NODBG=0 DBGWHY=""
-if [ ${#FUNCS[@]} -gt 1 ] && [ "$PCI" != "$DBGPCI" -o -z "$DBGPCI" ]; then
+if [ -n "$DBGLOCK" ]; then
+	NODBG=1 DBGWHY=$DBGLOCK
+elif [ ${#FUNCS[@]} -gt 1 ] && [ "$PCI" != "$DBGPCI" -o -z "$DBGPCI" ]; then
 	NODBG=1
 	if [ -n "$DBGPCI" ]; then DBGWHY="the driver's debugfs reads the card at $DBGPCI, not this one (dump that one with --card)"
 	else DBGWHY="which of the ${#FUNCS[@]} cards the driver's debugfs reads is unknown (no log line)"; fi
@@ -293,23 +312,23 @@ echo "skipped: $DBGWHY"
 else
 sec "HDA controller and playback stream SD4 (BAR0)"
 for o in 0x08 0x0c 0x0e 0x20 0x24 0x40 0x4c 0x58 0x5c 0x100 0x104 0x108 0x10c 0x110 0x118 0x11c; do
-	printf '%-6s %s\n' "$o" "$(dbg "r0 $o" | grep -o '= 0x[0-9a-f]*')"
+	printf '%-6s %s\n' "$o" "$(reg r0 "$o")"
 done
 echo "--- SD4 position x3 (should change while playing)"
-for i in 1 2 3; do dbg "r0 0x104" | grep -o '0x[0-9a-f]*$'; sleep 0.2; done | tr '\n' ' '; echo
+for i in 1 2 3; do reg r0 0x104 | sed 's/^= //'; sleep 0.2; done | tr '\n' ' '; echo
 if [ $BOARD = AE-7 ]; then
 	echo "--- capture streams: SD0 (hw:$ID,0 card Line-in / Mic-in jack), SD2 (hw:$ID,2 What U Hear); SD1 and SD3 have no AE-7 device"
 else
 	echo "--- capture streams: SD0 (hw:$ID,0 head unit mic: XLR/TRS + 3.5 mm mic jack), SD1 (hw:$ID,1 optical in), SD2 (hw:$ID,2 What U Hear), SD3 (hw:$ID,3 head unit rear RCA in)"
 fi
-for o in 0x80 0x84 0x88 0x90 0xa0 0xa4 0xb0 0xc0 0xc4 0xd0 0xe0 0xe4 0xe8 0xf0; do printf '%-6s %s\n' "$o" "$(dbg "r0 $o" | grep -o '= 0x[0-9a-f]*')"; done
+for o in 0x80 0x84 0x88 0x90 0xa0 0xa4 0xb0 0xc0 0xc4 0xd0 0xe0 0xe4 0xe8 0xf0; do printf '%-6s %s\n' "$o" "$(reg r0 "$o")"; done
 if [ $BOARD != AE-7 ]; then	# the AE-7 has no optical out on this driver
 echo "--- optical out stream SD6 (hw:$ID,4)"
-for o in 0x140 0x144 0x148 0x14c 0x150; do printf '%-6s %s\n' "$o" "$(dbg "r0 $o" | grep -o '= 0x[0-9a-f]*')"; done
+for o in 0x140 0x144 0x148 0x14c 0x150; do printf '%-6s %s\n' "$o" "$(reg r0 "$o")"; done
 fi
 
 sec "Card registers (BAR2, the ones the driver logs at bring-up)"
-for o in 0x4 0x1c 0x20c 0x304 0x320 0xc0c 0xc14; do printf '%-6s %s\n' "$o" "$(dbg "r2 $o" | grep -o '= 0x[0-9a-f]*')"; done
+for o in 0x4 0x1c 0x20c 0x304 0x320 0xc0c 0xc14; do printf '%-6s %s\n' "$o" "$(reg r2 "$o")"; done
 
 # ChipIO reads go through codec 1 one verb at a time; hundreds of them
 # (the router scan) while audio plays killed codec 1 on 2026-11-07 22:30
@@ -348,7 +367,7 @@ fi
 else
 sec "ChipIO: I2S clocks, stream setup, SRC, router apply"
 for a in 0x189000 0x189004 0x189008 0x189024 0x189028 0x18b008 0x18a020 0x18a024 0x18a028 0x19042c; do
-	printf '%-9s %s\n' "$a" "$(dbg "chipior $a" | grep -o '=0x[0-9a-f]*')"
+	printf '%-9s %s\n' "$a" "$(cio "$a")"
 done
 
 sec "ChipIO: I2S output check and power registers"
@@ -359,12 +378,13 @@ sec "ChipIO: I2S output check and power registers"
 # PDSNS, bit 3 SNSP); 0x18b0a4 bit 1 is set at codec start-up; 0x18b008 bit 3
 # is cleared at every stream start.
 for a in 0x189030 0x18902c 0x18b030 0x18b0a4 0x18b008; do
-	v=$(dbg "chipior $a" | grep -o '=0x[0-9a-f]*')
+	v=$(cio "$a")
 	note=""
-	case $BOARD:$a in
+	case $BOARD:$v:$a in
+	*:read\ failed:*) ;;	# no value: nothing to compare
 	AE-7:*) ;;	# the notes are the AE-9's values
-	*:0x189030) [ "$v" = "=0x81" ] && note="as usual (AE-9 0x81)" || note="<-- differs from the AE-9's usual 0x81" ;;
-	*:0x18902c) [ "$v" = "=0xf" ] && note="as usual (AE-9 0xf)" || note="<-- differs from the AE-9's usual 0xf" ;;
+	*:*:0x189030) [ "$v" = "=0x81" ] && note="as usual (AE-9 0x81)" || note="<-- differs from the AE-9's usual 0x81" ;;
+	*:*:0x18902c) [ "$v" = "=0xf" ] && note="as usual (AE-9 0xf)" || note="<-- differs from the AE-9's usual 0xf" ;;
 	esac
 	printf '%-9s %-12s %s\n' "$a" "$v" "$note"
 done
@@ -373,14 +393,14 @@ done
 # DAC lock, so such a read races the driver and steals a DAC command's NACK
 # (0.12.16: the driver state's "DAC I2C" line counts them).
 echo "--- BAR2 0x800 block (codec 2): 0x86c bit 0 enable, 0x89c bit 0 ack, 0x800 mode"
-for o in 0x800 0x804 0x86c 0x89c; do printf '%-6s %s\n' "$o" "$(dbg "r2 $o" | grep -o '= 0x[0-9a-f]*')"; done
+for o in 0x800 0x804 0x86c 0x89c; do printf '%-6s %s\n' "$o" "$(reg r2 "$o")"; done
 
 sec "ChipIO: DSP (DBGCNTL x4, fw flags, overlay check, DMA)"
 # DBGCNTL moves between reads on a running DSP: 0x470000, 0x490000,
 # 0x4d0000, and also 0xbd..0000 or 0x8e..0000, are all seen on healthy
 # cards; 0x0 every time is not.
 for a in 0x100e30 0x100e30 0x100e30 0x100e30 0x801c 0x40004 0x3f3b4 0x110f00 0x110f04 0x110f08 0x110ff0 0x110ff8; do
-	printf '%-9s %s\n' "$a" "$(dbg "chipior $a" | grep -o '=0x[0-9a-f]*')"
+	printf '%-9s %s\n' "$a" "$(cio "$a")"
 done
 
 sec "ChipIO: audio router 0x190000-0x1901fc (non-zero; src -> dst, state)"
@@ -391,7 +411,7 @@ rt_read() {
 	local p= v t
 	for t in 1 2 3 4 5 6; do
 		# a failed read prints "=0x0 ret=-19": no value, not a 0
-		v=$(dbg "chipior $1" | grep 'ret=0$' | grep -o '=0x[0-9a-f]*' | tr -d =)
+		v=$(cio "$1" | grep -o '^=0x[0-9a-f]*' | tr -d =)
 		[ -n "$v" ] && [ "$v" = "$p" ] && { echo "$v"; return; }
 		p=$v
 	done
@@ -425,10 +445,18 @@ for cn in $CNODES; do
 		echo "verb $w" > $CMD
 	done
 done
+nv=$(( $(echo $CNODES | wc -w) * 4 ))
+# codec 1's pins and the AE-7's Line-In ADC: power only (0x33 = asleep, as
+# another driver can leave them across a warm reboot). On the AE-9 0x08, 0x0c
+# and 0x11 are asleep on purpose
+for n in 0x08 0x09 0x0b 0x0c 0x0e 0x0f 0x10 0x11 0x12 0x13; do
+	printf -v w '0x1%02xf0500' $((n))
+	echo "verb $w" > $CMD
+	nv=$((nv + 1))
+done
 sleep 0.5
 # our replies: the dbg verb lines after the mark (one per verb sent). Decoded
 # here: mawk (Debian, Ubuntu) has no strtonum() or and()
-nv=$(( $(echo $CNODES | wc -w) * 4 ))
 replies=$(dmesg 2>/dev/null | awk -v m="$mark" 'p {print} index($0, m) {p = 1}' |
 	grep -oE 'dbg verb 0x[0-9a-f]+ -> .*' | tail -$nv)
 got=0
@@ -495,7 +523,7 @@ command -v dpkg-query >/dev/null && dpkg-query -W 2>/dev/null | grep -i creative
 command -v pacman >/dev/null && pacman -Q 2>/dev/null | grep -i creative-ae9
 echo "--- firmware"
 fw=$(command -v ae9-get-firmware || echo "$REPO/scripts/ae9-get-firmware.sh")
-[ -x "$fw" ] && "$fw" --check 2>&1 || echo "(ae9-get-firmware not found)"
+if [ -x "$fw" ]; then "$fw" --check 2>&1; else echo "(ae9-get-firmware not found)"; fi
 echo "--- audio stack"
 asuser pipewire --version 2>/dev/null | tail -1
 asuser wireplumber --version 2>/dev/null | tail -1

@@ -604,6 +604,66 @@ int creative_ae7_filter(struct creative_chip *chip)
 }
 
 /*
+ * "Multipurpose Input Select" (W5's ten switches, W6's recordings): the
+ * Line-in / Mic-in jack to the mic preamp (Microphone: pin 0x12, ADC
+ * 0x07) or to the line input (Line-In: pin 0x11, ADC 0x08; W6.4: the only
+ * converter Windows recorded in that mode). Never with a recording open
+ * (the control refuses: Windows stops the recording at every switch, W5 §2).
+ * Windows' recipe (W5 §1.2) less what our start-up already holds or what
+ * re-describes the endpoint:
+ * - A: the switch chip's 30/28 = 0x3f (Line-In) or 0 (Microphone), first;
+ * - to Line-In, G: ADC 0x08 at 0 dB, a channel at a time, each with the
+ *   DSP's mic 2 level after it (module 0x37 req 9/a/b = mute 0, left and
+ *   right 0 dB), pin 0x11's input amp 0 dB between and after; H: pin 0x11's
+ *   unsolicited tag 2 and its control 0x24 (both already the start-up's).
+ * Not sent: B (pin 0x12's config rewritten unchanged), C-F and I (the pin
+ * walk that ends where it started, the codec walk, amp reads), H2 (ADC
+ * 0x07's per-mode level: ours keeps one, "Capture Volume"), J (pin 0x11 =
+ * 0x04 in Microphone: the start-up's 0x24 is what our plug reporting and
+ * kit 10/11's recordings ran on), K-M (the mic 1/2 connections and 0x80/0
+ * and 1: the same both ways, the start-up's; 30/28 changes nothing there),
+ * S (Sound Blaster Command re-applying its state). ADC 0x08's level isn't
+ * a control yet: W6 moved the Line-In slider without a capture that ties
+ * its values to commands. Returns the commands refused.
+ */
+int creative_ae7_input(struct creative_chip *chip)
+{
+	bool line = chip->ae7.input == AE7_IN_LINE;
+	struct ae9_blk b;
+	int bad;
+
+	bad = ae7_dac(chip, AE7_SW, SW_INPUT, line ? AE7_SW_ON : 0);
+	if (line && !bad) {
+		blk_begin(&b, chip);
+		blk_send(&b, AE7_NID_LINE_ADC, AE9_VERB_SET_FINE_VOL_L, 0);
+		blk_send(&b, AE7_NID_LINE_ADC, AC_VERB_SET_AMP_GAIN_MUTE,
+			 AC_AMP_SET_INPUT | AC_AMP_SET_LEFT | AE7_LINE_0DB);
+		blk_scp_set(&b, 0x37, 0x09, 0);
+		blk_scp_set(&b, 0x37, 0x0a, 0);
+		blk_scp_set(&b, 0x37, 0x0b, 0);
+		blk_send(&b, AE7_NID_LINE_PIN, AC_VERB_SET_AMP_GAIN_MUTE,
+			 AC_AMP_SET_INPUT | AC_AMP_SET_LEFT);
+		blk_send(&b, AE7_NID_LINE_ADC, AE9_VERB_SET_FINE_VOL_R, 0);
+		blk_send(&b, AE7_NID_LINE_ADC, AC_VERB_SET_AMP_GAIN_MUTE,
+			 AC_AMP_SET_INPUT | AC_AMP_SET_RIGHT | AE7_LINE_0DB);
+		blk_scp_set(&b, 0x37, 0x09, 0);
+		blk_scp_set(&b, 0x37, 0x0a, 0);
+		blk_scp_set(&b, 0x37, 0x0b, 0);
+		blk_send(&b, AE7_NID_LINE_PIN, AC_VERB_SET_AMP_GAIN_MUTE,
+			 AC_AMP_SET_INPUT | AC_AMP_SET_RIGHT);
+		blk_send(&b, AE7_NID_LINE_PIN, AC_VERB_SET_UNSOLICITED_ENABLE, AC_USRSP_EN | 2);
+		ae7_blk_pin(&b, AE7_NID_LINE_PIN, AC_PINCTL_IN_EN | AC_PINCTL_VREF_80);
+		blk_end(&b, "AE-7: Line-In (ADC 0x08 at 0 dB, pin 0x11)");
+		bad = b.errs + b.msg_err;
+	}
+	chip->ae7.input_sent = bad ? -1 : chip->ae7.input;
+	dev_info(chip->dev, "AE-7: Multipurpose Input Select: %s%s\n",
+		 line ? "Line-In (records on ADC 0x08)" : "Microphone (records on ADC 0x07)",
+		 bad ? ", NOT acknowledged: tried again" : "");
+	return bad;
+}
+
+/*
  * The DAC's mute gate. Windows unmutes the AE-7's DAC at the end of its
  * start without a look; ours only when it is known to hold what we sent:
  * an output selected, the volume (and on headphones the gain) acknowledged
@@ -935,6 +995,7 @@ void creative_ae7_power_down(struct creative_chip *chip, bool cold)
 	chip->ae7.out_sent = -1;
 	chip->ae7.gain_sent = -1;
 	chip->ae7.filter_sent = -1;
+	chip->ae7.input_sent = -1;
 	chip->ae7.att_sent = -1;
 	chip->ae7.levels_set = false;
 	chip->ae7.pins_state = -1;
@@ -996,6 +1057,23 @@ static const struct ae7_rate *ae7_rate_find(unsigned int rate)
 		if (ae7_rates[i].rate == rate)
 			return &ae7_rates[i];
 	return NULL;
+}
+
+/*
+ * A rate DSP mode plays (Direct Mode off): 44.1, 48, 88.2 and 96 kHz at
+ * level 4, Windows' list on the AE-7 with Direct Mode off (W6 screenshots,
+ * Headphones and Speakers), 48 kHz at the DSP-mode-only test levels.
+ * Windows' DSP-mode start is the same at every one of them (W6: 0x0835,
+ * 0x4045, 0x0841, 0x0845; 0x18b008, the format, the bind, the DSP's
+ * unmute, nothing for the rate: the DSP's input takes the stream's rate,
+ * the path to the DAC stays at 96 kHz), as the AE-9's at 96 kHz (capture
+ * 2026-11-05). 192 and 384 kHz are Direct Mode's.
+ */
+bool creative_ae7_dsp_rate(unsigned int rate, int mode)
+{
+	if (mode < AE7_MODE_DIRECT)
+		return rate == 48000;
+	return rate == 44100 || rate == 48000 || rate == 88200 || rate == 96000;
 }
 
 /*

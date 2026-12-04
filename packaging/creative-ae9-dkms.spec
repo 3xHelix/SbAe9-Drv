@@ -18,7 +18,7 @@
 %endif
 
 Name:           creative-ae9-dkms
-Version:        0.13.1
+Version:        0.14.0
 Release:        1
 Summary:        Creative Sound Blaster AE-9 driver (DKMS)
 License:        GPL-2.0-or-later
@@ -152,6 +152,12 @@ udevadm control --reload >/dev/null 2>&1 || :
 /usr/share/creative-ae9/
 
 %changelog
+* Fri Dec 04 2026 3xHelix <86426476+3xHelix@users.noreply.github.com> - 0.14.0-1
+- Driver 0.14.0: the EQ works with SBX off (AE-9 and AE-7); interrupts on only
+  once the driver answers them; sleeping codec parts woken at start-up; AE-7:
+  DSP mode at 44.1-96 kHz, the speaker setup, optical out, Multipurpose Input
+  Select (Line-In experimental)
+
 * Mon Nov 30 2026 3xHelix <86426476+3xHelix@users.noreply.github.com> - 0.13.1-1
 - Driver 0.13.1: no interrupt storm at reboot and power-off; custom headphone
   profiles on an AE-7-only PC; ae9-full-dump reads while audio plays and masks

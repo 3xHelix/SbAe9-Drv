@@ -164,17 +164,30 @@ static void cap_vip_source_read(struct ae9_blk *b)
 }
 
 /*
+ * The converter recording now: ADC 0x07 (the mic; the AE-9's only one), or
+ * the AE-7's Line-In, ADC 0x08 (chip->cap_adc, set at the open: W6). The
+ * VIP source read belongs to ADC 0x07's start and stop only: Windows'
+ * Line-In start and stop on ADC 0x08 have none (W6, seq 20485-20521).
+ */
+static u8 cap_nid(struct creative_chip *chip)
+{
+	return chip->cap_adc ?: AE9_NID_ADC;
+}
+
+/*
  * Windows' record start up to the ADC bind (XLR capture, tap seq
- * 7604-7618): the DSP unmuted, ADC 0x07's format, the VIP source read
+ * 7604-7618): the DSP unmuted, the ADC's format, the VIP source read
  */
 static void ae9_cap_start_block(struct creative_chip *chip, u16 format)
 {
+	u8 nid = cap_nid(chip);
 	struct ae9_blk b;
 
 	blk_begin(&b, chip);
 	cap_dsp_unmute(&b);
-	blk_send(&b, AE9_NID_ADC, AC_VERB_SET_STREAM_FORMAT, format);
-	cap_vip_source_read(&b);
+	blk_send(&b, nid, AC_VERB_SET_STREAM_FORMAT, format);
+	if (nid == AE9_NID_ADC)
+		cap_vip_source_read(&b);
 	blk_end(&b, "capture: record start block");
 }
 
@@ -184,23 +197,25 @@ static void ae9_cap_bind(struct creative_chip *chip)
 	struct ae9_blk b;
 
 	blk_begin(&b, chip);
-	blk_send(&b, AE9_NID_ADC, AC_VERB_SET_CHANNEL_STREAMID, CREATIVE_CAP_STREAM_TAG << 4);
+	blk_send(&b, cap_nid(chip), AC_VERB_SET_CHANNEL_STREAMID, CREATIVE_CAP_STREAM_TAG << 4);
 	blk_end(&b, "capture: ADC bind");
 }
 
 /*
  * Windows' record stop (XLR capture, tap seq 12370-12384): the DSP
- * unmuted, ADC 0x07 unbound, the VIP source read (Windows read it twice
+ * unmuted, the ADC unbound, the VIP source read (Windows read it twice
  * here; the driver once, as the table had it)
  */
 static void ae9_cap_stop_block(struct creative_chip *chip)
 {
+	u8 nid = cap_nid(chip);
 	struct ae9_blk b;
 
 	blk_begin(&b, chip);
 	cap_dsp_unmute(&b);
-	blk_send(&b, AE9_NID_ADC, AC_VERB_SET_CHANNEL_STREAMID, 0);
-	cap_vip_source_read(&b);
+	blk_send(&b, nid, AC_VERB_SET_CHANNEL_STREAMID, 0);
+	if (nid == AE9_NID_ADC)
+		cap_vip_source_read(&b);
 	blk_end(&b, "capture: record stop block");
 }
 

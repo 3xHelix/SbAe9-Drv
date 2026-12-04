@@ -3881,7 +3881,9 @@ void creative_ae9_cv_apply(struct creative_chip *chip)
 	 * on a 48 kHz stream (Windows records 0x31 with it), with the ADC
 	 * bound again after the route, as at a recording start.
 	 */
-	if (chip->capture_substream && chip->cap_start_sent) {
+	/* not for the AE-7's Line-In recording: ADC 0x08 (cap_adc), no voice
+	 * processor, and ADC 0x07 must stay unbound under it */
+	if (chip->capture_substream && chip->cap_start_sent && !chip->cap_adc) {
 		struct snd_pcm_runtime *rt = chip->capture_substream->runtime;
 
 		bool in = AE9_CV_WANT(chip) && !cv->route_on && rt && rt->rate == 48000;

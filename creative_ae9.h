@@ -61,7 +61,7 @@ static inline void ae9_writel(u32 v, volatile void __iomem *a)
 #define writel(v, a)	ae9_writel((v), (a))
 
 #define CREATIVE_AE9_DRV_NAME		"snd-hda-codec-creative-ae9"
-#define CREATIVE_AE9_DRV_VERSION	"0.13.1"
+#define CREATIVE_AE9_DRV_VERSION	"0.14.0"
 #define CREATIVE_AE9_DRV_DESC		"Creative Sound Blaster AE-9 (and AE-7, experimental) HDA controller"
 
 /* ------------------------------------------------------------------ */
@@ -154,6 +154,7 @@ struct creative_chip {
 	struct snd_card		*card;
 
 	void __iomem		*hda_regs;	/* BAR0 */
+	bool			irq_on;		/* the IRQ handler is registered: GIE may be on */
 	bool			unsol_parked;	/* corb_free switched unsolicited responses off */
 	bool			card_gone;	/* dropped off the bus: registers and
 						 * config space read all-ones */
@@ -236,6 +237,8 @@ struct creative_chip {
 	size_t			cap_bdl_size;
 	unsigned int		cap_start_sent;
 	u16			cap_format;	/* capture stream format for the start block */
+	u8			cap_adc;	/* the converter recording now: 0 = ADC 0x07 (the
+						 * mic, always on the AE-9); the AE-7's Line-In 0x08 */
 	/* optical (codec 2's S/PDIF converters, creative_ae9_pcm.c) */
 	bool			spdif_out;	/* "Optical Out Playback Switch" */
 	bool			spdif_mirror;	/* "Optical Out Mirror Switch" */
@@ -300,9 +303,11 @@ struct creative_chip {
 		s8		sub_gain;	/* dB */
 		s8		spk_level[6];	/* dB: FL FR C LFE RL RR */
 		u16		spk_dist[6];	/* cm of delay */
+		bool		spk_stale;	/* a level or distance stored, not sent (fx_live_spk() false): the AE-7's next speaker block sends them */
 		u8		hp_profile;	/* headphone profile (fx.c), 0 = off */
 		u8		hp_loaded;	/* profile the DSP holds, 0 = none */
 		unsigned int	hp_loaded_gen;	/* its custom slot's version then */
+		bool		eq_dsp;		/* the EQ (0x09) last sent on; stays over a bring-up (a spare "off" at most) */
 		bool		hp_on;		/* "use speaker EQ" (0x1f) last sent on */
 		bool		hp_blocked;	/* an upload failed after the DSP's DMA was
 						 * armed: no more until the next bring-up */
@@ -598,8 +603,10 @@ struct creative_chip {
 void creative_ae9_dead_notify(struct creative_chip *chip);
 void creative_ae9_dma_dump(struct creative_chip *chip, const char *why);
 void creative_ae9_dma_quiesce(struct creative_chip *chip);
+void creative_ae9_sense_stop(struct creative_chip *chip);
 unsigned int creative_ae9_dma_stop_all(struct creative_chip *chip);
 unsigned int creative_ae9_sd_stop_running(struct creative_chip *chip, const char *why);
+void creative_ae9_spdif_out_refresh(struct creative_chip *chip);
 void creative_ae9_dead_work(struct work_struct *w);
 void creative_ae9_health_notify(struct creative_chip *chip);
 void creative_ae9_r51_reset(struct creative_chip *chip);

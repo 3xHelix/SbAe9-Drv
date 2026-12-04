@@ -52,6 +52,12 @@
 #define K2M_SYNC_MODE		0x10	/* register 10 bit 4: the DPLL bypassed (lock_status no measure) */
 /* the switch chip's registers (Windows' item table) */
 #define SW_INPUT		0x28	/* 0x00 mic, 0x3f line in */
+/* "Multipurpose Input Select" (W5, W6): its modes and the Line-In's path */
+#define AE7_IN_MIC		0	/* Microphone: pin 0x12 -> ADC 0x07 (the AE-9's capture) */
+#define AE7_IN_LINE		1	/* Line-In: pin 0x11 -> ADC 0x08 */
+#define AE7_NID_LINE_PIN	0x11
+#define AE7_NID_LINE_ADC	0x08
+#define AE7_LINE_0DB		0x5a	/* ADC 0x08's input amp step for 0 dB (dB + 90) */
 #define SW_DSD			0x2b	/* 0x00 except in DSD (P4) */
 #define SW_FRONT		0x2e	/* item 0xc Front_MutePin: 0x3f on headphones */
 #define SW_HP			0x30	/* item 0xb HP_MutePin (inverted): 0x3f on headphones */
@@ -191,6 +197,8 @@ u8 creative_ae7_want_att(struct creative_chip *chip, int out, unsigned int *att,
 int creative_ae7_volume(struct creative_chip *chip, int out);
 int creative_ae7_gain(struct creative_chip *chip);
 int creative_ae7_filter(struct creative_chip *chip);
+int creative_ae7_input(struct creative_chip *chip);
+bool creative_ae7_dsp_rate(unsigned int rate, int mode);
 int creative_ae7_unmute(struct creative_chip *chip);
 int creative_ae7_amp_on(struct creative_chip *chip);
 void creative_ae7_led(struct creative_chip *chip, bool on);

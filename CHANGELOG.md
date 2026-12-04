@@ -3,7 +3,60 @@
 Driver for the Creative Sound Blaster AE-9 (out of tree). Pre-releases,
 tested on two cards (IDT bridge `10e3:8111`; ASMedia bridge `1b21:1080` since 0.9.8).
 Since 0.13.0 also the Sound Blaster AE-7, experimental and opt-in (tested on
-two cards: ASMedia and Tsi381 bridge).
+three cards: two with an ASMedia bridge, one with a Tsi381).
+
+## 0.14.0 (2026-12-04)
+The EQ without SBX, a sturdier start-up, and the AE-7's speaker setup and
+optical out.
+
+Works with **SbAe9-SBC v0.25.0** and **SbAe9-AudioMon v0.5.1**.
+
+- **The EQ works with SBX off** (AE-9 and AE-7), as on Windows. Until now the
+  driver switched the EQ off with SBX. Measured on both cards: the EQ acts the
+  same with SBX on or off. **On upgrade, a saved setting with the EQ on and
+  SBX off becomes audible** (Sound Blaster Command's Gaming and Movie
+  profiles save the EQ on). Checked on an AE-7 by
+  [s3boun3t](https://github.com/s3boun3t).
+- **A headphone profile and the EQ never pass through at full level** when a
+  preset changes: the EQ goes off before the profile comes on, and a new
+  preset's pre-gain comes down first.
+- **The card's interrupts are switched on only once the driver can answer
+  them** (they came on a few seconds early at start-up). Confirmed on ASMedia
+  cards: an AE-9 by Kaiba and an AE-7 by s3boun3t.
+- **The start-up wakes any of the codec's parts it finds asleep**, where
+  Windows reads them; one line in the log when it does. (The same gap
+  s3boun3t found while getting a mic to work after a warm reboot on another
+  Creative card.)
+- Sturdier shutdown and unload: a shutdown waits for a resume that is still
+  running and for the interrupt handler; the optical input's watch stops at a
+  shutdown and an unload.
+- **AE-7 (experimental), new:**
+  - **DSP mode at 44.1, 48, 88.2 and 96 kHz** (48 kHz only until now), stereo
+    and 5.1. Tested by mstreurman (Tsi381) and s3boun3t (ASMedia).
+  - **The speaker setup**, with the AE-9's controls: Bass Redirect, its
+    crossover, Sub Boost, and a level (-12 to 0 dB) and a distance per
+    speaker. A level or distance changed in Direct Mode is sent once DSP mode
+    is back.
+  - **Optical out**: its own output, `hw:AE7,4`, at 44.1-96 kHz, in the
+    PipeWire profile set. No mirror of the main output yet (the AE-9's way
+    played nothing on an AE-7; Windows' way comes in 0.14.1).
+  - **"Multipurpose Input Select"** (Microphone / Line-In), refused while
+    something records, as on Windows. **Line-In is experimental:** in the only
+    test with a real source it recorded near-silence; use Microphone mode.
+  - 5.1 checked by ear on all six channels (s3boun3t).
+- `ae9-full-dump`: no value from a failed or stale read; it follows kernel
+  lockdown; a dump folder given in `AE9_DUMP_DIR` gets the right owner.
+  Reported by s3boun3t.
+- `ae9-hp-profile`: its hint names every card the driver runs.
+
+**Known issue: with Bass Redirect on, the subwoofer plays quieter** than with
+it off (heard on an AE-7, measured on an AE-9). The driver sends what Windows
+sends; whether Windows plays it the same way is being checked. Sub Boost makes
+up most of it.
+
+Thanks to s3boun3t for the Windows captures and test rounds behind most of
+the AE-7 work, to Kaiba, mstreurman and craciunoiuc for testing, and to
+everyone who ran a kit.
 
 ## 0.13.1 (2026-11-30)
 Fixes: the interrupt storm at shutdown, and tools that tell the truth.

@@ -9,28 +9,29 @@ this one does, by doing what Creative's Windows driver does, step by step.
 Since v0.13.0 it also runs the **Sound Blaster AE-7**, experimental and
 opt-in.
 
-**Latest: v0.13.1** (2026-11-30) · [Changelog](CHANGELOG.md) ·
+**Latest: v0.14.0** (2026-12-04) · [Changelog](CHANGELOG.md) ·
 [Releases](https://github.com/3xHelix/SbAe9-Drv/releases) ·
-Pre-releases, tested on two AE-9s and three AE-7s; 0.13.1's own
-card test ran on one AE-9 (Tsi381 bridge).
+Pre-releases, tested on two AE-9s and three AE-7s; 0.14.0's own card tests
+ran on an AE-9 (Tsi381 bridge), with its fixes also checked on an ASMedia AE-9
+and an ASMedia AE-7.
 
-**v0.13.1 is a fix release:** no more interrupt storm ("nobody cared") at
-reboot and power-off, custom headphone profiles on an AE-7-only PC, and bug
-reports that mask what identifies you. What changed, and what isn't
-confirmed yet, is in the [changelog](CHANGELOG.md).
+**New in v0.14.0:** the EQ works with SBX off (AE-9 and AE-7), as on
+Windows; a sturdier start-up; and on the AE-7, DSP mode at 44.1-96 kHz, the
+speaker setup (Bass Redirect, levels, distances) and its optical out. What
+changed, and what isn't confirmed yet, is in the [changelog](CHANGELOG.md).
 
-## New in v0.13.0: Sound Blaster AE-7 (experimental)
+## Sound Blaster AE-7 (experimental, since v0.13.0)
 
-The AE-7 runs on this driver now: **experimental, opt-in, and tested on one
-card so far** ([s3boun3t](https://github.com/s3boun3t)'s, through eleven
-rounds of test kits). On that card:
+The AE-7 runs on this driver: **experimental, opt-in, and tested on three
+cards so far** (first and most on [s3boun3t](https://github.com/s3boun3t)'s,
+through fifteen rounds of test kits). On those cards:
 
-- **Playback** on the headphones and the Front jack, DSP mode at 48 kHz, and
-  **Direct Mode** straight to the DAC at 44.1, 48, 88.2, 96, 192 and
-  384 kHz.
-- **A 5.1 stream and Speaker Config.** The front pair is proven and the
-  subwoofer channel was felt through the C/Sub jack; the Rear jack and the
-  center channel haven't been confirmed by ear yet.
+- **Playback** on the headphones and the Front jack, DSP mode at 44.1-96 kHz
+  (0.14.0), and **Direct Mode** straight to the DAC at 44.1, 48, 88.2, 96,
+  192 and 384 kHz.
+- **A 5.1 stream and Speaker Config**, each channel checked by ear, and the
+  speaker setup (Bass Redirect, levels, distances; 0.14.0).
+- **Optical out** at 44.1-96 kHz (0.14.0).
 - **SBX, the EQ, Scout Mode, headphone virtualization and CrystalVoice**,
   with the AE-9's controls (on the AE-7 the headphone virtualization switch
   stays on; SBX Surround off or Direct Mode give headphones without it, as in
@@ -122,8 +123,8 @@ Creative stops at DSD64 too. Those files still play, as PCM.
 - **[SbAe9-AudioMon](https://github.com/3xHelix/SbAe9-AudioMon)**: level
   meters for every AE-9 input and output, with a debug log.
 
-Driver v0.13.1 works with **SbAe9-SBC v0.24.0** and
-**SbAe9-AudioMon v0.5.0**. Older app versions still
+Driver v0.14.0 works with **SbAe9-SBC v0.25.0** and
+**SbAe9-AudioMon v0.5.1**. Older app versions still
 work on the AE-9, with fewer controls. Earlier pairings are in the
 [changelog](CHANGELOG.md).
 
@@ -193,7 +194,7 @@ Download `creative-ae9-dkms_<version>-1_all.deb` from the
 [latest release](https://github.com/3xHelix/SbAe9-Drv/releases), then:
 
 ```sh
-sudo apt install ./creative-ae9-dkms_0.13.1-1_all.deb innoextract
+sudo apt install ./creative-ae9-dkms_0.14.0-1_all.deb innoextract
 ```
 
 Secure Boot: `sudo mokutil --import /var/lib/dkms/mok.pub` once, then
@@ -253,7 +254,7 @@ playing straight to the DACs at your music's rate. Then:
 | Change the volume / mute | Turn / press the head unit's knob, or use the desktop volume |
 | Switch speakers ↔ headphones | Hold the knob 1.5-3 s, or the "Head Unit Output" control |
 | Turn the knob light on/off | Hold the knob 3 s or more |
-| Use SBX, the EQ, speaker setup, headphone profiles | Turn **Direct Mode** off (needs a 48 or 96 kHz stream), then SBX on: the SBX button or SbAe9-SBC |
+| Use SBX, the EQ, speaker setup, headphone profiles | Turn **Direct Mode** off (needs a 48 or 96 kHz stream), then SBX on: the SBX button or SbAe9-SBC (the AE-9's EQ also works with SBX off) |
 | Turn the head unit's display off/on | Hold the SBX button 5 s |
 | Record | The AE-9 inputs in PipeWire: mic, Rear RCA In, Optical In, What U Hear |
 | Use 5.1 | "Analog Surround 5.1 Output" in the desktop's sound settings |

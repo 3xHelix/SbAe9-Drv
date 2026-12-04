@@ -174,7 +174,8 @@ distribution's `clang` and `lld`. Then rebuild: `sudo dkms autoinstall -k
 <kernel>` or `sudo scripts/dkms-install.sh` again. Before 0.13.0 the build
 needed an unversioned `clang` (and `lld`) on the PATH.
 
-**SBX/EQ do nothing:** they work with Direct Mode off, at 48 or 96 kHz. A
+**SBX/EQ do nothing:** they work with Direct Mode off, at 48 or 96 kHz (the
+EQ with SBX on or off). A
 44.1 kHz stream keeps playing direct; `pw-metadata -n settings 0
 clock.force-rate 48000` and play again (see [USING.md](USING.md#playback)).
 

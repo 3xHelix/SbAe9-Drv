@@ -36,17 +36,25 @@
  * block there); without it the switch stays on (the AE-7: Windows' headphone
  * block only, fx.c hp_virt_put()) */
 #define AE9_CAP_HP_VIRT_OFF	BIT(14)
+/*
+ * the EQ without SBX: in the path with Direct Mode off, SBX on or off (the
+ * AE-9's DSP, measured 2026-11-30; the AE-7's 2026-12-02, s3boun3t, ASMedia)
+ */
+#define AE9_CAP_EQ_ALONE	BIT(15)
 #define AE9_CAP_ALL		(AE9_CAP_HEAD_UNIT | AE9_CAP_CODEC2 | AE9_CAP_AE9_DIAG | \
 				 AE9_CAP_INPUTS | AE9_CAP_SBX | AE9_CAP_ES9038 | \
 				 AE9_CAP_DIRECT | AE9_CAP_DSD | AE9_CAP_OPTICAL | AE9_CAP_SURROUND | \
 				 AE9_CAP_CV | AE9_CAP_SPK_SETUP | AE9_CAP_AE9_MIC | AE9_CAP_MIC_MON | \
-				 AE9_CAP_HP_VIRT_OFF)
+				 AE9_CAP_HP_VIRT_OFF | AE9_CAP_EQ_ALONE)
 /*
  * The AE-7 board's (ae9_board_ae7; tools/tablesc's glue the same): SBX and
- * recording / What U Hear (kit 10), CrystalVoice (kit 11); not the AE-9's
- * mic monitor (AE9_CAP_MIC_MON) or the rest
+ * recording / What U Hear (kit 10), CrystalVoice (kit 11), the speaker
+ * setup and optical out (kit 12, W7: the AE-9's messages; optical on codec
+ * 1), the EQ with SBX off (s3boun3t, 2026-12-02); not the AE-9's mic
+ * monitor (AE9_CAP_MIC_MON) or the rest
  */
-#define AE7_BOARD_CAPS		(AE9_CAP_SBX | AE9_CAP_INPUTS | AE9_CAP_CV)
+#define AE7_BOARD_CAPS		(AE9_CAP_SBX | AE9_CAP_INPUTS | AE9_CAP_CV | AE9_CAP_SPK_SETUP | \
+				 AE9_CAP_OPTICAL | AE9_CAP_EQ_ALONE)
 
 struct creative_chip;
 struct seq_file;
@@ -149,6 +157,8 @@ struct ae7_state {
 	int out_sent;		/* output last selected: 0 speakers, 1 headphones, -1 none */
 	int gain_sent;		/* gain whose trim the DAC holds (headphones), -1 none */
 	int filter_sent;	/* filter last written, -1 none */
+	u8 input;		/* "Multipurpose Input Select": AE7_IN_MIC, AE7_IN_LINE (W5/W6) */
+	int input_sent;		/* the mode the card holds (the start-up's: Mic), -1 unknown */
 	int att_sent;		/* attenuation last acknowledged, 0xff mute, -1 none */
 	bool att_new;		/* "Master Playback Volume" written (hu_att), not yet taken into
 				 * hu_att_out[] (chip->lock; creative_ae7_want_att()) */
@@ -182,6 +192,8 @@ struct ae7_state {
 	u32 path_rate;		/* the rate the card's clocks hold: 96000 (DSP path) or Direct's */
 	bool spdif_reclock;	/* the S/PDIF transmitter didn't enable: the next 44.1 kHz-family
 				 * set-up re-clocks the I2S to 48 kHz first (the AE-9's fix) */
+	bool spdif_hold;	/* Direct Mode at 44.1/88.2 kHz: the S/PDIF transmitter feeds the
+				 * DAC, optical out's converter 0x05 stays unbound (pcm.c) */
 	int dac01, dac0a, dac0b, dac40;	/* the last read-backs (-1: not read) */
 	int pin43, i2s_clk, i2s_rate, tx_ctl;	/* the CA0132's: PLL/PMU 0x43, 0x189000,
 						 * 0x189024, 0x18a020 (-1: not read) */
@@ -191,7 +203,7 @@ struct ae7_state {
 	bool lock_wait;		/* this start's lock bit read 0: polled alone until it is 1 */
 	unsigned int lock_ms;	/* the last wait for the lock, from lock_from (0: none) */
 	unsigned int lock_waits, lock_late;	/* since load: waits, waits past AE7_LOCK_WAIT_MS */
-	struct snd_kcontrol *gain_ctl, *out_ctl, *filter_ctl, *direct_ctl;
+	struct snd_kcontrol *gain_ctl, *out_ctl, *filter_ctl, *direct_ctl, *input_ctl;
 	/* kit 10: SBX and the DSP's output block (creative_ae7_fx.c) */
 	bool fx_armed;		/* the probe's fx state is in (probe_done): brackets may run */
 	bool fx_pending;	/* the heartbeat sends a bracket (a bring-up, an output switch) */

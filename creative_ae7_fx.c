@@ -55,7 +55,6 @@ static const struct ae7_spk {
 	{ 8, true },	/* 5.1 */
 };
 
-#define AE7_F_100US	0x38d1b717	/* 1.0e-4 s: the INF's CalibDelay on Center/Sub/Rear */
 #define AE7_SPK_DEFAULT	0		/* Speaker Config 2.0 on the AE-7 (design decision 7) */
 
 /* the X-Bass state every block carries: 18 = on (in the DSP's path only), 19 = its level */
@@ -105,11 +104,20 @@ void creative_ae7_fx_out_block(struct creative_chip *chip)
 	} else {
 		chip->ae7.block_kind = chip->hu_output ? "headphones without virtualization, DSP mode" :
 				       "speakers, DSP mode";
+		/* the speakers' levels and delays (kit 12: the speaker setup's,
+		 * AE9_CAP_SPK_SETUP; at their defaults 0 dB, and 0 / 100 us,
+		 * Windows' first block after a select), and after a change that
+		 * was only stored (spk_stale: set in Direct Mode, say; review F1).
+		 * The flag is cleared before the values are read, so a change
+		 * stored meanwhile marks the next block again. */
+		if (READ_ONCE(fx->spk_stale))
+			chip->ae7.cal_pending = true;
 		if (chip->ae7.cal_pending) {
+			WRITE_ONCE(fx->spk_stale, false);
 			for (i = 0; i < 6; i++)
-				fx_send(chip, FX_MID_OUT, 0x21 + i, 0, false);
+				fx_send(chip, FX_MID_OUT, 0x21 + i, spk_level_val(fx, i), false);
 			for (i = 0; i < 6; i++)
-				fx_send(chip, FX_MID_OUT, 0x31 + i, i < 2 ? 0 : AE7_F_100US, false);
+				fx_send(chip, FX_MID_OUT, 0x31 + i, spk_delay_val(chip, i), false);
 			chip->ae7.cal_pending = false;
 		}
 		fx_send(chip, FX_MID_MASTER, 0x04, fx_f32(spk->cfg, 1), true);
@@ -119,8 +127,17 @@ void creative_ae7_fx_out_block(struct creative_chip *chip)
 	fx_send(chip, FX_MID_OUT, 0x18, fx_f32(fx_eff(fx) && fx->on[FX_BASS], 1), false);
 	fx_send(chip, FX_MID_SPKEQ, 0x01, 0, false);
 	fx_hp_sync_locked(chip, false);
+	/* bass redirection: "Bass Redirect Switch" in a config with a sub (on
+	 * at load: Windows' W2 state). Windows' W2 blocks send 0x15 alone; a
+	 * live change sends the crossover and sub boost after it (W7, fx.c's
+	 * controls). Ours: those two in the block too when they aren't the
+	 * defaults (80 Hz, off), so a bring-up keeps a user's setting; at the
+	 * defaults the block is W2's */
 	fx_send(chip, FX_MID_OUT, 0x15,
-		fx_f32(!fx->direct && !fx_hp_virt(chip) && spk->sub, 1), false);
+		fx_f32(!fx->direct && !fx_hp_virt(chip) && fx_redir_on(chip), 1), false);
+	if (!fx->direct && !fx_hp_virt(chip) && fx_redir_on(chip) &&
+	    (fx->xover != XOVER_DEF || fx->sub_gain))
+		fx_send_redirect(chip, false);
 	chip->ae7.sub_1a1d = !fx->direct && !fx_hp_virt(chip) && spk->sub;
 	chip->ae7.block_sent = true;
 	chip->ae7.blocks++;
@@ -206,6 +223,8 @@ void creative_ae7_probe_done(struct creative_chip *chip)
 	mutex_lock(&chip->ae7.path_mutex);
 	fx->direct = chip->ae7.direct;
 	fx->spk = AE7_SPK_DEFAULT;
+	if (!chip->ae7.fx_armed)
+		fx->bass_redirect = true;	/* Windows' W2 state (kit 10's blocks) */
 	fx->dead = chip->dsp_halted;
 	fx->fails = 0;
 	fx->hp_loaded = 0;

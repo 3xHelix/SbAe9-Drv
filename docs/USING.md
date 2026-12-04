@@ -179,10 +179,13 @@ Two stages, as in Windows.
 - **"SBX Switch"** then turns the effects on or off, and "Speaker Config"
   (2.0 or 2.1, default 2.1 as Windows) tells the DSP your speaker setup.
 - With both, the "FX Surround / Dialog Plus / Smart Volume / Crystalizer /
-  Bass" switches and volumes (0-100), "FX Smart Volume Mode", "EQ Switch",
-  "EQ Preset" (Windows' 20 presets, Flat to Stadium), "EQ Pre-gain" and ten
-  bands (31 Hz-16 kHz, -12..+12 dB) and "Scout Mode Switch" act; otherwise
-  they are greyed out and keep their values.
+  Bass" switches and volumes (0-100), "FX Smart Volume Mode" and "Scout Mode
+  Switch" act; otherwise they are greyed out and keep their values.
+- **The EQ** ("EQ Switch", "EQ Preset" with Windows' 20 presets, Flat to
+  Stadium, "EQ Pre-gain" and ten bands, 31 Hz-16 kHz, -12..+12 dB) **acts with
+  Direct Mode off, SBX on or off.** On the AE-7 it needs SBX on too. Scout
+  Mode brings its own EQ curve and belongs to SBX: with Scout on and SBX off
+  neither that curve nor your EQ is heard, and your EQ is back with Scout off.
 - **DSP mode plays at the same level as Direct Mode** (since 0.12.11;
   before, it was 6 dB quieter and only half the samples reached the DACs).
   **If you're coming from an older version, turn the volume down before you
@@ -356,8 +359,9 @@ In PipeWire each is its own source of the AE-9's card profile.
 - **What U Hear:** records what the card plays, `hw:AE9,2` ("AE-9 What U
   Hear"), next to the mic and optical in
   (`arecord -D hw:AE9,2 -c 2 -r 96000 -f S32_LE out.wav`). It works in Direct
-  Mode and through the DSP; with SBX off it's the stream exactly as sent (a
-  test tone comes back level-exact on both channels). In PipeWire it runs at
+  Mode and through the DSP; with SBX and the EQ off it's the stream exactly as
+  sent (a test tone comes back level-exact on both channels). In DSP mode it
+  records the EQ too, with SBX on or off. In PipeWire it runs at
   PipeWire's rate (48 or 96 kHz; SbAe9-SBC can pin it). With the 5.1 output
   profile ("Analog Surround 5.1 Output + Analog Stereo Input") it records the
   six channels your speakers get, instead of a stereo copy ("What U Hear"
@@ -374,13 +378,13 @@ In PipeWire each is its own source of the AE-9's card profile.
 Both ways, stereo, on the card's optical jacks.
 
 - **Optical out** is its own output: PCM device 4, `hw:AE9,4` ("AE-9 Optical
-  Out"; the "Optical Out" output in PipeWire), its own stream at 44.1-192 kHz,
+  Out"; the "Optical Out" output in PipeWire), its own stream at 44.1-192 kHz (44.1-96 kHz on the AE-7),
   16-bit or 24-bit in 32. It takes the stream as the app sends it, before the
   DSP: no SBX on it, and app volume shows on it but the knob and system volume
   don't (those set the card's analog output). Your receiver sets the level.
   "Optical Out Playback Switch" turns it off
   (`amixer -c AE9 cset name='Optical Out Playback Switch' off`).
-- **Mirror:** "Optical Out Mirror Switch" (off by default) makes the optical
+- **Mirror** (AE-9 only): "Optical Out Mirror Switch" (off by default) makes the optical
   jack also play what the main output plays while nothing is sent to it,
   whenever that's stereo at 24-bit (the default "PCM Bit Depth") up to
   192 kHz. It's silent at 32-bit, at 384 kHz and in 5.1 (S/PDIF carries

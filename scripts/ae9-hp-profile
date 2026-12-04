@@ -424,8 +424,8 @@ def install(path, key, name=None):
     slots[n] = (key, name)
     write_slots(slots)
     print(f'{dst}: installed as "{name}" (custom slot {n + 1}). Pick it in SbAe9-SBC or with\n'
-          f"  amixer -c {card_id()} cset name='Headphone Profile' '{name}'\n"
-          '(if it was already picked, the new file loads by itself once nothing plays)')
+          + ''.join(f"  amixer -c {c} cset name='Headphone Profile' '{name}'\n" for c in card_ids())
+          + '(if it was already picked, the new file loads by itself once nothing plays)')
     if atomic():
         try:
             active = 'firmware_class.path=/etc/firmware' in open('/proc/cmdline').read().split()
@@ -474,13 +474,26 @@ def add(model, key, name=None):
         install(binp, key, name or model)
 
 
-def card_id():
-    """The ALSA id to name in hints: AE9, or AE7 on a PC with only the
-    Sound Blaster AE-7 (custom profiles work there too, tested on a Tsi381
-    card)."""
-    if not os.path.exists('/proc/asound/AE9') and os.path.exists('/proc/asound/AE7'):
-        return 'AE7'
-    return 'AE9'
+def card_ids(sysfs='/sys'):
+    """The ALSA ids to name in hints: every card our driver registered (an
+    AE-9, a Sound Blaster AE-7, a second one as AE7_1 or a name the user set),
+    found by its driver as ae9-full-dump does. None loaded: AE9."""
+    ids = []
+    base = os.path.join(sysfs, 'class/sound')
+    try:
+        cards = sorted((c for c in os.listdir(base) if re.fullmatch(r'card[0-9]+', c)),
+                       key=lambda c: int(c[4:]))
+    except OSError:
+        cards = []
+    for c in cards:
+        drv = os.path.basename(os.path.realpath(os.path.join(base, c, 'device/driver')))
+        if drv != 'snd-hda-codec-creative-ae9':
+            continue
+        try:
+            ids.append(open(os.path.join(base, c, 'id')).read().strip())
+        except OSError:
+            pass
+    return ids or ['AE9']
 
 
 def main(a):

@@ -223,6 +223,7 @@ void creative_ae9_dma_quiesce(struct creative_chip *chip)
 {
 	u16 g = readw(chip->hda_regs + AZX_REG_GCAP);
 	unsigned int n, i, stopped = 0;
+	unsigned long flags;
 	u32 ctl;
 
 	if (g == 0xffff)
@@ -232,7 +233,8 @@ void creative_ae9_dma_quiesce(struct creative_chip *chip)
 		unsigned int base = 0x80 + i * 0x20;
 
 		ctl = readl(chip->hda_regs + base + AZX_REG_SD_CTL);
-		if (!(ctl & SD_CTL_DMA_START))
+		/* all ones: a bad read, nothing to write back */
+		if (ctl == ~0U || !(ctl & SD_CTL_DMA_START))
 			continue;
 		/* RUN, IOCE, FEIE, DEIE off */
 		writel(ctl & SD_CTL_WMASK & ~(SD_CTL_DMA_START | 0x1c),
@@ -240,9 +242,12 @@ void creative_ae9_dma_quiesce(struct creative_chip *chip)
 		ae9_sd_wait_stopped(chip, base, "at the hang");
 		stopped |= 1u << i;
 	}
-	/* no stream interrupts either (keep CIE/GIE for the controller) */
+	/* no stream interrupts either (keep CIE/GIE for the controller);
+	 * chip->lock against a stream start's read-modify-write */
+	spin_lock_irqsave(&chip->lock, flags);
 	writel(readl(chip->hda_regs + AZX_REG_INTCTL) & 0xc0000000,
 	       chip->hda_regs + AZX_REG_INTCTL);
+	spin_unlock_irqrestore(&chip->lock, flags);
 	dev_err(chip->dev, "card stopped answering: stream DMA stopped (descriptors 0x%x)\n", stopped);
 }
 
@@ -642,12 +647,23 @@ static const struct snd_kcontrol_new pcm_bits_control = {
 #define AE9_SPDIF_IN_NID	0x09
 #define AE9_SPDIF_IN_PIN	0x0e
 
-/* one verb to codec 2: 12-bit verb + 8-bit payload, or (verb < 0x10)
- * a 4-bit verb + 16-bit payload (0x2 = converter format) */
+/*
+ * The codec with the optical converter: codec 2 on the AE-9; on the AE-7
+ * codec 1, the CA0132's own converter 0x05 -> pin 0x0c (W7: Windows' AE-7
+ * optical out, its start-up already sets the converter's digital words and
+ * the pin, creative_ae7_seq.c)
+ */
+static unsigned int ae9_spdif_cad(const struct creative_chip *chip)
+{
+	return chip->board && chip->board->subsys == CREATIVE_SUBSYS_AE7 ? 1 : AE9_SPDIF_CAD;
+}
+
+/* one verb to the optical codec: 12-bit verb + 8-bit payload, or (verb <
+ * 0x10) a 4-bit verb + 16-bit payload (0x2 = converter format) */
 static int ae9_spdif_verb_resp(struct creative_chip *chip, unsigned int nid,
 			       unsigned int verb, unsigned int payload, u32 *resp)
 {
-	u32 v = (AE9_SPDIF_CAD << 28) | (nid << 20);
+	u32 v = (ae9_spdif_cad(chip) << 28) | (nid << 20);
 
 	v |= verb < 0x10 ? (verb << 16) | (payload & 0xffff) :
 			   (verb << 8) | (payload & 0xff);
@@ -718,6 +734,11 @@ static void ae9_spdif_out_apply_locked(struct creative_chip *chip)
 	if (chip->spdif_out && fmt && (fmt & 0xf) == 1 && ((fmt >> 4) & 0x7) <= 3 &&
 	    ((fmt >> 11) & 0xf) != 0xb)
 		want = (u32)nonaudio << 24 | (u32)fmt << 8 | (tag << 4);
+	/* the AE-7 in Direct Mode at 44.1/88.2 kHz: its S/PDIF transmitter
+	 * carries the stream to the DAC (creative_ae7_direct_start()), so
+	 * converter 0x05 stays unbound (optical silent) until the path changes */
+	if (READ_ONCE(chip->ae7.spdif_hold))
+		want = 0;
 	if (want && want != chip->spdif_out_sent) {
 		/* unbound first: Windows changes format and flag only on an
 		 * unbound converter. Switching from the mirror (tag 1, 24-bit)
@@ -751,6 +772,12 @@ static void ae9_spdif_out_apply(struct creative_chip *chip)
 	mutex_lock(&chip->spdif_mutex);
 	ae9_spdif_out_apply_locked(chip);
 	mutex_unlock(&chip->spdif_mutex);
+}
+
+/* the same from another file (the AE-7's path switch, creative_ae7_core.c) */
+void creative_ae9_spdif_out_refresh(struct creative_chip *chip)
+{
+	ae9_spdif_out_apply(chip);
 }
 
 static int spdif_out_get(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
@@ -2275,13 +2302,17 @@ static int creative_ae9_opt_open(struct snd_pcm_substream *substream)
 	runtime->hw.formats = SNDRV_PCM_FMTBIT_S16_LE | SNDRV_PCM_FMTBIT_S32_LE;
 	runtime->hw.channels_min = 2;
 	runtime->hw.channels_max = 2;
-	/* no 176.4 kHz: converter 0x05's rate list (param 0x0a = 0x000a05e0,
-	 * Windows' boot read) has 44.1/48/88.2/96/192 */
+	/* no 176.4 kHz: converter 0x05's rate list (param 0x0a, Windows' boot
+	 * read) is 0x000a05e0 on the AE-9 (codec 2): 44.1/48/88.2/96/192, and
+	 * 0x000a01e0 on the AE-7 (codec 1, W7 seq 792): 44.1/48/88.2/96 only */
 	runtime->hw.rates = SNDRV_PCM_RATE_44100 | SNDRV_PCM_RATE_48000 |
-			    SNDRV_PCM_RATE_88200 | SNDRV_PCM_RATE_96000 |
-			    SNDRV_PCM_RATE_192000;
+			    SNDRV_PCM_RATE_88200 | SNDRV_PCM_RATE_96000;
+	runtime->hw.rate_max = 96000;
+	if (ae9_has(chip, AE9_CAP_CODEC2)) {
+		runtime->hw.rates |= SNDRV_PCM_RATE_192000;
+		runtime->hw.rate_max = 192000;
+	}
 	runtime->hw.rate_min = 44100;
-	runtime->hw.rate_max = 192000;
 	runtime->hw.buffer_bytes_max = CREATIVE_PCM_BUF_MAX;
 	runtime->hw.period_bytes_min = 4096;
 	runtime->hw.period_bytes_max = 128 * 1024;
@@ -2545,17 +2576,19 @@ static void creative_ae9_opt_iec958_new(struct creative_chip *chip, int device)
 
 static void creative_ae9_opt_new(struct creative_chip *chip)
 {
+	const char *name = chip->board && chip->board->subsys == CREATIVE_SUBSYS_AE7 ?
+			   "AE-7 Optical Out" : "AE-9 Optical Out";
 	struct snd_pcm *pcm;
 	int ret;
 
-	ret = snd_pcm_new(chip->card, "AE-9 Optical Out", 4, 1, 0, &pcm);
+	ret = snd_pcm_new(chip->card, name, 4, 1, 0, &pcm);
 	if (ret < 0) {
-		dev_warn(chip->dev, "AE-9 Optical Out device not added (%d)\n", ret);
+		dev_warn(chip->dev, "%s device not added (%d)\n", name, ret);
 		return;
 	}
 	pcm->private_data = chip;
 	ae9_pcm_track(chip, pcm);
-	strscpy(pcm->name, "AE-9 Optical Out", sizeof(pcm->name));
+	strscpy(pcm->name, name, sizeof(pcm->name));
 	snd_pcm_set_ops(pcm, SNDRV_PCM_STREAM_PLAYBACK,
 			&creative_ae9_opt_pcm_ops);
 	snd_pcm_lib_preallocate_pages_for_all(pcm, SNDRV_DMA_TYPE_DEV,
@@ -2792,8 +2825,10 @@ static int creative_ae9_cap_prepare(struct snd_pcm_substream *substream)
 	}
 	/* Voice Clarity: the route-in goes inside the start block, after the
 	 * format and before the bind, as Windows (creative_ae9_cap_start) */
+	/* (the AE-7's Line-In, ADC 0x08: no voice processor, cap_adc set) */
 	if (!chip->cap_start_sent) {
-		creative_ae9_cap_start(chip, AE9_CV_WANT(chip) && !chip->cv.route_on);
+		creative_ae9_cap_start(chip, AE9_CV_WANT(chip) && !chip->cv.route_on &&
+				       !chip->cap_adc);
 		chip->cap_start_sent = 1;
 		ae9_dbg(chip, "capture prepare: SD_FMT=0x%04x\n",
 			 creative_hda_readw(chip, base + AZX_REG_SD_FORMAT));
@@ -3204,6 +3239,8 @@ static void ae9_sense_work(struct work_struct *w)
 	u32 sense = 0, lpib;
 	bool sig, restart = false;
 
+	if (READ_ONCE(chip->unloading))
+		return;
 	if (!ss || !ss->runtime || ss->runtime->state != SNDRV_PCM_STATE_RUNNING)
 		return;		/* stopped: the next start queues this again */
 	if (chip->card_gone || chip->card_hung ||
@@ -3245,6 +3282,18 @@ static void ae9_sense_work(struct work_struct *w)
 	}
 again:
 	queue_delayed_work(chip->wq, &st->sense_work, HZ);
+}
+
+/*
+ * At a shutdown or an unload ("unloading" set: it doesn't queue itself
+ * again). A forced reboot (reboot -f) comes with the recording still open:
+ * the watch went on sending its verb through the power-down. A card
+ * without optical in never set it up.
+ */
+void creative_ae9_sense_stop(struct creative_chip *chip)
+{
+	if (chip->xcap[0].sense_work.work.func)
+		cancel_delayed_work_sync(&chip->xcap[0].sense_work);
 }
 
 static snd_pcm_uframes_t

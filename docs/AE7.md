@@ -4,9 +4,11 @@ Since 0.13.0 the driver also runs the **Creative Sound Blaster AE-7** (PCI
 `1102:0010`, subsystem `1102:0081`). Back to the [README](../README.md).
 
 It's **experimental and opt-in**: the driver leaves an AE-7 alone until you
-turn it on. So far it has been tested on **two cards**: one by
-[s3boun3t](https://github.com/s3boun3t), through eleven rounds of test kits
-(ASMedia bridge), and one by Kyr (Tsi381 bridge).
+turn it on. So far it has been tested on **three cards**: one by
+[s3boun3t](https://github.com/s3boun3t), through fifteen rounds of test kits
+and Windows captures (ASMedia bridge), one by
+[craciunoiuc](https://github.com/craciunoiuc) (ASMedia bridge) and one by Kyr
+(Tsi381 bridge).
 If you have an AE-7, reports are very welcome, good or bad
 ([issues](https://github.com/3xHelix/SbAe9-Drv/issues)).
 
@@ -29,21 +31,28 @@ an AE-7.
 
 ## What works
 
-On the tester's card, in 0.13.0:
+On the testers' cards, in 0.14.0:
 
 - **Playback** on the headphones (the Audio Control Module) and the Front
   jack (line out). "Head Unit Output" picks one: Headphones or Speakers
   (the Front jack). Each output keeps its own volume.
-- **DSP mode** (the start-up default, "Direct Mode Switch" off) at 48 kHz,
-  stereo or 6 channels.
+- **DSP mode** (the start-up default, "Direct Mode Switch" off) at 44.1, 48,
+  88.2 and 96 kHz, stereo or 6 channels (48 kHz only until 0.13.1).
 - **Direct Mode** ("Direct Mode Switch" on): straight to the DAC at 44.1,
   48, 88.2, 96, 192 and 384 kHz, stereo. 176.4 kHz isn't offered (Windows
   refuses it on the AE-7 too).
 - **A 6-channel (5.1) stream and "Speaker Config"** (2.0, 2.1, 4.0, 4.1,
-  5.1), in DSP mode at 48 kHz. The front pair is proven, and the
-  subwoofer (LFE) channel was felt on a 5.1 speaker set through the C/Sub
-  jack; **the Rear jack and the C/Sub jack's center channel haven't been
-  confirmed by ear yet**.
+  5.1), in DSP mode: front, rear, center and subwoofer each from the
+  right jack, checked by ear on a 5.1 speaker set.
+- **The speaker setup** (0.14.0), with the AE-9's controls: "Bass Redirect
+  Switch", its crossover, "Bass Redirect Sub Boost Switch", and a level
+  (-12 to 0 dB on the AE-7) and a distance per speaker. With Bass Redirect on,
+  the subwoofer plays quieter than with it off (heard on an AE-7, measured
+  on an AE-9); whether Windows does the same is being checked.
+- **Optical out** (0.14.0): its own output, PCM device 4 (`hw:AE7,4`, the
+  "Optical Out" output in PipeWire), at 44.1, 48, 88.2 and 96 kHz, 16-bit or
+  24-bit, with "Optical Out Playback Switch". It's silent while Direct Mode
+  plays 44.1 or 88.2 kHz (the card's S/PDIF transmitter feeds the DAC then).
 - **Volume:** "Master Playback Volume", 0 to 180 = -90 to 0 dB in 0.5 dB
   steps, is the DAC's own volume, and the desktop slider drives it.
   "Headphone Gain" (Low, Normal, High) and "DAC Filter" (Fast Roll Off,
@@ -56,7 +65,8 @@ On the tester's card, in 0.13.0:
 - **What U Hear** (what the card plays) at 44.1 and 48 kHz.
 - **SBX** (Surround, Crystalizer, Bass, Dialog Plus, Smart Volume), the EQ,
   Scout Mode and headphone virtualization, with Direct Mode off, with the
-  same controls as on the AE-9. **On the AE-7, "Headphone Virtualization
+  same controls as on the AE-9. **The EQ works with SBX off too** (0.14.0,
+  as on Windows). **On the AE-7, "Headphone Virtualization
   Switch" stays on** (setting it off changes nothing; a mixer snaps back to
   on). To listen on headphones without virtualization, turn **SBX Surround**
   off, or use **Direct Mode**, which skips the DSP: the ways Creative's
@@ -77,20 +87,18 @@ On the tester's card, in 0.13.0:
 - "Card Answering", "Driver Health" and "Card Model", as on the AE-9.
 
 The AE-7's PipeWire profile (installed with the packages) gives the desktop
-the stereo output, the 5.1 output (with Direct Mode off), the mic and What U
-Hear.
+the stereo output, the 5.1 output (with Direct Mode off), the optical output,
+the mic and What U Hear.
 
 ## Not yet
 
-- **Line-In mode:** the Line-in / Mic-in jack records as a mic only.
-- **Mic monitor**, **optical out**, **the LED**, **native DSD64**.
-- **The Rear jack and the C/Sub jack's center channel confirmed by ear**
-  (see above).
-- **Bass Redirect and the speakers' levels and distances** (the AE-9's
-  speaker setup).
-- **DSP mode at rates other than 48 kHz.** PipeWire plays at 48 kHz unless
-  told otherwise, so this only matters with a forced rate: use Direct Mode
-  for 44.1 to 384 kHz.
+- **Line-In mode** (experimental): "Multipurpose Input Select" (0.14.0)
+  switches the Line-in / Mic-in jack between Microphone and Line-In, and is
+  refused while something records, as on Windows. But in the only test with
+  a real source so far, Line-In recorded near-silence: use Microphone mode.
+- **The optical mirror** (the main output on optical too), **Dolby / DTS on
+  optical**, **the mic monitor**, **native DSD64**. The mirror and Dolby /
+  DTS are being tested for 0.14.1.
 
 ## The ASMedia bridge and the kernel's driver
 

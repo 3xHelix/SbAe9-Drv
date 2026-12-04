@@ -97,6 +97,44 @@ static void cold_param_c2(struct ae9_cold *c, u8 nid, u8 par)
 }
 
 /*
+ * A codec 1 widget's power state read (Windows' read, in its place) and, if
+ * it was left asleep, the widget woken: each has a power state of its own,
+ * which the function group's wake, its double reset and a warm reboot leave
+ * as it is (s3boun3t's ZxR: mic pin 0x12 and ADC 0x07 left in D3 by
+ * the in-tree driver, the mic silent until each got its own D0). Windows does
+ * the same on the AE-7 (capture 1: 0x33 read, 705 D0, node by node); our
+ * captured start-ups found everything awake and have only the reads. The set
+ * state counts, as for the groups; an answer with bits no power state has
+ * (all-ones: the card gone) or a failed read changes nothing. Read back until
+ * there (50 ms at most), then on either way: a widget asleep is one path
+ * silent, not a reason to stop the start.
+ */
+static void cold_widget_wake(struct ae9_cold *c, u8 nid)
+{
+	u32 get = creative_ae9_verb(AE9_CAD, nid, AC_VERB_GET_POWER_STATE, 0);
+	u32 was = 0, now = 0;
+	unsigned int i;
+	int ret;
+
+	if (cold_verb(c, get, &was) < 0 || (was & ~0x7ffU) || !(was & AC_PWRST_SETTING))
+		return;
+	ret = creative_ae9_cold_verb(c->chip, creative_ae9_verb(AE9_CAD, nid,
+								AC_VERB_SET_POWER_STATE,
+								AC_PWRST_D0), &now);
+	for (i = 0; ret >= 0 && i < 50; i++) {
+		ret = creative_ae9_cold_verb(c->chip, get, &now);
+		if (ret >= 0 && !(now & ~0x7ffU) && !(now & (AC_PWRST_SETTING | AC_PWRST_ACTUAL))) {
+			dev_info(c->chip->dev, "codec 1 node 0x%02x was asleep (0x%x): woken\n",
+				 nid, was);
+			return;
+		}
+		usleep_range(1000, 1100);
+	}
+	dev_warn(c->chip->dev, "codec 1 node 0x%02x was asleep (0x%x) and didn't wake (0x%x, %d)\n",
+		 nid, was, now, ret < 0 ? ret : 0);
+}
+
+/*
  * A pin's configuration default, byte 0 first (as mainline's set_pincfg()),
  * codec 1 or 2
  */
@@ -1322,8 +1360,9 @@ static void pre_codec1_params(struct ae9_cold *c)
  * by node its connection list length and list and its power state; each
  * converter and pin the AE-9 doesn't use goes to D3 (pin 0x11 and ADC 0x08,
  * pin 0x0c and converter 0x05, pin 0x0d and converter 0x06, converter 0x04,
- * pin 0x18 and node 0x17). Entries 555-666 (tap seq 1110-1333); the reads'
- * answers aren't used.
+ * pin 0x18 and node 0x17). Entries 555-666 (tap seq 1110-1333). The power
+ * reads of what the AE-9 uses are cold_widget_wake()'s; the other reads'
+ * answers aren't used (converter 0x04 goes to D3 here in any case).
  */
 static void pre_codec1_widgets(struct ae9_cold *c)
 {
@@ -1363,8 +1402,8 @@ static void pre_codec1_widgets(struct ae9_cold *c)
 	cold_param(c, 0x07, AC_PAR_CONNLIST_LEN);
 	cold_param(c, 0x07, AC_PAR_CONNLIST_LEN);
 	cold_send(c, 0x07, AC_VERB_GET_CONNECT_LIST, 0);
-	cold_send(c, 0x12, AC_VERB_GET_POWER_STATE, 0);
-	cold_send(c, 0x07, AC_VERB_GET_POWER_STATE, 0);
+	cold_widget_wake(c, 0x12);
+	cold_widget_wake(c, 0x07);
 	cold_param(c, 0x08, AC_PAR_CONNLIST_LEN);
 	cold_param(c, 0x08, AC_PAR_CONNLIST_LEN);
 	cold_param(c, 0x08, AC_PAR_CONNLIST_LEN);
@@ -1377,20 +1416,20 @@ static void pre_codec1_widgets(struct ae9_cold *c)
 	cold_param(c, 0x09, AC_PAR_CONNLIST_LEN);
 	cold_param(c, 0x09, AC_PAR_CONNLIST_LEN);
 	cold_send(c, 0x09, AC_VERB_GET_CONNECT_LIST, 0);
-	cold_send(c, 0x0e, AC_VERB_GET_POWER_STATE, 0);
-	cold_send(c, 0x09, AC_VERB_GET_POWER_STATE, 0);
+	cold_widget_wake(c, 0x0e);
+	cold_widget_wake(c, 0x09);
 	cold_param(c, 0x0a, AC_PAR_CONNLIST_LEN);
 	cold_param(c, 0x0a, AC_PAR_CONNLIST_LEN);
 	cold_param(c, 0x0a, AC_PAR_CONNLIST_LEN);
 	cold_send(c, 0x0a, AC_VERB_GET_CONNECT_LIST, 0);
-	cold_send(c, 0x13, AC_VERB_GET_POWER_STATE, 0);
-	cold_send(c, 0x0a, AC_VERB_GET_POWER_STATE, 0);
+	cold_widget_wake(c, 0x13);
+	cold_widget_wake(c, 0x0a);
 	cold_param(c, 0x0b, AC_PAR_CONNLIST_LEN);
 	cold_param(c, 0x0b, AC_PAR_CONNLIST_LEN);
 	cold_param(c, 0x0b, AC_PAR_CONNLIST_LEN);
 	cold_send(c, 0x0b, AC_VERB_GET_CONNECT_LIST, 0);
-	cold_send(c, 0x0b, AC_VERB_GET_POWER_STATE, 0);
-	cold_send(c, 0x02, AC_VERB_GET_POWER_STATE, 0);
+	cold_widget_wake(c, 0x0b);
+	cold_widget_wake(c, 0x02);
 	cold_param(c, 0x0c, AC_PAR_CONNLIST_LEN);
 	cold_param(c, 0x0c, AC_PAR_CONNLIST_LEN);
 	cold_param(c, 0x0c, AC_PAR_CONNLIST_LEN);
@@ -1412,14 +1451,14 @@ static void pre_codec1_widgets(struct ae9_cold *c)
 	cold_param(c, 0x0f, AC_PAR_CONNLIST_LEN);
 	cold_param(c, 0x0f, AC_PAR_CONNLIST_LEN);
 	cold_send(c, 0x0f, AC_VERB_GET_CONNECT_LIST, 0);
-	cold_send(c, 0x0f, AC_VERB_GET_POWER_STATE, 0);
+	cold_widget_wake(c, 0x0f);
 	cold_send(c, 0x04, AC_VERB_GET_POWER_STATE, 0);
 	cold_param(c, 0x10, AC_PAR_CONNLIST_LEN);
 	cold_param(c, 0x10, AC_PAR_CONNLIST_LEN);
 	cold_param(c, 0x10, AC_PAR_CONNLIST_LEN);
 	cold_send(c, 0x10, AC_VERB_GET_CONNECT_LIST, 0);
-	cold_send(c, 0x10, AC_VERB_GET_POWER_STATE, 0);
-	cold_send(c, 0x03, AC_VERB_GET_POWER_STATE, 0);
+	cold_widget_wake(c, 0x10);
+	cold_widget_wake(c, 0x03);
 	cold_param(c, 0x11, AC_PAR_CONNLIST_LEN);
 	cold_param(c, 0x11, AC_PAR_CONNLIST_LEN);
 	cold_param(c, 0x11, AC_PAR_CONNLIST_LEN);

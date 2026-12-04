@@ -133,6 +133,7 @@ MODULE_PARM_DESC(verb_log, "Log this many verbs/responses for debugfs creative_a
 struct vlog_ent { u32 val; u32 ex; u64 ns; };	/* ns: ktime, for timing diffs */
 static struct vlog_ent *vlog_buf;
 static atomic_t vlog_n = ATOMIC_INIT(0);
+static bool vlog_stale = true;	/* the next probe starts a new log */
 
 void creative_ae9_vlog(u32 val, u32 ex, bool is_resp)
 {
@@ -5338,6 +5339,7 @@ static int creative_ae9_probe(struct pci_dev *pdev,
 {
 	const struct creative_ae9_bar_layout *layout;
 	struct creative_chip *chip;
+	unsigned long flags;
 	int ret;
 
 	/* the AE-9 only, before anything is enabled or mapped */
@@ -5353,9 +5355,11 @@ static int creative_ae9_probe(struct pci_dev *pdev,
 
 	pci_set_master(pdev);
 
-	if (verb_log && !vlog_buf) {
-		vlog_buf = vzalloc(array_size(verb_log, sizeof(*vlog_buf)));
+	if (verb_log && vlog_stale) {
+		vlog_stale = false;
 		atomic_set(&vlog_n, 0);
+		if (!vlog_buf)
+			vlog_buf = vzalloc(array_size(verb_log, sizeof(*vlog_buf)));
 		dev_info(&pdev->dev, "verb_log: %s (%u entries)\n",
 			 vlog_buf ? "on" : "allocation failed", verb_log);
 	}
@@ -5535,6 +5539,12 @@ static int creative_ae9_probe(struct pci_dev *pdev,
 	}
 	chip->card->sync_irq = pdev->irq;
 	dev_info(chip->dev, "IRQ %d registered\n", pdev->irq);
+	/* and the interrupts on: corb_init() left GIE off until now */
+	spin_lock_irqsave(&chip->lock, flags);
+	chip->irq_on = true;
+	if (chip->corb_buf && !chip->card_gone)
+		creative_hda_writel(chip, AZX_REG_INTCTL, 0xc0000000);	/* no stream yet */
+	spin_unlock_irqrestore(&chip->lock, flags);
 
 	if (!chip->corb_buf && !chip->card_gone) {
 		ret = creative_ae9_corb_init(chip);
@@ -5737,11 +5747,14 @@ static void creative_ae9_win_shutdown(struct creative_chip *chip, const char *wh
 	}
 	creative_ae9_streams_down(chip);
 	dev_info(chip->dev, "shutdown (%s): Windows power-down sequence\n", why);
-	/* stop capture (SD0) and playback (SD4) DMA */
+	/* stop capture (SD0) and playback (SD4) DMA (all ones: a bad read,
+	 * nothing to write back) */
 	ctl = readl(chip->hda_regs + 0x80 + AZX_REG_SD_CTL);
-	writel((ctl & ~SD_CTL_DMA_START) & SD_CTL_WMASK, chip->hda_regs + 0x80 + AZX_REG_SD_CTL);
+	if (ctl != ~0U)
+		writel((ctl & ~SD_CTL_DMA_START) & SD_CTL_WMASK, chip->hda_regs + 0x80 + AZX_REG_SD_CTL);
 	ctl = readl(chip->hda_regs + 0x100 + AZX_REG_SD_CTL);
-	writel((ctl & ~SD_CTL_DMA_START) & SD_CTL_WMASK, chip->hda_regs + 0x100 + AZX_REG_SD_CTL);
+	if (ctl != ~0U)
+		writel((ctl & ~SD_CTL_DMA_START) & SD_CTL_WMASK, chip->hda_regs + 0x100 + AZX_REG_SD_CTL);
 	/* and any other that still runs (a reboot can find optical out or a
 	 * capture open): until 0.13.1 it ran through the whole power-down */
 	creative_ae9_sd_stop_running(chip, "at shutdown");
@@ -5804,6 +5817,7 @@ static void creative_ae9_stop_works(struct creative_chip *chip)
 	cancel_work_sync(&chip->resume_work);
 	cancel_work_sync(&chip->dead_work);
 	cancel_work_sync(&chip->pb_restart_work);
+	creative_ae9_sense_stop(chip);	/* the optical-in watch */
 	atomic_set(&chip->dma_running, 0);
 	ae9_cancel_timed_works(chip);
 }
@@ -5816,7 +5830,8 @@ static void creative_ae9_stop_works(struct creative_chip *chip)
  * kernel gave up on it ("irq 41: nobody cared" at every reboot, reported and
  * diagnosed by craciunoiuc, 0.13.0). The commands after this don't need the
  * interrupt: they poll the RIRB. chip->lock against the stream start's
- * INTCTL read-modify-write; the read-back so the write has landed first.
+ * INTCTL read-modify-write; the read-back so the write has landed first. A
+ * handler that looked before that is waited for (process context).
  */
 static void ae9_irq_hands_off(struct creative_chip *chip)
 {
@@ -5827,6 +5842,7 @@ static void ae9_irq_hands_off(struct creative_chip *chip)
 	(void)creative_hda_readl(chip, AZX_REG_INTCTL);
 	chip->suspended = true;
 	spin_unlock_irqrestore(&chip->lock, flags);
+	synchronize_irq(chip->pci->irq);
 }
 
 /* Reboot / power-off: same as Windows shutting down. */
@@ -5834,10 +5850,14 @@ static void creative_ae9_shutdown(struct pci_dev *pdev)
 {
 	struct creative_chip *chip = pci_get_drvdata(pdev);
 
-	if (!chip || chip->suspended)
+	if (!chip)
 		return;
 	creative_ae9_set_unloading(chip);
+	/* a resume still in its wait has "suspended" set: waited for before
+	 * that is looked at, or it brings the card up behind the shutdown */
 	creative_ae9_stop_works(chip);
+	if (chip->suspended)
+		return;
 	creative_ae9_dsd_abort(chip, "reboot/power-off");	/* native DSD (pcm_dsd) off */
 	ae9_irq_hands_off(chip);
 	creative_ae9_win_shutdown(chip, "reboot/power-off");
@@ -5857,8 +5877,10 @@ static void creative_ae9_remove(struct pci_dev *pdev)
 	debugfs_remove_recursive(chip->dbg_dir);
 	g_dbg_chip = NULL;
 	vlog_bar0 = vlog_bar2 = NULL;
-	vfree(vlog_buf);
-	vlog_buf = NULL;
+	/* a new log for the next probe. The buffer stays until the module
+	 * goes: verbs, register accesses (the IRQ handler's too) and a second
+	 * card still write into it */
+	vlog_stale = true;
 
 	/* card first: it closes open streams while the hardware still runs */
 	if (chip->card) {
@@ -6053,7 +6075,19 @@ static struct pci_driver creative_ae9_driver = {
 	.driver.pm	= pm_sleep_ptr(&creative_ae9_pm),
 };
 
-module_pci_driver(creative_ae9_driver);
+static int __init creative_ae9_init(void)
+{
+	return pci_register_driver(&creative_ae9_driver);
+}
+
+static void __exit creative_ae9_exit(void)
+{
+	pci_unregister_driver(&creative_ae9_driver);
+	vfree(vlog_buf);	/* verb_log */
+}
+
+module_init(creative_ae9_init);
+module_exit(creative_ae9_exit);
 
 /* the AE-7 (experimental): its core part, on this file's helpers */
 #include "creative_ae7_core.c"

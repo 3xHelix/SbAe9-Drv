@@ -79,7 +79,7 @@ card's PCIe bridge, and debugging. (Sound Blaster Command reads `pcm_rates`,
   silent.
 - `optical_mirror` (0, set at load; at runtime use the "Optical Out Mirror
   Switch" control, which this option mirrors): 1 = optical plays the main output while nothing plays to optical
-  out (device 4), as 0.9-0.12.0 did.
+  out (device 4), as 0.9-0.12.0 did. AE-9 only: the AE-7 has no mirror.
 
 ### Head unit
 

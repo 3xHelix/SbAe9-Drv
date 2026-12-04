@@ -246,8 +246,10 @@ static void ae7_codec1_params(struct ae9_cold *c)
  * list and power state. Unlike the AE-9, the AE-7 keeps pin 0x11 (its line
  * in) and ADC 0x08, pin 0x0c and converter 0x05 (optical out) and
  * converter 0x04 (the rear and C/Sub jacks) powered; only pin 0x0d,
- * converter 0x06, pin 0x18 and node 0x17 go to D3. The reads' answers
- * aren't used. Sent as captured: read repeats included.
+ * converter 0x06, pin 0x18 and node 0x17 go to D3. The power reads of what
+ * stays powered are cold_widget_wake()'s (Windows' 16, its capture 1 woke
+ * 15 of them); the other reads' answers aren't used. Sent as captured: read
+ * repeats included.
  */
 static void ae7_codec1_widgets(struct ae9_cold *c)
 {
@@ -285,38 +287,38 @@ static void ae7_codec1_widgets(struct ae9_cold *c)
 	cold_param(c, 0x07, AC_PAR_CONNLIST_LEN);
 	cold_param(c, 0x07, AC_PAR_CONNLIST_LEN);
 	cold_send(c, 0x07, AC_VERB_GET_CONNECT_LIST, 0);
-	cold_send(c, 0x12, AC_VERB_GET_POWER_STATE, 0);
-	cold_send(c, 0x07, AC_VERB_GET_POWER_STATE, 0);
+	cold_widget_wake(c, 0x12);
+	cold_widget_wake(c, 0x07);
 	cold_param(c, 0x08, AC_PAR_CONNLIST_LEN);
 	cold_param(c, 0x08, AC_PAR_CONNLIST_LEN);
 	cold_param(c, 0x08, AC_PAR_CONNLIST_LEN);
 	cold_send(c, 0x08, AC_VERB_GET_CONNECT_LIST, 0);
-	cold_send(c, 0x11, AC_VERB_GET_POWER_STATE, 0);
-	cold_send(c, 0x08, AC_VERB_GET_POWER_STATE, 0);
+	cold_widget_wake(c, 0x11);
+	cold_widget_wake(c, 0x08);
 	cold_param(c, 0x09, AC_PAR_CONNLIST_LEN);
 	cold_param(c, 0x09, AC_PAR_CONNLIST_LEN);
 	cold_param(c, 0x09, AC_PAR_CONNLIST_LEN);
 	cold_send(c, 0x09, AC_VERB_GET_CONNECT_LIST, 0);
-	cold_send(c, 0x0e, AC_VERB_GET_POWER_STATE, 0);
-	cold_send(c, 0x09, AC_VERB_GET_POWER_STATE, 0);
+	cold_widget_wake(c, 0x0e);
+	cold_widget_wake(c, 0x09);
 	cold_param(c, 0x0a, AC_PAR_CONNLIST_LEN);
 	cold_param(c, 0x0a, AC_PAR_CONNLIST_LEN);
 	cold_param(c, 0x0a, AC_PAR_CONNLIST_LEN);
 	cold_send(c, 0x0a, AC_VERB_GET_CONNECT_LIST, 0);
-	cold_send(c, 0x13, AC_VERB_GET_POWER_STATE, 0);
-	cold_send(c, 0x0a, AC_VERB_GET_POWER_STATE, 0);
+	cold_widget_wake(c, 0x13);
+	cold_widget_wake(c, 0x0a);
 	cold_param(c, 0x0b, AC_PAR_CONNLIST_LEN);
 	cold_param(c, 0x0b, AC_PAR_CONNLIST_LEN);
 	cold_param(c, 0x0b, AC_PAR_CONNLIST_LEN);
 	cold_send(c, 0x0b, AC_VERB_GET_CONNECT_LIST, 0);
-	cold_send(c, 0x0b, AC_VERB_GET_POWER_STATE, 0);
-	cold_send(c, 0x02, AC_VERB_GET_POWER_STATE, 0);
+	cold_widget_wake(c, 0x0b);
+	cold_widget_wake(c, 0x02);
 	cold_param(c, 0x0c, AC_PAR_CONNLIST_LEN);
 	cold_param(c, 0x0c, AC_PAR_CONNLIST_LEN);
 	cold_param(c, 0x0c, AC_PAR_CONNLIST_LEN);
 	cold_send(c, 0x0c, AC_VERB_GET_CONNECT_LIST, 0);
-	cold_send(c, 0x0c, AC_VERB_GET_POWER_STATE, 0);
-	cold_send(c, 0x05, AC_VERB_GET_POWER_STATE, 0);
+	cold_widget_wake(c, 0x0c);
+	cold_widget_wake(c, 0x05);
 	cold_param(c, 0x0d, AC_PAR_CONNLIST_LEN);
 	cold_param(c, 0x0d, AC_PAR_CONNLIST_LEN);
 	cold_param(c, 0x0d, AC_PAR_CONNLIST_LEN);
@@ -330,14 +332,14 @@ static void ae7_codec1_widgets(struct ae9_cold *c)
 	cold_param(c, 0x0f, AC_PAR_CONNLIST_LEN);
 	cold_param(c, 0x0f, AC_PAR_CONNLIST_LEN);
 	cold_send(c, 0x0f, AC_VERB_GET_CONNECT_LIST, 0);
-	cold_send(c, 0x0f, AC_VERB_GET_POWER_STATE, 0);
-	cold_send(c, 0x04, AC_VERB_GET_POWER_STATE, 0);
+	cold_widget_wake(c, 0x0f);
+	cold_widget_wake(c, 0x04);
 	cold_param(c, 0x10, AC_PAR_CONNLIST_LEN);
 	cold_param(c, 0x10, AC_PAR_CONNLIST_LEN);
 	cold_param(c, 0x10, AC_PAR_CONNLIST_LEN);
 	cold_send(c, 0x10, AC_VERB_GET_CONNECT_LIST, 0);
-	cold_send(c, 0x10, AC_VERB_GET_POWER_STATE, 0);
-	cold_send(c, 0x03, AC_VERB_GET_POWER_STATE, 0);
+	cold_widget_wake(c, 0x10);
+	cold_widget_wake(c, 0x03);
 	cold_param(c, 0x11, AC_PAR_CONNLIST_LEN);
 	cold_param(c, 0x11, AC_PAR_CONNLIST_LEN);
 	cold_param(c, 0x11, AC_PAR_CONNLIST_LEN);

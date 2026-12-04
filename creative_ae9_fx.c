@@ -33,9 +33,11 @@
 // 96 kHz) puts the effects in the path. "SBX" is the SBX button: with Direct
 // Mode off it switches the effects on (Windows' profile sequence: output
 // mute, speaker config, speaker block, on/offs, values of what is on, EQ,
-// unmute) or off. The effect and EQ controls only act with both stages on.
-// With SBX off every effect and the EQ are off in the DSP; the controls
-// keep their values for the next time SBX is turned on.
+// unmute) or off. The effect controls only act with both stages on; with
+// SBX off every effect is off in the DSP and the controls keep their values
+// for the next time SBX is turned on. The EQ needs only Direct Mode off
+// where the board has AE9_CAP_EQ_ALONE (both boards, as in Windows): see
+// fx_eq_path().
 
 #include <linux/ctype.h>
 #include <linux/kernel.h>
@@ -489,21 +491,74 @@ static void fx_send_redirect(struct creative_chip *chip, bool log)
 	__fx_send(chip, FX_MID_OUT, 0x1e, fx_f32(fx->sub_gain, 1), log, true);
 }
 
+/* the board is an AE-7 (its speaker setup differs in the details below) */
+static bool fx_ae7(const struct creative_chip *chip)
+{
+	return chip->board && chip->board->subsys == CREATIVE_SUBSYS_AE7;
+}
+
 /* One speaker's calibration: level 0x21+i (dB), delay 0x31+i (seconds). */
 static u32 spk_level_val(const struct creative_ae9_fx *fx, unsigned int i)
 {
 	return fx->direct ? 0 : fx_f32(fx->spk_level[i], 1);
 }
 
-static u32 spk_delay_val(const struct creative_ae9_fx *fx, unsigned int i)
+/*
+ * The delay: the distance in cm over the speed of sound. The AE-7 adds its
+ * INF's CalibDelay, 100 us, on Center, Sub and Rear (W7: 10 cm on Center
+ * sent 3.94e-4 s, at 0 cm 1.0e-4 s; the front pair without it), as its
+ * output block's defaults (creative_ae7_fx.c). Both in 1/10000 cm, so the
+ * AE-9's value is the same fraction as before, bit for bit.
+ */
+static u32 spk_delay_val(const struct creative_chip *chip, unsigned int i)
 {
-	return fx->direct ? 0 : fx_f32(fx->spk_dist[i], SOUND_CM_S);
+	const struct creative_ae9_fx *fx = &chip->fx;
+	s32 base = fx_ae7(chip) && i >= 2 ? SOUND_CM_S : 0;	/* 100 us = 3.4029 cm */
+
+	return fx->direct ? 0 : fx_f32(fx->spk_dist[i] * 10000 + base, SOUND_CM_S * 10000U);
 }
 
-/* EQ is in the DSP's path: Direct Mode off, SBX on, EQ on. */
-static bool fx_eq_live(const struct creative_ae9_fx *fx)
+/* a speaker level's top: +12 dB on the AE-9; 0 dB on the AE-7 (kit 12: cut only) */
+static int spk_lvl_max(const struct creative_chip *chip)
 {
-	return !fx->direct && fx->sbx && fx->eq_on;
+	return fx_ae7(chip) ? 0 : SPK_LVL_MAX;
+}
+
+/* the Speaker Config has a sub (the ".1": 2.1, 4.1, 5.1) */
+static bool spk_has_sub(const struct creative_ae9_fx *fx)
+{
+	return spk_names[spk_idx(fx)][2] == '1';
+}
+
+/*
+ * Bass redirection in the DSP (0x96/0x15): the switch; on the AE-7 only in
+ * a Speaker Config with a sub (Windows' W2 blocks: 1.0 with one, 0 without)
+ */
+static bool fx_redir_on(const struct creative_chip *chip)
+{
+	return chip->fx.bass_redirect && (!fx_ae7(chip) || spk_has_sub(&chip->fx));
+}
+
+/*
+ * The EQ can be in the DSP's path: Direct Mode off, and SBX on or a board
+ * whose EQ doesn't need it (the DSP switches the EQ, 0x96/0x09, apart from
+ * the effects: measured on an AE-9, 2026-11-30). Scout Mode is an SBX
+ * effect that brings its own EQ curve: with SBX off it isn't heard, and
+ * neither is that curve.
+ */
+static bool fx_eq_path(struct creative_chip *chip)
+{
+	const struct creative_ae9_fx *fx = &chip->fx;
+
+	if (fx->direct)
+		return false;
+	return fx->sbx || (ae9_has(chip, AE9_CAP_EQ_ALONE) && !fx->scout);
+}
+
+/* and it is on */
+static bool fx_eq_live(struct creative_chip *chip)
+{
+	return fx_eq_path(chip) && chip->fx.eq_on;
 }
 
 /*
@@ -540,12 +595,19 @@ static void fx_hp_set_locked(struct creative_chip *chip, bool on, bool log)
 {
 	struct creative_ae9_fx *fx = &chip->fx;
 	bool was = fx->hp_on;
-	bool eq = fx_eq_live(fx);
+	bool eq = fx_eq_live(chip);
 
 	if (on) {
 		fx->hp_on = true;
-		if (eq)
+		if (eq) {
 			fx_send(chip, FX_MID_OUT, 0x0a, fx_pregain(fx), log);
+		} else if (fx->eq_dsp) {
+			/* a full apply that turns the EQ off, at its end: the
+			 * two would be on together until then, at the full
+			 * pre-gain (muted, but the DSP runs) */
+			fx_send(chip, FX_MID_OUT, 0x09, 0, log);
+			fx->eq_dsp = false;
+		}
 		fx_send(chip, FX_MID_OUT, 0x1f, fx_f32(1, 1), log);
 	} else {
 		fx_send(chip, FX_MID_OUT, 0x1f, 0, log);
@@ -646,7 +708,7 @@ static bool fx_ready(struct creative_chip *chip)
 	return chip->corb_buf && chip->dsp_done;
 }
 
-/* Windows' SBX profile sequence; with SBX off, everything off. */
+/* Windows' SBX profile sequence; with SBX off, every effect off. */
 /*
  * Headphone virtualization ("Virtual 7.1" in Creative's guide): with the
  * output on headphones and Direct Mode off, Windows tells the DSP it is
@@ -770,7 +832,7 @@ static void fx_apply_all_locked(struct creative_chip *chip)
 	for (i = 0; i < ARRAY_SIZE(fx->spk_level); i++)
 		fx_send(chip, FX_MID_OUT, 0x21 + i, spk_level_val(fx, i), false);
 	for (i = 0; i < ARRAY_SIZE(fx->spk_dist); i++)
-		fx_send(chip, FX_MID_OUT, 0x31 + i, spk_delay_val(fx, i), false);
+		fx_send(chip, FX_MID_OUT, 0x31 + i, spk_delay_val(chip, i), false);
 	fx_send(chip, FX_MID_MASTER, 0x04,
 		fx_f32(fx->direct ? 8 : spk_cfgs[spk_idx(fx)], 1), true);
 	fx_send(chip, FX_MID_OUT, 0x19, fx_f32(fx->level[FX_BASS], 100), false);
@@ -800,12 +862,13 @@ effects:
 		fx_send(chip, FX_MID_OUT, fx_req_lvl[i],
 			fx_f32(fx->level[i], 100), false);
 	}
-	on = fx_eff(fx) && fx->eq_on;
+	on = fx_eq_live(chip);
 	for (i = 1; on && i < FX_EQ_VALUES; i++)
 		fx_send(chip, FX_MID_OUT, 0x0a + i, fx_f32(fx->eq[i], 10), false);
 	if (on)
 		fx_send(chip, FX_MID_OUT, 0x0a, fx_pregain(fx), false);
 	fx_send(chip, FX_MID_OUT, 0x09, fx_f32(on, 1), false);
+	fx->eq_dsp = on;
 	fx_unmute_verify(chip);
 	AE9_CALL(chip, fx_out_done, chip);
 }
@@ -854,6 +917,13 @@ static bool fx_live(struct creative_chip *chip)
 	       !chip->dsp_switch_pending;
 }
 
+/* the same for the EQ's controls */
+static bool fx_live_eq_path(struct creative_chip *chip)
+{
+	return fx_eq_path(chip) && fx_ready(chip) && !chip->fx.dead &&
+	       !chip->dsp_switch_pending;
+}
+
 static void fx_live_effect(struct creative_chip *chip, unsigned int i)
 {
 	struct creative_ae9_fx *fx = &chip->fx;
@@ -869,18 +939,27 @@ static void fx_live_effect(struct creative_chip *chip, unsigned int i)
 	fx_live_end(chip);
 }
 
-static void fx_live_eq(struct creative_chip *chip, bool values, bool onoff)
+/*
+ * lower: the new pre-gain is below the one the DSP has. Sent before the
+ * bands then, and after them otherwise, so with a headphone profile on the
+ * EQ never plays above the lower of the two (fx_pregain_tenths()).
+ */
+static void fx_live_eq(struct creative_chip *chip, bool values, bool onoff, bool lower)
 {
 	struct creative_ae9_fx *fx = &chip->fx;
 	unsigned int i;
 
 	fx_live_begin(chip);
+	if (values && fx->eq_on && lower)
+		fx_send(chip, FX_MID_OUT, 0x0a, fx_pregain(fx), true);
 	for (i = 1; values && fx->eq_on && i < FX_EQ_VALUES; i++)
 		fx_send(chip, FX_MID_OUT, 0x0a + i, fx_f32(fx->eq[i], 10), true);
-	if (values && fx->eq_on)
+	if (values && fx->eq_on && !lower)
 		fx_send(chip, FX_MID_OUT, 0x0a, fx_pregain(fx), true);
-	if (onoff)
+	if (onoff) {
 		fx_send(chip, FX_MID_OUT, 0x09, fx_f32(fx->eq_on, 1), true);
+		fx->eq_dsp = fx->eq_on;
+	}
 	fx_live_end(chip);
 }
 
@@ -1072,6 +1151,8 @@ static int fx_info(struct snd_kcontrol *kc, struct snd_ctl_elem_info *ui)
 		ui->value.integer.min = r[k].min;
 		ui->value.integer.max = r[k].max;
 		ui->value.integer.step = r[k].step;
+		if (PV_K(kc->private_value) == K_SPKLVL)
+			ui->value.integer.max = spk_lvl_max(snd_kcontrol_chip(kc));
 		return 0;
 	}
 	case K_SVMODE:
@@ -1163,7 +1244,8 @@ static void fx_scout(struct creative_chip *chip, bool on)
 
 /*
  * Two stages, as in Windows: Direct Mode off makes the SBX switch usable,
- * SBX on makes the effect and EQ controls usable. The rest are marked
+ * SBX on makes the effect controls usable. The EQ's are usable with Direct
+ * Mode off (fx_eq_path). The rest are marked
  * inactive (greyed out in mixers); writes to them are kept for later but
  * don't reach the DSP.
  */
@@ -1176,7 +1258,9 @@ static void fx_update_active(struct creative_chip *chip)
 		struct snd_kcontrol *kc = fx->kc[i];
 		unsigned int k = PV_K(kc->private_value), old = kc->vd[0].access;
 		bool active = k == K_DIRECT ? true :
-			      k == K_SBX || k >= K_SPK ? !fx->direct : fx_eff(fx);
+			      k == K_SBX || k >= K_SPK ? !fx->direct :
+			      k == K_EQON || k == K_EQ || k == K_PRESET ? fx_eq_path(chip) :
+			      fx_eff(fx);
 
 		if (active)
 			kc->vd[0].access &= ~SNDRV_CTL_ELEM_ACCESS_INACTIVE;
@@ -1205,6 +1289,7 @@ static int fx_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
 	unsigned int i = PV_I(kc->private_value);
 	long v = uv->value.integer.value[0];
 	unsigned int e = uv->value.enumerated.item[0];
+	bool eq, lower;
 
 	if (creative_ae9_dead(chip))
 		return -ENODEV;
@@ -1323,15 +1408,15 @@ static int fx_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
 		if (!!v == fx->eq_on)
 			return 0;
 		fx->eq_on = !!v;
-		if (fx_live(chip))
-			fx_live_eq(chip, fx->eq_on, true);
+		if (fx_live_eq_path(chip))
+			fx_live_eq(chip, fx->eq_on, true, false);
 		return 1;
 	case K_EQ:
 		v = clamp_t(long, v, 0, 24) - 12;
 		if (v == DIV_ROUND_CLOSEST(fx->eq[i], 10))
 			return 0;	/* also keeps a preset's 0.1 dB value */
 		fx->eq[i] = v * 10;
-		if (fx_live(chip) && fx->eq_on) {
+		if (fx_live_eq_path(chip) && fx->eq_on) {
 			/* the pre-gain under the lock: an upload or output
 			 * switch may be turning the profile on (review B4) */
 			fx_live_begin(chip);
@@ -1344,9 +1429,10 @@ static int fx_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
 		if (e >= ARRAY_SIZE(eq_preset_names))
 			return 0;
 		fx->eq_preset = e;
+		lower = eq_presets[e][0] < fx->eq[0];
 		memcpy(fx->eq, eq_presets[e], sizeof(fx->eq));
-		if (fx_live(chip))
-			fx_live_eq(chip, true, false);
+		if (fx_live_eq_path(chip))
+			fx_live_eq(chip, true, false, lower);
 		fx_notify_others(chip, kc);
 		return 1;
 	case K_SPK:
@@ -1363,8 +1449,8 @@ static int fx_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
 		if (fx_live_spk(chip)) {
 			fx_live_begin(chip);
 			if (!fx_hp_virt(chip)) {
-				fx_send(chip, FX_MID_OUT, 0x15, fx_f32(fx->bass_redirect, 1), true);
-				if (fx->bass_redirect)
+				fx_send(chip, FX_MID_OUT, 0x15, fx_f32(fx_redir_on(chip), 1), true);
+				if (fx_redir_on(chip))
 					fx_send_redirect(chip, true);
 			}
 			fx_live_end(chip);
@@ -1375,7 +1461,7 @@ static int fx_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
 		if (v == fx->xover)
 			return 0;
 		fx->xover = v;
-		if (fx_live_spk(chip) && fx->bass_redirect) {
+		if (fx_live_spk(chip) && fx_redir_on(chip)) {
 			fx_live_begin(chip);
 			if (!fx_hp_virt(chip))
 				__fx_send(chip, FX_MID_OUT, 0x16, fx_f32(v, 1), true, true);
@@ -1387,7 +1473,7 @@ static int fx_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
 		if (v == fx->sub_gain)
 			return 0;
 		fx->sub_gain = v;
-		if (fx_live_spk(chip) && fx->bass_redirect) {
+		if (fx_live_spk(chip) && fx_redir_on(chip)) {
 			fx_live_begin(chip);
 			if (!fx_hp_virt(chip))
 				__fx_send(chip, FX_MID_OUT, 0x1e, fx_f32(v, 1), true, true);
@@ -1395,12 +1481,14 @@ static int fx_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
 		}
 		return 1;
 	case K_SPKLVL:
-		v = clamp_t(long, v, SPK_LVL_MIN, SPK_LVL_MAX);
+		v = clamp_t(long, v, SPK_LVL_MIN, spk_lvl_max(chip));
 		if (v == fx->spk_level[i])
 			return 0;
 		fx->spk_level[i] = v;
 		if (fx_live_spk(chip))
 			fx_live_spk_one(chip, 0x21 + i, spk_level_val(fx, i));
+		else
+			WRITE_ONCE(fx->spk_stale, true);
 		return 1;
 	case K_SPKDIST:
 		v = clamp_t(long, v, 0, SPK_DIST_MAX);
@@ -1408,7 +1496,9 @@ static int fx_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
 			return 0;
 		fx->spk_dist[i] = v;
 		if (fx_live_spk(chip))
-			fx_live_spk_one(chip, 0x31 + i, spk_delay_val(fx, i));
+			fx_live_spk_one(chip, 0x31 + i, spk_delay_val(chip, i));
+		else
+			WRITE_ONCE(fx->spk_stale, true);
 		return 1;
 	case K_HPPROF:
 		if (e >= ARRAY_SIZE(hp_profiles) || e == fx->hp_profile)
@@ -1429,9 +1519,15 @@ static int fx_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
 	case K_SCOUT:
 		if (!!v == fx->scout)
 			return 0;
+		/* with SBX off only the EQ can change: its own curve or the
+		 * user's leaves or comes back (fx_eq_path)
+		 */
+		eq = fx_eq_live(chip);
 		fx_scout(chip, !!v);
-		if (fx_eff(fx) && !chip->dsp_switch_pending)
+		eq |= fx_eq_live(chip);
+		if ((fx_eff(fx) || eq) && !chip->dsp_switch_pending)
 			fx_apply_all(chip);
+		fx_update_active(chip);
 		fx_notify_others(chip, kc);
 		return 1;
 	}
