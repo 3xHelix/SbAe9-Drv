@@ -84,14 +84,22 @@ static int ae7_pcm_ready(struct creative_chip *chip)
  * DMA fencing (s3boun3t's AE-7 driver): a stream descriptor that doesn't
  * stop could still fetch from the buffer ALSA is about to free or reuse.
  * Then bus mastering goes off and the card counts as stopped answering,
- * before the pages go (a reload brings it back).
+ * before the pages go (a reload brings it back). The card counts as
+ * stopped first, under chip->lock: from then on no stream starts
+ * (creative_ae9_stream_start() looks under the same lock), so none can
+ * report a start after bus mastering went off (review s3boun3t
+ * 2026-12-01, #5).
  */
 static int ae7_pcm_fence(struct creative_chip *chip, const char *why)
 {
+	unsigned long flags;
+
 	if (chip->card_gone || ae9_sd_wait_stopped(chip, chip->playback_stream_base, why))
 		return 0;
-	pci_clear_master(chip->pci);
+	spin_lock_irqsave(&chip->lock, flags);
 	WRITE_ONCE(chip->card_hung, true);
+	spin_unlock_irqrestore(&chip->lock, flags);
+	pci_clear_master(chip->pci);
 	creative_ae9_dead_notify(chip);
 	dev_err(chip->dev, "AE-7: playback DMA didn't stop (%s): bus mastering off; reload the driver\n",
 		why);
@@ -188,7 +196,7 @@ static int creative_ae7_pcm_hw_free(struct snd_pcm_substream *substream)
 	int err = ae7_pcm_fence(chip, "AE-7 playback hw_free");
 
 	chip->pb_format = 0;
-	ae9_spdif_out_apply(chip);	/* a mirror of this stream off */
+	ae9_spdif_out_apply(chip);	/* optical again (the mirror is the DSP's: a failed send retried) */
 	if (!err && !ae7_pcm_ready(chip))
 		creative_ae7_play_stop(chip);
 	chip->pcm_start_sent = 0;
@@ -238,7 +246,9 @@ static int creative_ae7_pcm_prepare(struct snd_pcm_substream *substream)
 	err = ae7_pcm_fence(chip, "AE-7 playback prepare");
 	if (err < 0)
 		return err;
-	creative_ae9_stream_reset(chip, base);
+	err = creative_ae9_stream_reset(chip, base);
+	if (err)
+		return err;
 
 	memset(chip->playback_bdl, 0, CREATIVE_PCM_BDL_SIZE);
 	addr = runtime->dma_addr;
@@ -277,7 +287,7 @@ static int creative_ae7_pcm_prepare(struct snd_pcm_substream *substream)
 		chip->pcm_start_fmt = format;
 	}
 	chip->pb_format = format;
-	ae9_spdif_out_apply(chip);	/* the optical mirror follows (kit 12) */
+	ae9_spdif_out_apply(chip);	/* optical again (the mirror is the DSP's: a failed send retried) */
 	return 0;
 }
 
@@ -292,7 +302,8 @@ static int creative_ae7_pcm_trigger(struct snd_pcm_substream *substream, int cmd
 	case SNDRV_PCM_TRIGGER_RESUME:
 		if (creative_ae9_dead(chip) || !READ_ONCE(chip->pb_format))
 			return -ENODEV;
-		creative_ae9_stream_start(chip, base);
+		if (creative_ae9_stream_start(chip, base))
+			return -ENODEV;
 		if (cmd == SNDRV_PCM_TRIGGER_START)
 			ae9_fifo_start(chip, &chip->pb_fifo, base);
 		break;
@@ -463,7 +474,52 @@ static const struct snd_pcm_ops creative_ae7_cap_ops = {
  * the DSP's output after SBX (Windows' with Smart Volume on: +13.5 dB on a
  * -30 dBFS tone); in Direct Mode the stream as played, level-exact (W3.20:
  * -30.1 dBFS for -30).
+ *
+ * 6 channels (W7, s3boun3t): Windows' Dolby / DTS encoder loop records What
+ * U Hear as 48 kHz / 24-bit / 6 ch, ADC 0x0a's format 0x35 and the bind,
+ * nothing else (no DSP message, ChipIO or router: W7 seq 13926-13928,
+ * 14050-14052), which is the shared code's 6-channel path. At 48 kHz only:
+ * Windows recorded 6 channels at no other rate, and the AE-7's 44.1 kHz
+ * What U Hear is proven in stereo only.
  */
+#define AE7_WUH_6CH_RATE	48000
+
+static bool ae7_wuh_ok(unsigned int rate, unsigned int ch)
+{
+	if (ch == 6)
+		return rate == AE7_WUH_6CH_RATE;
+	return ch == 2 && (rate == 44100 || rate == 48000);
+}
+
+/* 6 channels: 48 kHz only */
+static int ae7_wuh_rule_rate(struct snd_pcm_hw_params *params, struct snd_pcm_hw_rule *rule)
+{
+	struct snd_interval *ch = hw_param_interval(params, SNDRV_PCM_HW_PARAM_CHANNELS);
+	struct snd_interval *rate = hw_param_interval(params, SNDRV_PCM_HW_PARAM_RATE);
+	struct snd_interval t;
+
+	if (ch->min <= 2)
+		return 0;
+	snd_interval_any(&t);
+	t.min = t.max = AE7_WUH_6CH_RATE;
+	t.integer = 1;
+	return snd_interval_refine(rate, &t);
+}
+
+/* a rate other than 48 kHz: stereo only */
+static int ae7_wuh_rule_ch(struct snd_pcm_hw_params *params, struct snd_pcm_hw_rule *rule)
+{
+	struct snd_interval *ch = hw_param_interval(params, SNDRV_PCM_HW_PARAM_CHANNELS);
+	struct snd_interval *rate = hw_param_interval(params, SNDRV_PCM_HW_PARAM_RATE);
+	struct snd_interval t;
+
+	if (snd_interval_test(rate, AE7_WUH_6CH_RATE))
+		return 0;
+	snd_interval_any(&t);
+	t.max = 2;
+	return snd_interval_refine(ch, &t);
+}
+
 static int creative_ae7_wuh_open(struct snd_pcm_substream *substream)
 {
 	struct snd_pcm_runtime *runtime = substream->runtime;
@@ -471,14 +527,18 @@ static int creative_ae7_wuh_open(struct snd_pcm_substream *substream)
 
 	if (err < 0)
 		return err;
-	err = creative_ae9_xcap_open(substream);
+	err = creative_ae9_xcap_open(substream);	/* 2 or 6 channels */
 	if (err < 0)
 		return err;
 	runtime->hw.rates = SNDRV_PCM_RATE_44100 | SNDRV_PCM_RATE_48000;
 	runtime->hw.rate_min = 44100;
 	runtime->hw.rate_max = 48000;
-	runtime->hw.channels_max = 2;
-	return 0;
+	err = snd_pcm_hw_rule_add(runtime, 0, SNDRV_PCM_HW_PARAM_RATE, ae7_wuh_rule_rate, NULL,
+				  SNDRV_PCM_HW_PARAM_CHANNELS, -1);
+	if (!err)
+		err = snd_pcm_hw_rule_add(runtime, 0, SNDRV_PCM_HW_PARAM_CHANNELS, ae7_wuh_rule_ch,
+					  NULL, SNDRV_PCM_HW_PARAM_RATE, -1);
+	return err;
 }
 
 /* the DSP's output unmuted, as the recording's (under path_mutex: creative_ae7_cap_prepare()) */
@@ -493,10 +553,13 @@ static void ae7_wuh_unmute(struct creative_chip *chip)
 static int creative_ae7_wuh_prepare(struct snd_pcm_substream *substream)
 {
 	struct creative_chip *chip = snd_pcm_substream_chip(substream);
+	struct snd_pcm_runtime *runtime = substream->runtime;
 	int err = ae7_pcm_ready(chip);
 
 	if (err < 0)
 		return err;
+	if (!ae7_wuh_ok(runtime->rate, runtime->channels))	/* the open's rules */
+		return -EINVAL;
 	ae7_wuh_unmute(chip);
 	return creative_ae9_xcap_prepare(substream);
 }
@@ -541,7 +604,7 @@ static void creative_ae7_wuh_new(struct creative_chip *chip)
 	snd_pcm_lib_preallocate_pages_for_all(pcm, SNDRV_DMA_TYPE_DEV, chip->dev,
 					      ae9_dma_size(chip, CREATIVE_PCM_BUF_MAX),
 					      ae9_dma_size(chip, CREATIVE_PCM_BUF_MAX));
-	dev_info(chip->dev, "AE-7: PCM device 2: What U Hear (ADC 0x0a) at 44.1/48 kHz\n");
+	dev_info(chip->dev, "AE-7: PCM device 2: What U Hear (ADC 0x0a): stereo at 44.1/48 kHz, 6 channels at 48 kHz\n");
 }
 
 /*
@@ -577,16 +640,21 @@ int creative_ae7_pcm_init(struct creative_chip *chip)
 	ret = snd_ctl_add(chip->card, snd_ctl_new1(&cap_bits_control, chip));
 	if (ret < 0)
 		dev_warn(chip->dev, "Capture Bit Depth control not added (%d)\n", ret);
-	/* optical out (kit 12, W7): the AE-9's device 4 and its switch, on
-	 * codec 1's converter 0x05 (ae9_spdif_cad()). No mirror: 0x05 joining
-	 * the main stream's tag played nothing on an AE-7 (kit 14, s3boun3t,
-	 * 2026-12-03, 48 kHz DSP mode), so no "Optical Out Mirror Switch" and
-	 * optical_mirror is ignored here; spdif_mirror stays false */
+	/* optical out (kit 12, W7): the AE-9's device 4 and its switches, on
+	 * codec 1's converter 0x05 (ae9_spdif_cad()). The mirror is Windows'
+	 * (W7, s3boun3t): ChipIO SPDIF1_SOURCE = 1, 0x05 left idle (the
+	 * board's spdif_source op, creative_ae7_core.c), not the AE-9's 0x05
+	 * on the main stream's tag, which played nothing on an AE-7 (kit 14,
+	 * 2026-12-03). Off by default, as the AE-9's (optical_mirror) */
 	chip->spdif_out = spdif_out;
 	ret = snd_ctl_add(chip->card, snd_ctl_new1(&spdif_out_control, chip));
 	if (ret < 0)
 		dev_warn(chip->dev, "Optical Out control not added (%d)\n", ret);
-	chip->spdif_mirror = false;
+	chip->spdif_mirror = optical_mirror;
+	ret = snd_ctl_add(chip->card, snd_ctl_new1(&spdif_mirror_control, chip));
+	if (ret < 0)
+		dev_warn(chip->dev, "Optical Out Mirror control not added (%d)\n", ret);
+	ae9_spdif_out_apply(chip);	/* optical_mirror=1: the mirror on now */
 	creative_ae9_opt_new(chip);
 	dev_info(chip->dev, "AE-7: PCM device 0: recording from Line-in / Mic-in (Microphone: ADC 0x07, Line-In: ADC 0x08) at 44.1/48/96 kHz (16 and 88.2 kHz: test)\n");
 	dev_info(chip->dev, "AE-7: PCM device 0: playback, %s, DSP mode at %s%s\n",
@@ -596,6 +664,7 @@ int creative_ae7_pcm_init(struct creative_chip *chip)
 		 ae9_ae7_mode >= AE7_MODE_DIRECT ?
 		 "; Direct Mode at 44.1/48/88.2/96/192/384 kHz" : "");
 	creative_ae7_wuh_new(chip);
-	dev_info(chip->dev, "AE-7: PCM device 4: optical out (converter 0x05, codec 1) at 44.1-96 kHz, 16/24-bit, IEC958 non-audio; no mirror of the main output\n");
+	dev_info(chip->dev, "AE-7: PCM device 4: optical out (converter 0x05, codec 1) at 44.1-96 kHz, 16/24-bit, IEC958 non-audio; mirror of the DSP's mix (ChipIO SPDIF1_SOURCE) %s\n",
+		 chip->spdif_mirror ? "on" : "off");
 	return 0;
 }

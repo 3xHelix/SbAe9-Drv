@@ -92,6 +92,66 @@ static bool ae9_sd_wait_stopped(struct creative_chip *chip, unsigned int base, c
 	return false;
 }
 
+/* SRST read back as set (or clear): up to 100 reads 10 us apart; an
+ * all-ones read confirms nothing. *v = the last read. */
+static bool ae9_sd_srst_wait(void __iomem *reg, bool set, u32 *v)
+{
+	unsigned int t;
+
+	for (t = 0; t < 100; t++) {
+		*v = readl(reg);
+		if (*v != ~0U && !!(*v & SD_CTL_STREAM_RESET) == set)
+			return true;
+		udelay(10);
+	}
+	return false;
+}
+
+/*
+ * A stream descriptor into reset and out again, each step confirmed
+ * (review s3boun3t 2026-12-01, #3): the control value in (SRST set) is
+ * written and SRST read back 1, then out (SRST clear) and SRST read back
+ * 0. Windows reads SRST back after each write (on the AE-9 it read back at
+ * once both ways: capture 2026-11-08 01:05, SD4), and so does the in-tree
+ * driver (snd_hdac_stream_reset()); ours only waited a fixed 50 us each
+ * way. The pauses after the writes are the caller's as before (in_us,
+ * out_us); the read-back comes after them, up to 1 ms (udelay: safe with
+ * IRQs off). The out value is written even when SRST never read 1 (a
+ * stream is never left in reset on purpose). Returns 0; -EIO when a step
+ * wasn't confirmed (counted, sd_reset_unconfirmed in debugfs state, and
+ * logged: the caller doesn't run DMA on that descriptor); -ENODEV for a
+ * card off the bus.
+ */
+int creative_ae9_sd_reset(struct creative_chip *chip, unsigned int base, u32 in, u32 out,
+			  unsigned int in_us, unsigned int out_us, const char *why)
+{
+	void __iomem *reg = chip->hda_regs + base + AZX_REG_SD_CTL;
+	bool in_ok, out_ok;
+	u32 v_in = 0, v_out = 0;
+
+	writel(in, reg);
+	wmb();
+	if (in_us)
+		udelay(in_us);
+	in_ok = ae9_sd_srst_wait(reg, true, &v_in);
+	if (!in_ok && v_in == ~0U && creative_ae9_gone(chip, why))
+		return -ENODEV;
+	writel(out, reg);
+	wmb();
+	if (out_us)
+		udelay(out_us);
+	out_ok = ae9_sd_srst_wait(reg, false, &v_out);
+	if (in_ok && out_ok)
+		return 0;
+	if (!out_ok && v_out == ~0U && creative_ae9_gone(chip, why))
+		return -ENODEV;
+	chip->sd_reset_unconfirmed++;
+	dev_warn_ratelimited(chip->dev, "dma: SD 0x%03x reset not confirmed (%s): SRST %s (ctl 0x%08x); %u so far\n",
+			     base, why, !in_ok ? "never read 1" : "still 1 after the reset's end",
+			     !in_ok ? v_in : v_out, chip->sd_reset_unconfirmed);
+	return -EIO;
+}
+
 /*
  * Before a BDL is freed: a stream whose engine didn't stop could still
  * fetch it (and then write wherever the recycled page points: IOMMU faults,
@@ -414,57 +474,62 @@ u16 creative_ae9_stream_format(unsigned int channels, unsigned int bits,
 	return val;
 }
 
-static void creative_ae9_stream_reset(struct creative_chip *chip,
-				       unsigned int base)
+/* A prepare's stream reset, confirmed (creative_ae9_sd_reset()); an error
+ * fails the prepare: no DMA on a descriptor in an unknown state */
+static int creative_ae9_stream_reset(struct creative_chip *chip,
+				     unsigned int base)
 {
-	u32 ctl;
+	u32 ctl = readl(chip->hda_regs + base + AZX_REG_SD_CTL) & ~SD_CTL_DMA_START;
 
-	ctl = readl(chip->hda_regs + base + AZX_REG_SD_CTL);
-	ctl &= ~SD_CTL_DMA_START;
-	ctl |= SD_CTL_STREAM_RESET;
-	writel((ctl) & SD_CTL_WMASK, chip->hda_regs + base + AZX_REG_SD_CTL);
-	wmb();
-
-	udelay(50);
-
-	ctl &= ~SD_CTL_STREAM_RESET;
-	writel((ctl) & SD_CTL_WMASK, chip->hda_regs + base + AZX_REG_SD_CTL);
-	wmb();
-
-	udelay(50);
+	return creative_ae9_sd_reset(chip, base, (ctl | SD_CTL_STREAM_RESET) & SD_CTL_WMASK,
+				     (ctl & ~SD_CTL_STREAM_RESET) & SD_CTL_WMASK, 50, 50,
+				     "stream prepare");
 }
 
-static void creative_ae9_stream_start(struct creative_chip *chip,
-				       unsigned int base)
+/*
+ * Start a stream's DMA: its interrupt bit in INTCTL, then RUN. All of it
+ * under chip->lock, with the card's state looked at inside it (review
+ * s3boun3t 2026-12-01, #5): the failures that stop the card set card_hung
+ * under the same lock (the AE-7's playback DMA fence, ae7_pcm_fence(),
+ * before it turns bus mastering off; corb.c's "stopped answering" before
+ * it stops every stream). So a start either ran wholly before that (a
+ * stream like any other running then) or is refused: -ENODEV, nothing
+ * written. Before, a capture start could pass its check just before the
+ * AE-7's fence and set RUN after it, reporting a start that never runs.
+ */
+static int creative_ae9_stream_start(struct creative_chip *chip,
+				     unsigned int base)
 {
-	u32 ctl, intctl;
-
 	/*
 	 * Enable this stream's interrupt bit in INTCTL so that IOC
 	 * completions propagate to INTSTS and reach our IRQ handler.
 	 * Stream at base 0x100 = stream index 0 = INTCTL bit 0.
 	 * Without this bit set, INTSTS never shows AZX_INT_ALL_STREAM,
 	 * snd_pcm_period_elapsed() never fires, and aplay underruns instantly.
+	 * Derive stream bit from base offset: (base - 0x80) / 0x20.
+	 * Playback and capture hold different stream locks, so the
+	 * INTCTL read-modify-write takes chip->lock.
 	 */
-	{
-		/* Derive stream bit from base offset: (base - 0x80) / 0x20.
-		 * Playback and capture hold different stream locks, so the
-		 * INTCTL read-modify-write takes chip->lock. */
-		unsigned int stream_idx = (base - 0x80) / 0x20;
-		unsigned long flags;
+	unsigned int stream_idx = (base - 0x80) / 0x20;
+	unsigned long flags;
+	u32 ctl, intctl;
 
-		spin_lock_irqsave(&chip->lock, flags);
-		intctl = readl(chip->hda_regs + AZX_REG_INTCTL);
-		intctl |= (1 << stream_idx);
-		writel(intctl, chip->hda_regs + AZX_REG_INTCTL);
+	spin_lock_irqsave(&chip->lock, flags);
+	if (creative_ae9_dead(chip)) {
 		spin_unlock_irqrestore(&chip->lock, flags);
+		return -ENODEV;
 	}
+	intctl = readl(chip->hda_regs + AZX_REG_INTCTL);
+	intctl |= (1 << stream_idx);
+	writel(intctl, chip->hda_regs + AZX_REG_INTCTL);
 
 	ctl = readl(chip->hda_regs + base + AZX_REG_SD_CTL);
 	ctl &= ~SD_CTL_STREAM_RESET;
 	ctl |= SD_CTL_DMA_START | 0x04;  /* DMA_START + IOCE (period interrupt) */
 	writel((ctl) & SD_CTL_WMASK, chip->hda_regs + base + AZX_REG_SD_CTL);
 	wmb();
+	spin_unlock_irqrestore(&chip->lock, flags);
+	return 0;
 }
 
 static void creative_ae9_stream_stop(struct creative_chip *chip,
@@ -692,6 +757,8 @@ static int ae9_spdif_verb(struct creative_chip *chip, unsigned int nid,
  * to 24 bits only (384 kHz goes out as 4 channels, 5.1 as 6). At 32-bit
  * the converter garbles it (tested 2026-11-05), so a 32-bit main stream
  * isn't mirrored. Not through the DSP: the stream as sent, before SBX.
+ * The AE-7 mirrors Windows' way instead (the board's spdif_source op,
+ * creative_ae7_core.c): the DSP's mix on optical, 0x05 left idle.
  */
 static bool spdif_out = true;
 module_param(spdif_out, bool, 0644);
@@ -704,13 +771,18 @@ module_param(spdif_out, bool, 0644);
  */
 static bool optical_mirror;
 module_param(optical_mirror, bool, 0644);
-MODULE_PARM_DESC(optical_mirror, "Optical out mirrors the main output while nothing plays to the optical PCM (0 = off, default since 0.12.1); also 'Optical Out Mirror Switch'");
+MODULE_PARM_DESC(optical_mirror, "Optical out mirrors the main output (AE-7: the DSP's mix) while nothing plays to the optical PCM (0 = off, default since 0.12.1); also 'Optical Out Mirror Switch'");
 MODULE_PARM_DESC(spdif_out, "Optical out on (1, default): the separate optical PCM, or else a mirror of the main output; also 'Optical Out Playback Switch'");
 
 /* 0x70d, digital converter 1: b0 DigEn, b2 VCFG, b4 COPY, b5 /AUDIO
  * (non-audio). The boot replay leaves 0x15 (Windows' PCM value). */
 #define AE9_SPDIF_DIG1_PCM	0x15
 #define AE9_SPDIF_DIG1_NONAUDIO	0x20
+/* the AE-7's non-audio stream (W7, Windows' Dolby / DTS encoder): 0x70d =
+ * DigEn, VCFG, /AUDIO, COPY clear; the converter's format with bit 15, the
+ * HD-Audio stream format's non-PCM type (the stream descriptor's without) */
+#define AE7_SPDIF_DIG1_NONAUDIO	0x25
+#define AE7_SPDIF_FMT_NON_PCM	0x8000
 
 /*
  * Bind 0x05 to what should play (caller holds spdif_mutex). A new binding
@@ -722,11 +794,28 @@ MODULE_PARM_DESC(spdif_out, "Optical out on (1, default): the separate optical P
 static void ae9_spdif_out_apply_locked(struct creative_chip *chip)
 {
 	bool opt = chip->opt_format != 0;
-	u16 fmt = opt ? chip->opt_format : chip->spdif_mirror ? chip->pb_format : 0;
+	/* a board with its own mirror (the AE-7's source switch) never binds
+	 * 0x05 to the main stream */
+	bool own_mirror = ae9_has_op(chip, spdif_source);
+	bool src = own_mirror && chip->spdif_mirror && chip->spdif_out && !opt;
+	u16 fmt = opt ? chip->opt_format :
+		  chip->spdif_mirror && !own_mirror ? chip->pb_format : 0;
 	unsigned int tag = opt ? CREATIVE_OPT_STREAM_TAG : CREATIVE_PCM_STREAM_TAG;
 	bool nonaudio = opt && (chip->spdif_aes[0] & IEC958_AES0_NONAUDIO);
 	u8 dig1 = AE9_SPDIF_DIG1_PCM | (nonaudio ? AE9_SPDIF_DIG1_NONAUDIO : 0);
+	u16 conv_fmt = fmt;
 	u32 want = 0;
+
+	/* the AE-7's non-audio stream as Windows' encoder sends it (W7 seq
+	 * 13930-13932): the converter's format with the non-PCM type bit,
+	 * 0x70d without COPY. The AE-9 keeps its receiver-proven 0x35 and
+	 * plain format (capture 6). */
+	if (nonaudio && !ae9_has(chip, AE9_CAP_CODEC2)) {
+		dig1 = AE7_SPDIF_DIG1_NONAUDIO;
+		conv_fmt |= AE7_SPDIF_FMT_NON_PCM;
+	}
+	if (own_mirror && !src)		/* the mirror off before 0x05 is bound */
+		chip->board->ops->spdif_source(chip, false);
 
 	/* 2 channels, up to 32-bit, and not 176.4 kHz (44.1k x 4: base bit 14,
 	 * multiplier 3 in bits 13:11), which converter 0x05 can't take; a
@@ -748,11 +837,11 @@ static void ae9_spdif_out_apply_locked(struct creative_chip *chip)
 		if (chip->spdif_out_sent)
 			ae9_spdif_verb(chip, AE9_SPDIF_OUT_NID, 0x706, 0);
 		ae9_spdif_verb(chip, AE9_SPDIF_OUT_NID, 0x70d, dig1 & ~1);
-		ae9_spdif_verb(chip, AE9_SPDIF_OUT_NID, 0x2, fmt);
+		ae9_spdif_verb(chip, AE9_SPDIF_OUT_NID, 0x2, conv_fmt);
 		ae9_spdif_verb(chip, AE9_SPDIF_OUT_NID, 0x70d, dig1);
 		ae9_spdif_verb(chip, AE9_SPDIF_OUT_NID, 0x706, tag << 4);
 	} else if (want) {
-		ae9_spdif_verb(chip, AE9_SPDIF_OUT_NID, 0x2, fmt);
+		ae9_spdif_verb(chip, AE9_SPDIF_OUT_NID, 0x2, conv_fmt);
 		ae9_spdif_verb(chip, AE9_SPDIF_OUT_NID, 0x706, tag << 4);
 	} else if (chip->spdif_out_sent) {
 		ae9_spdif_verb(chip, AE9_SPDIF_OUT_NID, 0x706, 0);
@@ -765,6 +854,8 @@ static void ae9_spdif_out_apply_locked(struct creative_chip *chip)
 			"following the main stream", (want >> 8) & 0xffff,
 			nonaudio ? ", non-audio" : "");
 	chip->spdif_out_sent = want;
+	if (src)			/* the mirror on once 0x05 is idle */
+		chip->board->ops->spdif_source(chip, true);
 }
 
 static void ae9_spdif_out_apply(struct creative_chip *chip)
@@ -2059,6 +2150,7 @@ static int creative_ae9_pcm_prepare(struct snd_pcm_substream *substream)
 	u16 format;
 	dma_addr_t addr;
 	int i;
+	int err;
 
 	/* the card stopped answering, or the driver is going away (reboot,
 	 * unload: the player's restart after the DSD abort mustn't start
@@ -2072,7 +2164,9 @@ static int creative_ae9_pcm_prepare(struct snd_pcm_substream *substream)
 	}
 
 	ae9_wait_hp_upload(chip);
-	creative_ae9_stream_reset(chip, base);
+	err = creative_ae9_stream_reset(chip, base);
+	if (err)
+		return err;
 
 	/* DSD64: the link carries 12-byte frames (6 x 16 bit) */
 	if (dsd) {
@@ -2198,7 +2292,8 @@ static int creative_ae9_pcm_trigger(struct snd_pcm_substream *substream,
 	case SNDRV_PCM_TRIGGER_PAUSE_RELEASE:
 	case SNDRV_PCM_TRIGGER_RESUME:
 		/* stream only; the start block went out at prepare */
-		creative_ae9_stream_start(chip, base);
+		if (creative_ae9_stream_start(chip, base))
+			return -ENODEV;
 		if (cmd == SNDRV_PCM_TRIGGER_START)
 			ae9_fifo_start(chip, &chip->pb_fifo, base);
 		if (dsd)
@@ -2395,12 +2490,15 @@ static int creative_ae9_opt_prepare(struct snd_pcm_substream *substream)
 	u16 format;
 	dma_addr_t addr;
 	int i;
+	int err;
 
 	if (creative_ae9_dead(chip))	/* the card stopped answering */
 		return -ENODEV;
 
 	ae9_wait_hp_upload(chip);
-	creative_ae9_stream_reset(chip, base);
+	err = creative_ae9_stream_reset(chip, base);
+	if (err)
+		return err;
 	memset(chip->opt_bdl, 0, CREATIVE_PCM_BDL_SIZE);
 	addr = runtime->dma_addr;
 	for (i = 0; i < runtime->periods; i++) {
@@ -2451,7 +2549,8 @@ static int creative_ae9_opt_trigger(struct snd_pcm_substream *substream, int cmd
 	case SNDRV_PCM_TRIGGER_START:
 	case SNDRV_PCM_TRIGGER_PAUSE_RELEASE:
 	case SNDRV_PCM_TRIGGER_RESUME:
-		creative_ae9_stream_start(chip, base);
+		if (creative_ae9_stream_start(chip, base))
+			return -ENODEV;
 		if (cmd == SNDRV_PCM_TRIGGER_START)
 			ae9_fifo_start(chip, &chip->opt_fifo, base);
 		break;
@@ -2483,12 +2582,15 @@ void creative_ae9_opt_irq(struct creative_chip *chip)
 {
 	unsigned int base = CREATIVE_OPT_STREAM_BASE;
 	u8 sts = readb(chip->hda_regs + base + AZX_REG_SD_STS);
+	struct snd_pcm_substream *ss;
 
 	if (!sts)
 		return;
 	writeb(sts & SD_INT_MASK, chip->hda_regs + base + AZX_REG_SD_STS);
-	if ((sts & SD_INT_COMPLETE) && chip->opt_substream)
-		snd_pcm_period_elapsed(chip->opt_substream);
+	/* read once: open and close set it (found by s3boun3t, his ZxR fork) */
+	ss = READ_ONCE(chip->opt_substream);
+	if ((sts & SD_INT_COMPLETE) && ss)
+		snd_pcm_period_elapsed(ss);
 }
 
 static const struct snd_pcm_ops creative_ae9_opt_pcm_ops = {
@@ -2767,6 +2869,7 @@ static int creative_ae9_cap_prepare(struct snd_pcm_substream *substream)
 	dma_addr_t addr = runtime->dma_addr;
 	unsigned int i;
 	u32 ctl;
+	int err;
 
 	if (creative_ae9_dead(chip))	/* the card stopped answering */
 		return -ENODEV;
@@ -2774,7 +2877,9 @@ static int creative_ae9_cap_prepare(struct snd_pcm_substream *substream)
 	if (periods > CREATIVE_CAP_BDL_MAX)
 		return -EINVAL;
 	ae9_wait_hp_upload(chip);
-	creative_ae9_stream_reset(chip, base);
+	err = creative_ae9_stream_reset(chip, base);
+	if (err)
+		return err;
 
 	memset(chip->cap_bdl, 0, CREATIVE_CAP_BDL_MAX * 16);
 	for (i = 0; i < periods; i++) {
@@ -2847,7 +2952,8 @@ static int creative_ae9_cap_trigger(struct snd_pcm_substream *substream, int cmd
 	case SNDRV_PCM_TRIGGER_START:
 	case SNDRV_PCM_TRIGGER_PAUSE_RELEASE:
 	case SNDRV_PCM_TRIGGER_RESUME:
-		creative_ae9_stream_start(chip, CREATIVE_CAP_STREAM_BASE);
+		if (creative_ae9_stream_start(chip, CREATIVE_CAP_STREAM_BASE))
+			return -ENODEV;
 		break;
 	case SNDRV_PCM_TRIGGER_STOP:
 	case SNDRV_PCM_TRIGGER_PAUSE_PUSH:
@@ -2887,12 +2993,14 @@ void creative_ae9_cap_irq(struct creative_chip *chip)
 {
 	unsigned int base = CREATIVE_CAP_STREAM_BASE;
 	u8 sts = readb(chip->hda_regs + base + AZX_REG_SD_STS);
+	struct snd_pcm_substream *ss;
 
 	if (!sts)
 		return;
 	writeb(sts & SD_INT_MASK, chip->hda_regs + base + AZX_REG_SD_STS);
-	if ((sts & SD_INT_COMPLETE) && chip->capture_substream)
-		snd_pcm_period_elapsed(chip->capture_substream);
+	ss = READ_ONCE(chip->capture_substream);	/* read once, as above */
+	if ((sts & SD_INT_COMPLETE) && ss)
+		snd_pcm_period_elapsed(ss);
 }
 
 /* ------------------------------------------------------------------ */
@@ -3097,6 +3205,7 @@ static int creative_ae9_xcap_prepare(struct snd_pcm_substream *substream)
 	unsigned int k;
 	u16 format;
 	u32 ctl;
+	int err;
 
 	if (creative_ae9_dead(chip))	/* the card stopped answering */
 		return -ENODEV;
@@ -3125,7 +3234,9 @@ static int creative_ae9_xcap_prepare(struct snd_pcm_substream *substream)
 							     runtime->rate));
 		}
 	}
-	creative_ae9_stream_reset(chip, base);
+	err = creative_ae9_stream_reset(chip, base);
+	if (err)
+		return err;
 
 	memset(st->bdl, 0, CREATIVE_CAP_BDL_MAX * 16);
 	for (k = 0; k < periods; k++) {
@@ -3180,8 +3291,8 @@ static int creative_ae9_xcap_trigger(struct snd_pcm_substream *substream, int cm
 			st->sil_t0 = ktime_get();
 			st->sil_running = true;
 			hrtimer_start(&st->sil_timer, st->sil_period, HRTIMER_MODE_REL_SOFT);
-		} else {
-			creative_ae9_stream_start(chip, base);
+		} else if (creative_ae9_stream_start(chip, base)) {
+			return -ENODEV;
 		}
 		if (x->signal_pin) {
 			st->last_lpib = ~0U;
@@ -3212,7 +3323,7 @@ static int creative_ae9_xcap_trigger(struct snd_pcm_substream *substream, int cm
 static enum hrtimer_restart ae9_sil_tick(struct hrtimer *t)
 {
 	struct ae9_xcap_state *st = container_of(t, struct ae9_xcap_state, sil_timer);
-	struct snd_pcm_substream *ss = st->substream;
+	struct snd_pcm_substream *ss = READ_ONCE(st->substream);
 
 	if (!ss || !st->sil_running)
 		return HRTIMER_NORESTART;
@@ -3335,13 +3446,15 @@ void creative_ae9_xcap_irq(struct creative_chip *chip, unsigned int i)
 {
 	unsigned int base = ae9_xcaps[i].base;
 	u8 sts = readb(chip->hda_regs + base + AZX_REG_SD_STS);
+	struct snd_pcm_substream *ss;
 
 	if (!sts)
 		return;
 	writeb(sts & SD_INT_MASK, chip->hda_regs + base + AZX_REG_SD_STS);
-	if ((sts & SD_INT_COMPLETE) && chip->xcap[i].substream) {
+	ss = READ_ONCE(chip->xcap[i].substream);	/* read once, as above */
+	if ((sts & SD_INT_COMPLETE) && ss) {
 		WRITE_ONCE(chip->xcap[i].irqs, chip->xcap[i].irqs + 1);
-		snd_pcm_period_elapsed(chip->xcap[i].substream);
+		snd_pcm_period_elapsed(ss);
 	}
 }
 

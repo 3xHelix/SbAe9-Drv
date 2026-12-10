@@ -222,7 +222,10 @@ static void ae9_cap_stop_block(struct creative_chip *chip)
 /*
  * Windows' record start, in Windows' order:
  * - the level block (node 0x07 amps + 18 messages to module 0x37), once
- *   per DSP load: Windows sends it once per stream setup (1-2 bursts per
+ *   per DSP load, for a recording on ADC 0x07 only (the AE-7's Line-In
+ *   start on ADC 0x08 has none, W6 seq 18521-18557 and 20485-20595: its
+ *   level is the input switch's; the next mic recording sends the block):
+ *   Windows sends it once per stream setup (1-2 bursts per
  *   capture session against 8-15 ADC binds), never at a recording start;
  *   then the user's level (it overrides the block's +9 dB). A later level
  *   change sends itself (mic_level_put), the playback start block's 0x37
@@ -246,7 +249,7 @@ void creative_ae9_cap_start(struct creative_chip *chip, bool route_vc)
 
 	if (!chip->corb_buf)
 		return;
-	if (!chip->cap_level_sent) {
+	if (!chip->cap_level_sent && !chip->cap_adc) {
 		ae9_cap_level_block(chip);
 		chip->cap_level_sent = true;
 		if (chip->mic_level != 99)
@@ -648,6 +651,11 @@ static void pb_dac(u8 (*cmds)[3], unsigned int *n, u8 reg, u8 val)
  * that read was decoded as "48/0b = 0x00" and sent as a write until
  * 2026-11-08 (25 of 25 captures: never a 0x00 write); it isn't sent.
  * Returns the number of commands the DAC didn't acknowledge (dsp.c).
+ *
+ * hp is read unlocked and the output switch sets chip->hu_output after its
+ * route, so a start during a switch has the old output here: dsp.c sends
+ * 48/1d and 48/19 as the switch last set them (creative_dsp_ca0113_out()),
+ * the same as these outside a switch.
  */
 static int ae9_pb_dac_start(struct creative_chip *chip, bool hp, bool fam441, u8 sync)
 {
@@ -670,9 +678,9 @@ static int ae9_pb_dac_start(struct creative_chip *chip, bool hp, bool fam441, u8
 	if (fam441)
 		pb_dac(cmds, &n, ES9038_SPDIF_SELECT, 0x20);
 	pb_dac(cmds, &n, ES9038_SYNC_CONFIG, sync);
-	return creative_dsp_ca0113_list(chip, cmds, n,
-					fam441 ? "playback-start commands (44.1 kHz family)" :
-						 "playback-start commands");
+	return creative_dsp_ca0113_list_out(chip, cmds, n,
+					    fam441 ? "playback-start commands (44.1 kHz family)" :
+						     "playback-start commands");
 }
 
 /*
@@ -750,7 +758,10 @@ static void ae9_pb_start(struct creative_chip *chip, unsigned int rate, u16 form
 			row->rate);
 	} else {
 		/* the key only when every command got through (dsp.c sent a
-		 * refused one once more): else the next start sends them all */
+		 * refused one once more): else the next start sends them all.
+		 * Every DAC command clears it, the switch's 48/1d too, so a
+		 * skip never keeps an older output's 48/1d; one set with the
+		 * old output during a switch doesn't match the next start's */
 		if (!ae9_pb_dac_start(chip, hp, row->route == AE9_ROUTE_SRC, row->dac0a))
 			chip->dac_start_key = (r + 1) | hp << 8;
 	}
@@ -1123,10 +1134,14 @@ static void sw_begin(struct creative_chip *chip, u8 map, const char *what)
 	blk_end(&b, what);
 }
 
-/* DAC 48/1d: 0x80 (GPIO2 inverted: the card's RCA out muted) for the headphones, 0x40 */
+/*
+ * DAC 48/1d: 0x80 (GPIO2 inverted: the card's RCA out muted) for the
+ * headphones, 0x40; as hu_dac(), and kept as the output's (dsp.c: a
+ * playback start's list sends it from there, chip->dac_1d)
+ */
 static void sw_gpio_invert(struct creative_chip *chip, bool hp)
 {
-	hu_dac(chip, AE9_DAC_FRONT, ES9038_GPIO_INVERT, hp ? 0x80 : 0x40);
+	creative_dsp_ca0113_out(chip, hp ? 0x80 : 0x40);
 }
 
 /* the head unit's headphone jack on or off: set its register 2, value, mask 0x40 (bit 6) */

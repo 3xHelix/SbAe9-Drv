@@ -96,7 +96,10 @@ since 0.13.0) has its own page: [AE7.md](AE7.md).
 - **DSP mode needs 48 or 96 kHz:** with Direct Mode off, a stream at another
   rate (44.1 kHz, say) keeps playing direct, and DSP mode and the effects
   start with the next 48 kHz stream. `pw-metadata -n settings 0
-  clock.force-rate 48000` gets you there.
+  clock.force-rate 48000` gets you there. Switching Direct Mode off while
+  such a stream plays (192 or 384 kHz, native DSD, 44.1 or 88.2 kHz) leaves
+  it direct until it closes, also through a pause, an xrun or a resume
+  (0.14.1; before, its restart moved it to DSP mode 3 s later).
 - **MPD (or another player) straight on `hw:AE9,0`:** nothing to set since
   0.12.15: MPD's default buffer (500 ms) no longer lands on 2 periods
   (44.1 kHz: 4 x 5520 frames, was 2 x 11024), and a `buffer_time` it asks
@@ -183,7 +186,7 @@ Two stages, as in Windows.
   Switch" act; otherwise they are greyed out and keep their values.
 - **The EQ** ("EQ Switch", "EQ Preset" with Windows' 20 presets, Flat to
   Stadium, "EQ Pre-gain" and ten bands, 31 Hz-16 kHz, -12..+12 dB) **acts with
-  Direct Mode off, SBX on or off.** On the AE-7 it needs SBX on too. Scout
+  Direct Mode off, SBX on or off** (on the AE-7 too, since 0.14.0). Scout
   Mode brings its own EQ curve and belongs to SBX: with Scout on and SBX off
   neither that curve nor your EQ is heard, and your EQ is back with Scout off.
 - **DSP mode plays at the same level as Direct Mode** (since 0.12.11;
@@ -205,7 +208,9 @@ Two stages, as in Windows.
   (50-200 Hz, default 80; Windows' Tower is 80, Desktop 120) and "Bass
   Redirect Sub Boost Switch" (subwoofer boost, on/off); per speaker (Front
   L/R, Center, Sub, Rear L/R) "Speaker Level ... Volume" (-12..+12 dB) and
-  "Speaker Distance ..." (0-500 cm of delay, as Windows' calibration).
+  "Speaker Distance ..." (0-500 cm of delay, as Windows' calibration; on
+  the AE-7 0-200 cm, Windows' range there: 200 cm of delay is a speaker
+  at 0 m in Sound Blaster Command, 0 cm one at its 2.0 m maximum).
   Measured on the card's C/Sub jack: the sub's -6 dB point lands on the
   crossover setting (82 Hz at 80, 205 Hz at 200), with Bass Redirect off
   the sub is silent, and Sub Boost adds about 15 dB.
@@ -318,6 +323,10 @@ In PipeWire each is its own source of the AE-9's card profile.
   `amixer -c AE9 cset name='Voice Clarity Capture Switch' on`, then
   `amixer -c AE9 cset name='Noise Reduction Capture Switch' on` and
   `amixer -c AE9 cset name='Mic EQ Capture Enum' 'Preset 10 - Improve clarity'`.
+  On the AE-7 only, "Noise Reduction Capture Volume" (0-100, default 0) is
+  Sound Blaster Command's Noise Reduction slider (0 = its "Low" end); it
+  acts while Noise Reduction is on. Its top end is inferred, not yet checked
+  against Windows.
 - **Voice Morphing:** "Voice Morphing Capture Enum", Sound Blaster Command's
   18 voices: Neutral (off, the default), Male, Female, Kid, Elderly, Deep
   Voice, From Up North, Unstable, Emo, Elf, Dwarf, Demon, Infiltrator, Brute,
@@ -384,17 +393,27 @@ Both ways, stereo, on the card's optical jacks.
   don't (those set the card's analog output). Your receiver sets the level.
   "Optical Out Playback Switch" turns it off
   (`amixer -c AE9 cset name='Optical Out Playback Switch' off`).
-- **Mirror** (AE-9 only): "Optical Out Mirror Switch" (off by default) makes the optical
+- **Mirror**: "Optical Out Mirror Switch" (off by default) makes the optical
   jack also play what the main output plays while nothing is sent to it,
   whenever that's stereo at 24-bit (the default "PCM Bit Depth") up to
   192 kHz. It's silent at 32-bit, at 384 kHz and in 5.1 (S/PDIF carries
   stereo up to 24-bit/192 kHz). PipeWire closes the optical output a few
   seconds after its last sound; with the mirror off, optical stays silent
-  then.
+  then. On the AE-7 the mirror is Creative's "Play stereo mix to digital
+  output": the card's mix after SBX (not the stream as sent), whatever the
+  main output's format (0.14.1). It worked on a tester's receiver in DSP
+  mode and in Direct Mode (48 and 44.1 kHz). Once, after a suspend, it was
+  silent: 0.14.1 has a fix for that, not yet confirmed on a card.
 - **Dolby Digital / DTS passthrough** to a receiver:
-  `ae9-optical-passthrough movie.mkv` (needs ffmpeg; it sets the S/PDIF
-  "non-audio" bit while it plays: `iecset -c <card> audio off`, the "IEC958
-  Playback Default" control on device 4). While something holds `hw:AE9,4`
+  `ae9-optical-passthrough movie.mkv` (needs ffmpeg, alsa-utils and
+  `flock`; it sets the S/PDIF "non-audio" bit while it plays: `iecset -c
+  <card> audio off`, the "IEC958 Playback Default" control on device 4).
+  Another card: `ae9-optical-passthrough movie.mkv hw:AE7,4` (or its number,
+  `hw:2,4`; with only an AE-7 in the PC that's the default); only that
+  card's "Optical Out" output is paused, one run per card. Ctrl-C ends it
+  cleanly. If the
+  bit can't be cleared at the end, the output stays paused and the script
+  prints the two commands that put it back. While something holds `hw:AE9,4`
   directly (the passthrough script, an encoder), don't switch the card
   profile: PipeWire then builds it without the "Optical Out" output, which
   comes back at the next profile change.

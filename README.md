@@ -9,16 +9,19 @@ this one does, by doing what Creative's Windows driver does, step by step.
 Since v0.13.0 it also runs the **Sound Blaster AE-7**, experimental and
 opt-in.
 
-**Latest: v0.14.0** (2026-12-04) · [Changelog](CHANGELOG.md) ·
+**Latest: v0.14.1** (2026-12-09) · [Changelog](CHANGELOG.md) ·
 [Releases](https://github.com/3xHelix/SbAe9-Drv/releases) ·
-Pre-releases, tested on two AE-9s and three AE-7s; 0.14.0's own card tests
-ran on an AE-9 (Tsi381 bridge), with its fixes also checked on an ASMedia AE-9
-and an ASMedia AE-7.
+Pre-releases, tested on two AE-9s and three AE-7s; 0.14.1's own card tests
+ran on an AE-9 (Tsi381 bridge), with some AE-7 items checked on an ASMedia
+AE-7.
 
-**New in v0.14.0:** the EQ works with SBX off (AE-9 and AE-7), as on
-Windows; a sturdier start-up; and on the AE-7, DSP mode at 44.1-96 kHz, the
-speaker setup (Bass Redirect, levels, distances) and its optical out. What
-changed, and what isn't confirmed yet, is in the [changelog](CHANGELOG.md).
+**New in v0.14.1:** the AE-9's RCA out no longer stays muted after an output
+switch; Direct Mode switched off at 192/384 kHz stays direct until the next
+stream; a sturdier driver when the card doesn't answer; the desktop names the
+card; and on the AE-7, the optical mirror is back, with Dolby/DTS bits,
+6-channel What U Hear, Noise Reduction strength and a Line-In level. **Some of
+it hasn't run on a card yet** and is marked "untested, feedback wanted" in the
+[changelog](CHANGELOG.md): reports welcome.
 
 ## Sound Blaster AE-7 (experimental, since v0.13.0)
 
@@ -123,7 +126,7 @@ Creative stops at DSD64 too. Those files still play, as PCM.
 - **[SbAe9-AudioMon](https://github.com/3xHelix/SbAe9-AudioMon)**: level
   meters for every AE-9 input and output, with a debug log.
 
-Driver v0.14.0 works with **SbAe9-SBC v0.25.0** and
+Driver v0.14.1 works with **SbAe9-SBC v0.25.0** and
 **SbAe9-AudioMon v0.5.1**. Older app versions still
 work on the AE-9, with fewer controls. Earlier pairings are in the
 [changelog](CHANGELOG.md).
@@ -194,7 +197,7 @@ Download `creative-ae9-dkms_<version>-1_all.deb` from the
 [latest release](https://github.com/3xHelix/SbAe9-Drv/releases), then:
 
 ```sh
-sudo apt install ./creative-ae9-dkms_0.14.0-1_all.deb innoextract
+sudo apt install ./creative-ae9-dkms_0.14.1-1_all.deb innoextract
 ```
 
 Secure Boot: `sudo mokutil --import /var/lib/dkms/mok.pub` once, then

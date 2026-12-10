@@ -31,7 +31,8 @@ an AE-7.
 
 ## What works
 
-On the testers' cards, in 0.14.0:
+On the testers' cards, up to 0.14.1 (what isn't tested on a card yet says
+so):
 
 - **Playback** on the headphones (the Audio Control Module) and the Front
   jack (line out). "Head Unit Output" picks one: Headphones or Speakers
@@ -46,13 +47,23 @@ On the testers' cards, in 0.14.0:
   right jack, checked by ear on a 5.1 speaker set.
 - **The speaker setup** (0.14.0), with the AE-9's controls: "Bass Redirect
   Switch", its crossover, "Bass Redirect Sub Boost Switch", and a level
-  (-12 to 0 dB on the AE-7) and a distance per speaker. With Bass Redirect on,
+  (-12 to 0 dB on the AE-7) and a distance per speaker (0 to 200 cm on the
+  AE-7, Windows' range there; 0.14.1). With Bass Redirect on,
   the subwoofer plays quieter than with it off (heard on an AE-7, measured
   on an AE-9); whether Windows does the same is being checked.
 - **Optical out** (0.14.0): its own output, PCM device 4 (`hw:AE7,4`, the
   "Optical Out" output in PipeWire), at 44.1, 48, 88.2 and 96 kHz, 16-bit or
   24-bit, with "Optical Out Playback Switch". It's silent while Direct Mode
   plays 44.1 or 88.2 kHz (the card's S/PDIF transmitter feeds the DAC then).
+  **"Optical Out Mirror Switch"** (0.14.1, off by default) puts the card's mix
+  (after SBX and the EQ) on optical while nothing plays to device 4, as
+  Creative's "Play stereo mix to digital output". In a test round it worked
+  on s3boun3t's receiver in DSP mode and in Direct Mode (48 and 44.1 kHz),
+  and device 4 took over and handed back. Once, after a suspend, the mirror
+  was silent: 0.14.1 has a fix for that, in a test round now, not yet
+  confirmed on a card. Dolby Digital / DTS through `ae9-optical-passthrough`
+  (0.14.1; with only an AE-7 in the PC it plays to `hw:AE7,4` by default) is
+  not tested on a receiver yet.
 - **Volume:** "Master Playback Volume", 0 to 180 = -90 to 0 dB in 0.5 dB
   steps, is the DAC's own volume, and the desktop slider drives it.
   "Headphone Gain" (Low, Normal, High) and "DAC Filter" (Fast Roll Off,
@@ -61,8 +72,11 @@ On the testers' cards, in 0.14.0:
   reads back on both channels.
 - **Recording** from the Line-in / Mic-in jack (where the Audio Control
   Module's mic lead goes) at 44.1, 48 and 96 kHz, with "Capture Volume" and
-  "Mic Gain Capture Volume" (0, +10, +20 dB).
-- **What U Hear** (what the card plays) at 44.1 and 48 kHz.
+  "Mic Gain Capture Volume" (0, +10, +20 dB). Line-In mode has its own level,
+  "Line-In Capture Volume" (0.14.1; [Not yet](#not-yet)).
+- **What U Hear** (what the card plays) at 44.1 and 48 kHz, and (new, not
+  tested on a card yet) 6 channels at 48 kHz for an encoder:
+  `arecord -D hw:AE7,2 -c 6 -r 48000 -f S32_LE out.wav`.
 - **SBX** (Surround, Crystalizer, Bass, Dialog Plus, Smart Volume), the EQ,
   Scout Mode and headphone virtualization, with Direct Mode off, with the
   same controls as on the AE-9. **The EQ works with SBX off too** (0.14.0,
@@ -77,7 +91,11 @@ On the testers' cards, in 0.14.0:
   `amixer -c AE7 cset name='Headphone Profile' '...'` or in SbAe9-SBC).
   Tested on Kyr's card.
 - **CrystalVoice:** Voice Clarity, echo cancellation, noise reduction, mic
-  Smart Volume, Mic EQ and Voice Morphing, with the AE-9's controls.
+  Smart Volume, Mic EQ and Voice Morphing, with the AE-9's controls, plus
+  "Noise Reduction Capture Volume" (0 to 100, default 0): the strength
+  slider under Noise Reduction in Creative's software ("Low" to "High"),
+  acting while Noise Reduction is on. The top end is inferred, not yet
+  checked against Windows.
 - **Jack detection** for the Front, Rear, Headphone / Headset-out and
   Line-in / Mic-in jacks: read-only "Card ... Plugged" controls and one
   kernel log line per plug. A plug changes nothing else (no output switch,
@@ -94,11 +112,13 @@ the mic and What U Hear.
 
 - **Line-In mode** (experimental): "Multipurpose Input Select" (0.14.0)
   switches the Line-in / Mic-in jack between Microphone and Line-In, and is
-  refused while something records, as on Windows. But in the only test with
-  a real source so far, Line-In recorded near-silence: use Microphone mode.
-- **The optical mirror** (the main output on optical too), **Dolby / DTS on
-  optical**, **the mic monitor**, **native DSD64**. The mirror and Dolby /
-  DTS are being tested for 0.14.1.
+  refused while something records, as on Windows. Its level is "Line-In
+  Capture Volume" (0.14.1: -89 to +9 dB, default 0 dB, kept apart from the
+  mic's "Capture Volume", as on Windows; set in Microphone mode, it applies
+  at the next switch to Line-In). But in the only test with a real source
+  so far, Line-In recorded near-silence (the source itself is being
+  checked): use Microphone mode.
+- **The mic monitor**, **native DSD64**.
 
 ## The ASMedia bridge and the kernel's driver
 
@@ -159,7 +179,7 @@ once:
 - headphones off your head, and the speakers or amp on the Front jack off
   or at their lowest;
 - **nothing in the Rear or C/Sub jacks**, and never headphones or earbuds
-  there: which channel they play hasn't been confirmed yet.
+  there.
 
 With the packages, PipeWire starts the AE-7's outputs at -36 dB when it has
 no saved volume for them. Turn up slowly from there.
@@ -325,12 +345,10 @@ wrong, and whether a reload (`ae9-reload`) or a power-off fixed it. More in
 
 ## Known limits
 
-- **One Creative card per PC** is the supported setup in 0.13.x. An AE-9 and
-  an AE-7 in the same PC haven't been tested together, and some of the
-  driver's debug and global state is shared between cards; that's for a
-  later release.
-- **The Rear jack and the C/Sub jack's center channel** haven't been
-  confirmed by ear yet (the subwoofer channel has).
+- **One Creative card per PC** is the supported setup. 0.14.1 has the
+  groundwork for two (an AE-9 and an AE-7): each card gets its own debugfs
+  directory and DSP reply count, and `posted_flush` is one setting for both.
+  The two haven't been tested together yet.
 - **A recording can freeze and loop the same short piece of sound** (one
   ASMedia AE-7 so far, after minutes to hours, with or without load).
   Closing and reopening the recording brings it back, for example
@@ -339,7 +357,9 @@ wrong, and whether a reload (`ae9-reload`) or a power-off fixed it. More in
   The cause is under investigation. Reported by
   [craciunoiuc](https://github.com/craciunoiuc). If it happens to you,
   `ae9-full-dump --report` while it's frozen helps.
-- **No Line-In mode** yet: the Line-in / Mic-in jack is a mic input.
+- **Line-In mode isn't working yet:** with "Multipurpose Input Select" on
+  Line-In, a test with music playing into the jack recorded near-silence.
+  The jack works as a mic input (Microphone, the default).
 - **The volume jumps for a few seconds at login:** the login screen's own
   PipeWire sets the card's volume to its level, then your desktop restores
   yours. Harmless, and not AE-7 specific

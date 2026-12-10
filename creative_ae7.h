@@ -57,7 +57,17 @@
 #define AE7_IN_LINE		1	/* Line-In: pin 0x11 -> ADC 0x08 */
 #define AE7_NID_LINE_PIN	0x11
 #define AE7_NID_LINE_ADC	0x08
-#define AE7_LINE_0DB		0x5a	/* ADC 0x08's input amp step for 0 dB (dB + 90) */
+#define AE7_LINE_0DB		90	/* "Line-In Capture Volume": 0 dB (ADC 0x08's step 0x5a,
+					 * dB + 90), the level Windows' first switch sent (W6) */
+/* optical out: codec 1's converter 0x05 (-> pin 0x0c); the mirror's set-up
+ * of it after a bring-up (creative_ae7_spdif_prime()): Windows' first
+ * SPDIF-Out format (W7 seq 9992: 48 kHz, 24-bit, stereo), on the optical
+ * PCM's tag (pcm.c's CREATIVE_OPT_STREAM_TAG: no stream runs on it while
+ * the mirror is asked for) */
+#define AE7_NID_SPDIF_OUT	0x05
+#define AE7_SPDIF_PRIME_FMT	0x0031
+#define AE7_SPDIF_PRIME_TAG	3
+#define AE7_SRC_PRIME_TRIES	2	/* set-ups with a refused verb before it is taken as done */
 #define SW_DSD			0x2b	/* 0x00 except in DSD (P4) */
 #define SW_FRONT		0x2e	/* item 0xc Front_MutePin: 0x3f on headphones */
 #define SW_HP			0x30	/* item 0xb HP_MutePin (inverted): 0x3f on headphones */
@@ -190,6 +200,8 @@ int creative_ae7_direct_on(struct creative_chip *chip, const struct ae7_rate *ro
 void creative_ae7_direct_stop(struct creative_chip *chip);
 int creative_ae7_dsp_path(struct creative_chip *chip);
 int creative_ae7_path_check(struct creative_chip *chip, const struct ae7_rate *row);
+int creative_ae7_spdif_src_send(struct creative_chip *chip, bool on, u32 *was);
+int creative_ae7_spdif_prime(struct creative_chip *chip, bool bind);
 void creative_ae7_bar2_init(struct creative_chip *chip);
 int creative_ae7_select(struct creative_chip *chip, bool hp, bool runtime);
 int creative_ae7_preset_held(struct creative_chip *chip, bool hp);
@@ -198,6 +210,7 @@ int creative_ae7_volume(struct creative_chip *chip, int out);
 int creative_ae7_gain(struct creative_chip *chip);
 int creative_ae7_filter(struct creative_chip *chip);
 int creative_ae7_input(struct creative_chip *chip);
+int creative_ae7_line_level(struct creative_chip *chip);
 bool creative_ae7_dsp_rate(unsigned int rate, int mode);
 int creative_ae7_unmute(struct creative_chip *chip);
 int creative_ae7_amp_on(struct creative_chip *chip);
@@ -258,6 +271,18 @@ static inline u32 ae7_att_f32(unsigned int att)
 		return 0;
 	e = fls(att) - 1;
 	return 0x80000000 | (e + 126) << 23 | ((att << (23 - e)) & 0x7fffff);
+}
+
+/* a whole dB as IEEE-754 single bits (core.c's ae9_int_f32(), for the
+ * Line-In level in creative_ae7_run.c) */
+static inline u32 ae7_db_f32(int db)
+{
+	unsigned int m = db < 0 ? -db : db, e;
+
+	if (!m)
+		return 0;
+	e = fls(m) - 1;
+	return (db < 0 ? 0x80000000 : 0) | (e + 127) << 23 | ((m << (23 - e)) & 0x7fffff);
 }
 
 #endif /* __CREATIVE_AE7_H */

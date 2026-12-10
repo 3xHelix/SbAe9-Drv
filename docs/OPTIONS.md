@@ -79,7 +79,8 @@ card's PCIe bridge, and debugging. (Sound Blaster Command reads `pcm_rates`,
   silent.
 - `optical_mirror` (0, set at load; at runtime use the "Optical Out Mirror
   Switch" control, which this option mirrors): 1 = optical plays the main output while nothing plays to optical
-  out (device 4), as 0.9-0.12.0 did. AE-9 only: the AE-7 has no mirror.
+  out (device 4), as 0.9-0.12.0 did. On the AE-7: the card's mix after SBX
+  (Creative's "Play stereo mix to digital output").
 
 ### Head unit
 
@@ -111,7 +112,8 @@ need one, please report it.
 - `posted_flush` (-1 = auto): reads back after every register write, as
   Windows does; an ASMedia bridge wedges after a burst of writes with no
   read between them. -1 = on behind an ASMedia bridge only, 0 = never,
-  1 = always.
+  1 = always. One setting for all cards: with two cards, one of them
+  behind an ASMedia bridge, both get the read-backs (0.14.1+).
 - `dma_pad` (-1 = auto): spare KB after every DMA buffer, for the ASMedia
   bridge's read-ahead past a buffer's end (IOMMU faults). -1 = 64 behind an
   ASMedia bridge, else 0; a number sets it for every card.
@@ -137,7 +139,8 @@ need one, please report it.
 - `verb_log` (0): keep the first this many card commands and replies after
   load (the log stops when full) for debugfs
   `creative_ae9/verblog` (in the capture log's format, for diffing against
-  Windows captures and for `tools/verbdiff`); 0 = off.
+  Windows captures and for `tools/verbdiff`); 0 = off. With two cards, the
+  log is the first card's (0.14.1+).
 - `mmio_log` (0): 1 = also log the BAR0/BAR2 register accesses in the
   verblog (needs `verb_log`).
 - `acm_heartbeat_ms` (500): the head-unit heartbeat (Windows' cadence; it

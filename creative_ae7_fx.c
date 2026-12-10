@@ -145,8 +145,10 @@ void creative_ae7_fx_out_block(struct creative_chip *chip)
 
 /*
  * The bracket's end (the fx_out_done op, after fx_unmute_verify()): with a
- * sub, the full-range pairs 96/1a-1d = 1.0 (W2: after the unmute, seq
- * 26395 after 26352; sent after every sub block, a superset of Windows')
+ * sub, the bass management pairs 96/1a-1d = 1.0 (W2: after the unmute, seq
+ * 26395 after 26352; sent after every sub block, a superset of Windows').
+ * 1.0 = bass-managed, 0 = Full-Range ticked in Sound Blaster Command (W7.21:
+ * Front ticked sent 0x1a = 0); all 1.0 is Creative's default
  */
 void creative_ae7_fx_out_done(struct creative_chip *chip)
 {

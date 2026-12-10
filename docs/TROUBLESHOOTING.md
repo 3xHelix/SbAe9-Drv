@@ -43,6 +43,13 @@ at all with `pactl list sink-inputs | grep -E "Sink:|application.name"`. Seen
 with Chrome Canary after output switches or a reboot (no stream; VLC played
 fine); restarting the app fixes it.
 
+**Speakers silent on the card's RCA out, or playing along with the
+headphones,** while the head unit shows the right output: pick that output
+again, e.g. `amixer -c AE9 cset name='Head Unit Output' Speakers`. Since
+0.14.1 picking the output already playing sends the DAC's RCA out mute
+(48/1d) for it once more, and nothing else. If that doesn't bring it back,
+run `ae9-reload`.
+
 **The desktop volume slider doesn't move the head unit's volume** (the
 slider changes the level, but the knob, the display and `amixer -c AE9 get
 Master` stay put): look for an old WirePlumber rule that sets
@@ -206,7 +213,10 @@ files to read in `~/ae9-dumps/ae9-report-<time>/` and one
   stream runs.
 - Two cards on the driver (an AE-9 and an AE-7): `--card AE7` (or `AE9`)
   picks one; without it, the dump takes the card the driver's debugfs
-  reads.
+  reads (`creative_ae9/`, the first card bound). Since 0.14.1 each card has
+  its own debugfs directory (another card's is
+  `creative_ae9-<PCI address>/`), so the dump of either card has its
+  debugfs sections.
 - Take one while the problem is happening (and one when it's fine, if you
   can) and attach them to your
   [issue](https://github.com/3xHelix/SbAe9-Drv/issues).

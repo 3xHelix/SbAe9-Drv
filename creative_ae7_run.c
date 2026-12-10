@@ -604,6 +604,46 @@ int creative_ae7_filter(struct creative_chip *chip)
 }
 
 /*
+ * One channel of the Line-In level (W6 seq 15755-18071 and 18595-20429:
+ * Windows' volume setter, the AE-9 mic's shape on ADC 0x08): its fine step
+ * (whole dB here, 0) and input amp (step = dB + 90, 0x63 = +9 dB, the
+ * slider's top; muted at 0), then the DSP's mic 2 level (module 0x37):
+ * req 9 = 0 (not muted), req 0x0a / 0x0b = left / right in dB, both every
+ * time (-90 when muted, as the mic's)
+ */
+static void ae7_line_step(struct ae9_blk *b, struct creative_chip *chip, bool right)
+{
+	unsigned int v = chip->ae7.line_level;
+	u32 db = ae7_db_f32(v ? (int)v - 90 : -90);
+
+	blk_send(b, AE7_NID_LINE_ADC, right ? AE9_VERB_SET_FINE_VOL_R : AE9_VERB_SET_FINE_VOL_L, 0);
+	blk_send(b, AE7_NID_LINE_ADC, AC_VERB_SET_AMP_GAIN_MUTE,
+		 AC_AMP_SET_INPUT | (right ? AC_AMP_SET_RIGHT : AC_AMP_SET_LEFT) |
+		 (v ? v : AC_AMP_MUTE));
+	blk_scp_set(b, 0x37, 0x09, 0);
+	blk_scp_set(b, 0x37, 0x0a, db);
+	blk_scp_set(b, 0x37, 0x0b, db);
+}
+
+/*
+ * "Line-In Capture Volume" changed with the card holding Line-In: the
+ * level alone, a channel at a time (W6's slider steps); path_mutex held.
+ * Returns the commands refused (the caller has the switch sent again).
+ */
+int creative_ae7_line_level(struct creative_chip *chip)
+{
+	struct ae9_blk b;
+
+	if (!chip->corb_buf || !chip->dsp_done)
+		return 0;
+	blk_begin(&b, chip);
+	ae7_line_step(&b, chip, false);
+	ae7_line_step(&b, chip, true);
+	blk_end(&b, "AE-7: Line-In level");
+	return b.errs + b.msg_err;
+}
+
+/*
  * "Multipurpose Input Select" (W5's ten switches, W6's recordings): the
  * Line-in / Mic-in jack to the mic preamp (Microphone: pin 0x12, ADC
  * 0x07) or to the line input (Line-In: pin 0x11, ADC 0x08; W6.4: the only
@@ -612,19 +652,22 @@ int creative_ae7_filter(struct creative_chip *chip)
  * Windows' recipe (W5 §1.2) less what our start-up already holds or what
  * re-describes the endpoint:
  * - A: the switch chip's 30/28 = 0x3f (Line-In) or 0 (Microphone), first;
- * - to Line-In, G: ADC 0x08 at 0 dB, a channel at a time, each with the
- *   DSP's mic 2 level after it (module 0x37 req 9/a/b = mute 0, left and
- *   right 0 dB), pin 0x11's input amp 0 dB between and after; H: pin 0x11's
- *   unsolicited tag 2 and its control 0x24 (both already the start-up's).
+ * - to Line-In, G: ADC 0x08 at the stored Line-In level (W6 seq 22047: the
+ *   second switch sent the -4.89 dB the slider had left; the first, 0 dB,
+ *   our default), a channel at a time, each with the DSP's mic 2 level
+ *   after it (module 0x37 req 9/a/b: not muted, left and right dB), pin
+ *   0x11's input amp 0 dB between and after; H: pin 0x11's unsolicited
+ *   tag 2 and its control 0x24 (both already the start-up's).
  * Not sent: B (pin 0x12's config rewritten unchanged), C-F and I (the pin
  * walk that ends where it started, the codec walk, amp reads), H2 (ADC
- * 0x07's per-mode level: ours keeps one, "Capture Volume"), J (pin 0x11 =
- * 0x04 in Microphone: the start-up's 0x24 is what our plug reporting and
- * kit 10/11's recordings ran on), K-M (the mic 1/2 connections and 0x80/0
- * and 1: the same both ways, the start-up's; 30/28 changes nothing there),
- * S (Sound Blaster Command re-applying its state). ADC 0x08's level isn't
- * a control yet: W6 moved the Line-In slider without a capture that ties
- * its values to commands. Returns the commands refused.
+ * 0x07's per-mode level: Windows' Microphone and Headset endpoints each
+ * keep one; ours keeps one for the mic, "Capture Volume"),
+ * J (pin 0x11 = 0x04 in Microphone: the start-up's 0x24 is what our plug
+ * reporting and kit 10/11's recordings ran on), K-M (the mic 1/2
+ * connections and 0x80/0 and 1: the same both ways, the start-up's; 30/28
+ * changes nothing there), S (Sound Blaster Command re-applying its state).
+ * Line-In's level is its own control, "Line-In Capture Volume"
+ * (ae7_line_level_put()). Returns the commands refused.
  */
 int creative_ae7_input(struct creative_chip *chip)
 {
@@ -635,25 +678,15 @@ int creative_ae7_input(struct creative_chip *chip)
 	bad = ae7_dac(chip, AE7_SW, SW_INPUT, line ? AE7_SW_ON : 0);
 	if (line && !bad) {
 		blk_begin(&b, chip);
-		blk_send(&b, AE7_NID_LINE_ADC, AE9_VERB_SET_FINE_VOL_L, 0);
-		blk_send(&b, AE7_NID_LINE_ADC, AC_VERB_SET_AMP_GAIN_MUTE,
-			 AC_AMP_SET_INPUT | AC_AMP_SET_LEFT | AE7_LINE_0DB);
-		blk_scp_set(&b, 0x37, 0x09, 0);
-		blk_scp_set(&b, 0x37, 0x0a, 0);
-		blk_scp_set(&b, 0x37, 0x0b, 0);
+		ae7_line_step(&b, chip, false);
 		blk_send(&b, AE7_NID_LINE_PIN, AC_VERB_SET_AMP_GAIN_MUTE,
 			 AC_AMP_SET_INPUT | AC_AMP_SET_LEFT);
-		blk_send(&b, AE7_NID_LINE_ADC, AE9_VERB_SET_FINE_VOL_R, 0);
-		blk_send(&b, AE7_NID_LINE_ADC, AC_VERB_SET_AMP_GAIN_MUTE,
-			 AC_AMP_SET_INPUT | AC_AMP_SET_RIGHT | AE7_LINE_0DB);
-		blk_scp_set(&b, 0x37, 0x09, 0);
-		blk_scp_set(&b, 0x37, 0x0a, 0);
-		blk_scp_set(&b, 0x37, 0x0b, 0);
+		ae7_line_step(&b, chip, true);
 		blk_send(&b, AE7_NID_LINE_PIN, AC_VERB_SET_AMP_GAIN_MUTE,
 			 AC_AMP_SET_INPUT | AC_AMP_SET_RIGHT);
 		blk_send(&b, AE7_NID_LINE_PIN, AC_VERB_SET_UNSOLICITED_ENABLE, AC_USRSP_EN | 2);
 		ae7_blk_pin(&b, AE7_NID_LINE_PIN, AC_PINCTL_IN_EN | AC_PINCTL_VREF_80);
-		blk_end(&b, "AE-7: Line-In (ADC 0x08 at 0 dB, pin 0x11)");
+		blk_end(&b, "AE-7: Line-In (ADC 0x08 at its level, pin 0x11)");
 		bad = b.errs + b.msg_err;
 	}
 	chip->ae7.input_sent = bad ? -1 : chip->ae7.input;
@@ -1503,4 +1536,71 @@ int creative_ae7_path_check(struct creative_chip *chip, const struct ae7_rate *r
 	}
 	blk_end(&b, "AE-7: the path read back (PLL/PMU 0x43, the I2S descriptors)");
 	return bad;
+}
+
+/* ------------------------------------------------------------------ */
+/* Optical Out Mirror (W7)						  */
+/* ------------------------------------------------------------------ */
+
+/*
+ * Windows' "Play stereo mix to digital output" on the AE-7 (W7, s3boun3t):
+ * ChipIO control parameter 2, CONTROL_PARAM_SPDIF1_SOURCE: 1 = the DSP
+ * feeds the S/PDIF output while converter 0x05 is idle, 0 = converter 0x05
+ * (the start-up's value, creative_ae7_seq.c). Windows reads it, then sets
+ * it: on W7 seq 10106 / 10108 (0xf10 p=0x02 = 0, 0x710 p=0x22), off seq
+ * 12356 / 12358 (= 1, p=0x02), and never binds 0x05 for it. Ours reads it
+ * back too, as a check. Returns 0 when the read-back holds the value.
+ */
+int creative_ae7_spdif_src_send(struct creative_chip *chip, bool on, u32 *was_out)
+{
+	struct ae9_blk b;
+	u32 was, now;
+
+	blk_begin(&b, chip);
+	was = ae7_blk_read(&b, WIDGET_CHIP_CTRL, VENDOR_CHIPIO_PARAM_GET,
+			   CONTROL_PARAM_SPDIF1_SOURCE, ~0U);
+	*was_out = was;
+	blk_ctl_param(&b, CONTROL_PARAM_SPDIF1_SOURCE, on);
+	now = ae7_blk_read(&b, WIDGET_CHIP_CTRL, VENDOR_CHIPIO_PARAM_GET,
+			   CONTROL_PARAM_SPDIF1_SOURCE, ~0U);
+	blk_end(&b, on ? "AE-7: optical mirror on (ChipIO SPDIF1_SOURCE = 1)" :
+		"AE-7: optical mirror off (ChipIO SPDIF1_SOURCE = 0)");
+	if (now != on) {
+		dev_warn(chip->dev, "AE-7: optical mirror %s: SPDIF1_SOURCE reads 0x%x (was 0x%x), not %d\n",
+			 on ? "on" : "off", now, was, on);
+		return -EIO;
+	}
+	return 0;
+}
+
+/*
+ * Converter 0x05 set up for a stereo stream, then let go (kit 16,
+ * s3boun3t): Windows' first SPDIF-Out stream on it (W7 seq 9992-10000: the
+ * format, the digital words, the bind) and its stop (seq 10014-10020: the
+ * unbind, the words again), on a tag with no stream behind it. In every
+ * case where the mirror played (ours after device 4 had played, Windows'
+ * W7.5 after W7.2-W7.4's SPDIF-Out streams) 0x05 had been through this
+ * before SPDIF1_SOURCE went to 1; after a deep suspend (the card loses
+ * power: 0x05's format is 0x0000, mono 8-bit, the first capture's seq 156)
+ * it hadn't, and the mirror was silent although the card held 1.
+ * bind: the first half, else the second. Returns the verbs not answered.
+ */
+int creative_ae7_spdif_prime(struct creative_chip *chip, bool bind)
+{
+	struct ae9_blk b;
+
+	blk_begin(&b, chip);
+	if (bind)
+		blk_send(&b, AE7_NID_SPDIF_OUT, AC_VERB_SET_STREAM_FORMAT, AE7_SPDIF_PRIME_FMT);
+	else
+		blk_send(&b, AE7_NID_SPDIF_OUT, AC_VERB_SET_CHANNEL_STREAMID, 0);
+	blk_send(&b, AE7_NID_SPDIF_OUT, AC_VERB_SET_DIGI_CONVERT_1, 0x15);
+	blk_send(&b, AE7_NID_SPDIF_OUT, AC_VERB_SET_DIGI_CONVERT_2, 0x12);
+	blk_send(&b, AE7_NID_SPDIF_OUT, AC_VERB_SET_DIGI_CONVERT_3, 0x80);
+	if (bind)
+		blk_send(&b, AE7_NID_SPDIF_OUT, AC_VERB_SET_CHANNEL_STREAMID,
+			 AE7_SPDIF_PRIME_TAG << 4);
+	blk_end(&b, bind ? "AE-7: optical converter 0x05 set up for the mirror (format 0x0031, bound)" :
+		"AE-7: optical converter 0x05 let go for the mirror");
+	return b.errs;
 }

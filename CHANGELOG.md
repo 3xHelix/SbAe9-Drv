@@ -5,6 +5,142 @@ tested on two cards (IDT bridge `10e3:8111`; ASMedia bridge `1b21:1080` since 0.
 Since 0.13.0 also the Sound Blaster AE-7, experimental and opt-in (tested on
 three cards: two with an ASMedia bridge, one with a Tsi381).
 
+## 0.14.1 (2026-12-09)
+Fixes for the AE-9's RCA out and Direct Mode, a sturdier driver when the card
+doesn't answer, and new AE-7 features. Items marked **(untested, feedback
+wanted)** are built and desk-checked but haven't run on a card yet: please
+report how they work for you.
+
+Works with **SbAe9-SBC v0.25.0** and **SbAe9-AudioMon v0.5.1**.
+
+### AE-9
+- **The RCA out no longer stays muted on speakers after an output switch**
+  (or keeps playing along with the headphones) while "Head Unit Output" shows
+  the right output. Two ways this could happen were found and closed:
+  - A Direct Mode playback start made during a switch could send the old
+    output's DAC setting after the switch had sent the new one. Now the start
+    always sends the setting for the output being switched to.
+  - A DAC write the card refused twice was simply lost. Now the heartbeat
+    sends it again, up to three times, then logs one warning. debugfs `state`
+    shows the current value and the refused and resent counts.
+
+  Prompted by [DarkNikGr](https://github.com/DarkNikGr)'s report.
+- **Picking the output that's already playing repairs it by hand:**
+  `amixer -c AE9 cset name='Head Unit Output' Speakers` sends that output's
+  RCA mute once more and nothing else: no switch and no change event
+  ([TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md)).
+- **Direct Mode switched off during a 192 or 384 kHz stream stays direct
+  until the next stream**, as the driver's log line says. Before, a restart of
+  the same stream (an xrun, a pause, a resume) switched it to DSP mode 3 s
+  later anyway, and at 384 kHz left a bad router layout the driver had to
+  repair. Native DSD and 44.1/88.2 kHz direct streams took the same path.
+
+### Both cards
+- **Sturdier when the card doesn't answer.** From
+  [s3boun3t](https://github.com/s3boun3t)'s review of 0.13.1 and his fork:
+  - Each step of the command ring's reset, and of its start's DMA wait, is
+    checked.
+  - Every stream reset is read back, as Windows does. When a reset isn't
+    confirmed, no DMA starts: the stream's prepare fails with an I/O error,
+    or a firmware or profile transfer fails.
+  - Failed or all-ones reads of the DSP DMA status no longer count as "idle"
+    or "running" during the firmware download.
+  - A DSP message word whose status can't be read is counted as "unknown",
+    not "taken".
+  - A stream can no longer start just after the driver has marked the card
+    as stopped answering.
+  - A failed read of the router chip's queue depth is counted and logged; an
+    all-ones read of its memory no longer counts as a real value.
+
+  When the card answers, it gets exactly the same commands as before, plus
+  one register read-back per stream-reset step. The new counts are in debugfs
+  `state` under "not confirmed".
+- **The desktop names the card "Sound Blaster AE-9" or "Sound Blaster
+  AE-7"** instead of "CA0132 Sound Core3D [Sound Blaster AE-7/AE-9] (...)"
+  (udev rules `89-ae9-pipewire.rules` and `89-ae7-pipewire.rules`). Only the
+  description changes; node names, which SbAe9-SBC and WirePlumber's saved
+  state use, stay the same. The AE-9 rule now acts only on an AE-9 this
+  driver runs. Installs from source need the rules reinstalled; the packages
+  update them.
+- **Two cards in one PC (an AE-9 and an AE-7): groundwork (untested,
+  feedback wanted).** Found by s3boun3t in his fork:
+  - `posted_flush` is one setting for every card, on as soon as any card
+    behind an ASMedia bridge is bound. Before, the card bound last decided for
+    both.
+  - Each card keeps its own DSP reply count.
+  - Each card has its own debugfs directory: the first card bound keeps
+    `creative_ae9/`, another gets `creative_ae9-<PCI address>/`. Before, `cmd`
+    and `state` drove the card bound last, and one card's unbind broke the
+    other card's files. `ae9-full-dump --card` and the other dump scripts use
+    each card's own directory.
+  - The verb log (`verb_log`) belongs to the first card bound.
+
+  With one card, the driver sends exactly what it sent before. **Until a
+  two-card test reports back, one Creative card per PC stays the supported
+  setup.**
+- **`ae9-optical-passthrough`:**
+  - Takes an AE-7 too: with only an AE-7 in the PC it uses `hw:AE7,4`
+    **(untested on an AE-7, feedback wanted)**.
+  - Takes a card number as well as an id (`hw:2,4`, `hw:CARD=AE7,DEV=4`) and
+    refuses any device but 4. Before, `hw:2,4` silently never set the
+    non-audio bit.
+  - Pauses only the target card's optical output, one run per card.
+  - Ctrl-C ends it cleanly. If the non-audio bit can't be cleared at the end,
+    the output stays paused and the script prints the two commands that put
+    it back.
+  - It's a bash script now and checks its tools first: `aplay`, `iecset` (now
+    required) and `flock`.
+
+### AE-7 (experimental)
+- **"Optical Out Mirror Switch" is back** (off by default), done Windows'
+  way, as Creative's "Play stereo mix to digital output": optical carries the
+  card's mix whenever nothing plays to `hw:AE7,4` ("Optical Out Playback
+  Switch" must be on too). Checked on s3boun3t's receiver in DSP mode and in
+  Direct Mode (48 and 44.1 kHz), and device 4 takes over and hands back.
+  Once, after a suspend, the mirror stayed silent; this release fixes that,
+  and the mirror switched on during Direct Mode at 44.1 kHz **(both fixes
+  untested, feedback wanted)**.
+- **Dolby Digital / DTS on optical** gets the S/PDIF non-audio bits as
+  Windows' encoder sends them on an AE-7 **(untested with a receiver,
+  feedback wanted)**.
+- **What U Hear in 6 channels at 48 kHz**, for an encoder
+  (`arecord -D hw:AE7,2 -c 6 -r 48000 -f S32_LE`). Other rates stay stereo
+  **(untested, feedback wanted)**.
+- **"Noise Reduction Capture Volume"** (0 to 100, default 0): the strength
+  slider under Noise Reduction in Creative's software. It acts while Voice
+  Clarity and Noise Reduction are on. Checked by s3boun3t at 0 and 100 (clean
+  voice at both, quieter gaps at 100); the top end of the range is inferred.
+- **"Line-In Capture Volume"** (-89 to +9 dB): Line-In's own level, kept
+  apart from the mic's as on Windows. "Capture Volume" is the mic's level
+  again; both are kept across a reboot **(untested, feedback wanted)**.
+  **Line-In mode itself is still experimental:** in its only test with a real
+  source it recorded near-silence, and the cause is still open (the driver's
+  commands match Windows'). Use Microphone mode.
+- "Speaker Distance" is capped at 200 cm, Windows' range on the AE-7 (checked
+  by s3boun3t). The AE-9 keeps 500 cm.
+
+### Not a bug: a quieter subwoofer with Bass Redirect on
+With Bass Redirect on, the subwoofer plays quieter than with it off (on an
+AE-9, the LFE about 13 dB lower at an 80 Hz crossover, 9 dB at 120 Hz).
+**Windows does exactly the same:** a recording of Creative's driver and
+Sound Blaster Command on the same card matched ours within 0.2 dB at every
+setting. The levels come from the card's DSP. Turn **Sub Boost** on for a
+louder sub (about +17 dB LFE, +15 dB redirected bass).
+
+### Tested
+On the AE-9 (Joe's card): a full card session (load, playback, the mic, the
+RCA mute repair, a playback start during an output switch 32 of 32 clean,
+Dolby/DTS passthrough including Ctrl-C, suspend and reload), the Direct Mode
+fix at 192/384 kHz, the desktop name, and the Bass Redirect comparison with
+Windows. On the AE-7: the optical mirror on s3boun3t's receiver, Noise
+Reduction strength and the distance cap. Every change also passed the desk
+tests: every command the card gets is compared against the last release, and
+every deliberately broken version of the code was caught.
+
+Thanks to s3boun3t for the review of 0.13.1, the ideas from his fork and the
+AE-7 test rounds; to DarkNikGr for the RCA-out report; and to everyone who
+ran a kit.
+
 ## 0.14.0 (2026-12-04)
 The EQ without SBX, a sturdier start-up, and the AE-7's speaker setup and
 optical out.

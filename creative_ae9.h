@@ -61,7 +61,7 @@ static inline void ae9_writel(u32 v, volatile void __iomem *a)
 #define writel(v, a)	ae9_writel((v), (a))
 
 #define CREATIVE_AE9_DRV_NAME		"snd-hda-codec-creative-ae9"
-#define CREATIVE_AE9_DRV_VERSION	"0.14.0"
+#define CREATIVE_AE9_DRV_VERSION	"0.14.1"
 #define CREATIVE_AE9_DRV_DESC		"Creative Sound Blaster AE-9 (and AE-7, experimental) HDA controller"
 
 /* ------------------------------------------------------------------ */
@@ -328,6 +328,8 @@ struct creative_chip {
 		bool		route_on;	/* mic route as last set: voice processor (16 kHz) */
 		int		sent_voicefx;	/* last sent to the DSP, -1 = resend */
 		int		sent_miceq;
+		unsigned int	nr_level;	/* Noise Reduction strength 0..100 (the AE-7's slider; 0 = Low) */
+		int		sent_nr;	/* the strength the DSP holds (the start-up table's 0), -1 = resend */
 		bool		monitor;	/* "Mic Monitor": the DSP mixes the mic into the output */
 		bool		mon_bound;	/* ADC 0x07 bound for the monitor, no recording */
 		/* the monitor has been on since this DSP load: its off then also
@@ -366,6 +368,10 @@ struct creative_chip {
 	unsigned int		spk_follow_ch;	/* channels of the prepared playback */
 	unsigned long		hp_last;	/* jiffies of the last profile upload */
 	unsigned int		corb_timeouts;	/* verb timeouts so far (corb.c) */
+	unsigned int		ring_unconfirmed;	/* command-ring steps not seen done (corb.c): logged, gone on */
+	unsigned int		sd_reset_unconfirmed;	/* stream resets not confirmed (pcm.c creative_ae9_sd_reset()) */
+	unsigned int		dsp_dma_unread;	/* DSP DMA status reads that failed (dsp.c, the firmware download) */
+	unsigned int		fw_cleanup_failed;	/* port free / unbind after the firmware download failed (dsp.c) */
 	u32			hung_verb;	/* the verb that made card_hung */
 	unsigned int		hp_tries;	/* failed uploads in a row */
 	unsigned int		hp_leaks;	/* DSP DMA channels we couldn't free (this bring-up) */
@@ -391,6 +397,7 @@ struct creative_chip {
 	int			standup_done; /* set after ae9_standup completes — disables keepalive CORB reads */
 	unsigned int		scp_busy_words;	/* DSP words not sent: no room after 2 s */
 	unsigned int		scp_full_words;	/* DSP words answered "command queue full" */
+	unsigned int		scp_unsure_words;	/* DSP words whose status couldn't be read (twice) */
 	unsigned int		unmute_resends;	/* DSP output unmutes resent: read back still muted (or the read failed) */
 	unsigned int		unmute_stuck;	/* times it stayed muted after 10 unmutes */
 	unsigned int		rirb_late;	/* RIRB entries read again: RIRBWP was ahead of the entry in memory */
@@ -591,6 +598,49 @@ struct creative_chip {
 	/* the board (creative_ae9_board.h): last, so no field above moves */
 	const struct ae9_board	*board;
 	struct ae7_state	ae7;
+	/* the router chip's queue-depth reads that failed (core.c
+	 * ae9_8051_wait_idle_q(): gone on as if idle), and whether the last
+	 * one did (only the first of a run is logged); last, so no field
+	 * above moves */
+	unsigned int		r51_q_unread;
+	bool			r51_q_failing;
+	/*
+	 * Two cards (0.14.1; last, so no field above moves). The DSP reply
+	 * reads (dsp.c; scp_mutex, or the bring-up): the last post-read and
+	 * status answers (for the logs) and the queue's word count after the
+	 * last reply header (a GET reads out what is queued after its
+	 * reply). Module-wide until 0.14.1, so another card's reply could set
+	 * how many words a GET drained.
+	 */
+	unsigned int		scp_last_pr, scp_last_st, scp_last_cnt;
+	/* debugfs cmd's result, for a read of the file (core.c; the
+	 * module's one buffer until 0.14.1) */
+	char			dbg_result[512];
+	/*
+	 * The front DAC's 48/1d for the head unit's output (0.14.1; dsp.c,
+	 * under ca0113_mutex): 0x40 the card's RCA out plays (speakers, and
+	 * headphones with Line Out Virtualization), 0x80 it is muted (bit 7,
+	 * GPIO2: the headphone jack); 48/19 goes with it (1 with 0x80). The
+	 * output switch and the jack select set it right before they send it
+	 * (creative_dsp_ca0113_out()); a playback start's DAC list takes both
+	 * from it (creative_dsp_ca0113_list_out()). 0x40 at every AE-9
+	 * bring-up (it ends on speakers), 0 on the AE-7 (nothing taken).
+	 * dac_1d_bad: the last of these 48/1d writes (the switch's, the jack
+	 * select's, a start's, a resend's) not acknowledged, even sent once
+	 * more (dsp.c); the heartbeat sends it again, HU_RCA_RESENDS times
+	 * (dac_1d_tries; core.c creative_ae9_hu_rca_resend()), as it does
+	 * once when "Head Unit Output" is set to the output already playing
+	 * (dac_1d_ask, under chip->lock). Counted for debugfs state: such
+	 * writes refused, heartbeat resends, resends asked for that way.
+	 * Last, so no field above moves.
+	 */
+	u8			dac_1d;
+	bool			dac_1d_bad;
+	bool			dac_1d_ask;
+	unsigned int		dac_1d_tries;
+	u32			dac_1d_failed;
+	u32			dac_1d_resent;
+	u32			dac_1d_asked;
 };
 
 /*
@@ -679,6 +729,10 @@ int creative_i2c_raw_tx(struct creative_chip *chip, u8 reg,
 
 /* creative_ae9_pcm.c */
 int creative_ae9_pcm_init(struct creative_chip *chip);
+/* a stream descriptor into reset and out again, confirmed (dsp.c's
+ * transfer streams too) */
+int creative_ae9_sd_reset(struct creative_chip *chip, unsigned int base, u32 in, u32 out,
+			  unsigned int in_us, unsigned int out_us, const char *why);
 /* native DSD64 (pcm_dsd): stop a DSD stream and take DSD down (Direct Mode
  * off, output switch, suspend, unload); the DAC mute after a trigger */
 void creative_ae9_dsd_abort(struct creative_chip *chip, const char *why);
@@ -763,13 +817,19 @@ int creative_dsp_chipio_read(struct creative_chip *chip,
 			     unsigned int addx, unsigned int *data);
 int creative_dsp_prepare(struct creative_chip *chip);
 int creative_dsp_load_firmware(struct creative_chip *chip);
-void creative_ae9_vlog(u32 val, u32 ex, bool is_resp);
+void creative_ae9_vlog(struct creative_chip *chip, u32 val, u32 ex, bool is_resp);
 u16 creative_ae9_stream_format(unsigned int channels, unsigned int bits,
 				unsigned int rate);
 void creative_ae9_cap_irq(struct creative_chip *chip);
 void creative_ae9_xcap_irq(struct creative_chip *chip, unsigned int i);
 void creative_ae9_opt_irq(struct creative_chip *chip);
 int creative_dsp_out_mute_get(struct creative_chip *chip, u32 *val);
+/*
+ * A DSP message: 0 = taken, < 0 = not (or the card is gone), > 0
+ * (AE9_SCP_UNSURE, SETs only) = sent, but a word's status read failed twice:
+ * whether the DSP took it is unknown. A GET's reply settles it (0 or < 0).
+ */
+#define AE9_SCP_UNSURE	1
 int creative_dsp_scp_send(struct creative_chip *chip, u32 hdr,
 			  const u32 *data, unsigned int count);
 void creative_dsp_chipio_addr_invalidate(void);
@@ -819,6 +879,16 @@ void creative_ae9_fx_hp_work(struct work_struct *w);
 void creative_ae9_fx_spk_follow(struct creative_chip *chip, unsigned int channels);
 void creative_ae9_fx_spk_follow_work(struct work_struct *w);
 void creative_ae9_dsp_switch_kick(struct creative_chip *chip);
+/*
+ * The rates a stream can play through the DSP: 48 and 96 kHz (pcm_open
+ * offers only these with Direct Mode off). A stream at another rate (44.1,
+ * 88.2, 192 or 384 kHz, or native DSD), opened in Direct Mode, stays direct
+ * when Direct Mode goes off, and DSP mode waits for the next stream.
+ */
+static inline bool creative_ae9_dsp_rate(unsigned int rate)
+{
+	return rate == 48000 || rate == 96000;
+}
 void creative_ae9_dsp_mode(struct creative_chip *chip, bool dsp);
 void creative_ae9_dsp_mode_start(struct creative_chip *chip, u16 format);
 void creative_ae9_rt_direct_walk(struct creative_chip *chip, unsigned int nslots, bool six);
@@ -831,6 +901,9 @@ int creative_dsp_ca0113_list(struct creative_chip *chip, const u8 (*cmds)[3],
 			     size_t n, const char *what);
 int creative_dsp_ca0113_list_quiet(struct creative_chip *chip,
 				   const u8 (*cmds)[3], size_t n);
+int creative_dsp_ca0113_out(struct creative_chip *chip, u8 val);
+int creative_dsp_ca0113_list_out(struct creative_chip *chip, const u8 (*cmds)[3],
+				 size_t n, const char *what);
 int creative_dsp_ca0113_read_checked(struct creative_chip *chip, u8 group, u8 reg, u32 raw[2]);
 
 /* ------------------------------------------------------------------ */
@@ -846,6 +919,8 @@ int creative_dsp_ca0113_read_checked(struct creative_chip *chip, u8 group, u8 re
  * flush anything on PCIe. BAR0 (HDA) writes read the same register back;
  * BAR2 writes read the card's ID register (0x4) instead, because reading
  * back the head-unit UART data register (0xc00) would lose a byte.
+ * One switch for the module, set at probe and never cleared: on once any
+ * card bound wants it (core.c ae9_posted_flush_pick(); two cards).
  */
 extern bool ae9_posted_flush;
 

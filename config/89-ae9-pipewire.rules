@@ -2,5 +2,11 @@
 # Copyright (c) 2026 3xHelix
 # Give the AE-9 its own PipeWire profile set (stereo + 5.1) instead of the
 # stereo fallback. Install to /etc/udev/rules.d/ next to the profile set
-# (config/creative-ae9.conf). Same match as PipeWire's own card rules.
-SUBSYSTEM=="sound", ACTION=="change", KERNEL=="card*", ATTRS{vendor}=="0x1102", ATTRS{device}=="0x0010", ATTRS{subsystem_device}=="0x0071", ENV{ACP_PROFILE_SET}="creative-ae9.conf"
+# (config/creative-ae9.conf). Same match as PipeWire's own card rules;
+# DRIVERS== keeps it off an AE-9 that the in-tree driver (snd_hda_intel +
+# ca0132) runs, whose PCM devices differ.
+# ID_MODEL_FROM_DATABASE (78-sound-card.rules imports it from the hwdb)
+# names the card on the desktop: "Sound Blaster AE-9" instead of the hwdb's
+# "CA0132 Sound Core3D [Sound Blaster AE-7/AE-9] (Sound Blaster AE-9)".
+# Only descriptions change; PipeWire node names stay the same.
+SUBSYSTEM=="sound", ACTION=="change", KERNEL=="card*", ATTRS{vendor}=="0x1102", ATTRS{device}=="0x0010", ATTRS{subsystem_device}=="0x0071", DRIVERS=="snd-hda-codec-creative-ae9", ENV{ACP_PROFILE_SET}="creative-ae9.conf", ENV{ID_MODEL_FROM_DATABASE}="Sound Blaster AE-9"

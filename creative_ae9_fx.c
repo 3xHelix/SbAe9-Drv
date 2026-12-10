@@ -163,6 +163,7 @@ static const char * const spk_ch_names[6] = {
 #define SPK_LVL_MIN	(-12)	/* dB */
 #define SPK_LVL_MAX	12
 #define SPK_DIST_MAX	500	/* cm (14.7 ms) */
+#define SPK_DIST_MAX_AE7 200	/* cm (5.88 ms + 100 us): Windows' AE-7 range (W7) */
 #define XOVER_MIN	50	/* Hz */
 #define XOVER_MAX	200
 #define XOVER_STEP	10
@@ -445,6 +446,9 @@ static u32 fx_f32(s32 num, u32 den)
  * ~150 ms between slider steps). Three failures in a row mean the DSP has
  * stopped answering (seen once, 2026-11-03: 747 timeouts until a resume);
  * then nothing more is sent until the next bring-up (creative_ae9_fx_restore).
+ * A message sent whose status couldn't be read (> 0, AE9_SCP_UNSURE: the
+ * command ring lost a status read twice) is neither: logged, the count
+ * left as it is (review s3boun3t 2026-12-01, #4).
  */
 static int __fx_send(struct creative_chip *chip, u8 mid, u8 req, u32 val,
 		     bool log, bool soft)
@@ -459,15 +463,18 @@ static int __fx_send(struct creative_chip *chip, u8 mid, u8 req, u32 val,
 				    &val, 1);
 	if (ret < 0)
 		dev_info(chip->dev, "fx: 0x%02x/0x%02x = 0x%08x FAILED (%d)\n", mid, req, val, ret);
+	else if (ret > 0)
+		dev_info(chip->dev, "fx: 0x%02x/0x%02x = 0x%08x not confirmed (its status unreadable)\n",
+			 mid, req, val);
 	else if (log)
 		ae9_dbg(chip, "fx: 0x%02x/0x%02x = 0x%08x\n", mid, req, val);
-	if (ret >= 0) {
+	if (!ret) {
 		fx->fails = 0;
-	} else if (soft || ret == -EBUSY) {
-		/* a setting the DSP may refuse in some states, or a word the
-		 * DSP had no room for (nothing was written, dsp.c
-		 * dspio_write_wait): not a sign of a stuck DSP; a halted
-		 * DSP is caught by dsp_kick */
+	} else if (ret > 0 || soft || ret == -EBUSY) {
+		/* a word whose status couldn't be read, a setting the DSP
+		 * may refuse in some states, or a word the DSP had no room
+		 * for (nothing was written, dsp.c dspio_write_wait): not a
+		 * sign of a stuck DSP; a halted DSP is caught by dsp_kick */
 	} else if (++fx->fails >= 3) {
 		fx->dead = true;
 		dev_warn(chip->dev, "fx: the DSP stopped answering; no more effect changes until the next bring-up (sleep/wake or reboot)\n");
@@ -516,6 +523,18 @@ static u32 spk_delay_val(const struct creative_chip *chip, unsigned int i)
 	s32 base = fx_ae7(chip) && i >= 2 ? SOUND_CM_S : 0;	/* 100 us = 3.4029 cm */
 
 	return fx->direct ? 0 : fx_f32(fx->spk_dist[i] * 10000 + base, SOUND_CM_S * 10000U);
+}
+
+/*
+ * A speaker distance's top: 500 cm on the AE-9; 200 cm on the AE-7. Ours
+ * is a delay in cm, 200 cm minus Sound Blaster Command's distance (W7:
+ * the delay is (2.0 m - distance) / 340.29 m/s, its distances capped at
+ * 2.0 m, so Windows never sends more than 5.88 ms, plus the 100 us on
+ * Center, Sub and Rear; s3boun3t's W7.25, seq 14954-15326)
+ */
+static int spk_dist_max(const struct creative_chip *chip)
+{
+	return fx_ae7(chip) ? SPK_DIST_MAX_AE7 : SPK_DIST_MAX;
 }
 
 /* a speaker level's top: +12 dB on the AE-9; 0 dB on the AE-7 (kit 12: cut only) */
@@ -844,10 +863,12 @@ static void fx_apply_all_locked(struct creative_chip *chip)
 		fx_f32(!fx->direct && fx->bass_redirect, 1), false);
 	if (!fx->direct && fx->bass_redirect)
 		fx_send_redirect(chip, false);
-	/* full range on every pair (front, center/LFE, rear, surround), sent
-	 * by Windows after each speaker config change in DSP mode (captures 5
-	 * and 6); otherwise the DSP redirects the bass to the LFE channel,
-	 * which the AE-9's stereo outputs don't have */
+	/* the bass management pairs (front, center/LFE, rear, surround) at
+	 * 1.0, sent by Windows after each speaker config change in DSP mode
+	 * (captures 5 and 6). 1.0 = the pair is bass-managed ("small"), 0 =
+	 * full range (Sound Blaster Command's Full-Range ticked: the AE-7's
+	 * W7.21 sent 0x1a = 0 for the front pair); 1.0 on all four is
+	 * Windows' default */
 	for (i = 0; i < 4; i++)
 		fx_send(chip, FX_MID_OUT, 0x1a + i, fx_f32(1, 1), false);
 effects:
@@ -1153,6 +1174,8 @@ static int fx_info(struct snd_kcontrol *kc, struct snd_ctl_elem_info *ui)
 		ui->value.integer.step = r[k].step;
 		if (PV_K(kc->private_value) == K_SPKLVL)
 			ui->value.integer.max = spk_lvl_max(snd_kcontrol_chip(kc));
+		if (PV_K(kc->private_value) == K_SPKDIST)
+			ui->value.integer.max = spk_dist_max(snd_kcontrol_chip(kc));
 		return 0;
 	}
 	case K_SVMODE:
@@ -1308,11 +1331,12 @@ static int fx_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
 			/* nothing playing: switch at the next stream (see
 			 * creative_ae9_dsp_switch_work) */
 			chip->dsp_switch_pending = true;
-		} else if (!fx->direct && chip->pcm_start_rate != 48000 &&
-			   chip->pcm_start_rate != 96000) {
-			/* a direct stream above 48 kHz can't go through the DSP
-			 * (see pcm_open): it plays on direct, and the next
-			 * stream opens at 48 kHz and switches */
+		} else if (!fx->direct && !creative_ae9_dsp_rate(chip->pcm_start_rate)) {
+			/* a direct stream at a rate the DSP can't take
+			 * (creative_ae9_dsp_rate(), see pcm_open): it plays
+			 * on direct until it closes, its restarts too (the
+			 * switch work waits), and the next stream opens at
+			 * 48 kHz and switches */
 			chip->dsp_switch_pending = true;
 			dev_info(chip->dev, "Direct Mode off: the stream plays at %u Hz, so it stays direct; DSP mode starts with the next stream (48 kHz)\n",
 				 chip->pcm_start_rate);
@@ -1491,7 +1515,7 @@ static int fx_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
 			WRITE_ONCE(fx->spk_stale, true);
 		return 1;
 	case K_SPKDIST:
-		v = clamp_t(long, v, 0, SPK_DIST_MAX);
+		v = clamp_t(long, v, 0, spk_dist_max(chip));
 		if (v == fx->spk_dist[i])
 			return 0;
 		fx->spk_dist[i] = v;

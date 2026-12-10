@@ -143,8 +143,8 @@ doesn't recognise, by two files the script writes:
 ([AE7.md](AE7.md#going-back)).
 
 Everything about the AE-7 (what works, checking it, going back):
-[AE7.md](AE7.md). One Creative card per PC is the supported setup in
-0.13.0.
+[AE7.md](AE7.md). One Creative card per PC is the supported setup (0.14.1
+has the groundwork for two, not tested together yet).
 
 ## 4. PipeWire profiles (stereo and 5.1)
 
@@ -157,10 +157,13 @@ sudo cp config/creative-ae9.conf /usr/share/alsa-card-profile/mixer/profile-sets
 sudo cp config/89-ae9-pipewire.rules /etc/udev/rules.d/
 ```
 
+The rule also names the card "Sound Blaster AE-9" on the desktop (instead
+of "CA0132 Sound Core3D [Sound Blaster AE-7/AE-9] (Sound Blaster AE-9)").
+
 The AE-7 has its own pair, `creative-ae7.conf` and `89-ae7-pipewire.rules`
-(stereo, 5.1 with Direct Mode off, the mic and What U Hear), copied the
-same way; the rule only acts on an AE-7 this driver runs, so it's safe to
-install on any PC.
+(stereo, 5.1 with Direct Mode off, the mic and What U Hear; named "Sound
+Blaster AE-7"), copied the same way. Each rule only acts on a card this
+driver runs, so both are safe to install on any PC.
 
 The packages also start the AE-9's outputs (and the AE-7's, since 0.13.0) at
 -36 dB when WirePlumber has no saved volume for them: `config/50-ae9-safe-volume.conf` (WirePlumber 0.5,

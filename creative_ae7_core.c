@@ -172,6 +172,7 @@ static void creative_ae7_defaults(struct creative_chip *chip)
 	chip->ae7.out_sent = chip->ae7.gain_sent = chip->ae7.filter_sent = -1;
 	chip->ae7.input = AE7_IN_MIC;			/* Windows' default */
 	chip->ae7.input_sent = -1;
+	chip->ae7.line_level = AE7_LINE_0DB;		/* W6's first Line-In switch: 0 dB */
 	chip->ae7.att_sent = -1;
 	chip->ae7.pins_state = -1;
 	memcpy(chip->ae7.lane_port, ae7_lane_win, sizeof(chip->ae7.lane_port));
@@ -302,6 +303,116 @@ static void ae7_plug_kick(struct creative_chip *chip)
 }
 
 /* ------------------------------------------------------------------ */
+/* Optical Out Mirror (W7)						  */
+/* ------------------------------------------------------------------ */
+
+/* SPDIF1_SOURCE sent and counted; a send not read back holding it leaves
+ * the card's value unknown (-1: sent again at the next apply) */
+static void ae7_src_send(struct creative_chip *chip, bool on)
+{
+	chip->ae7.src_sends++;
+	if (creative_ae7_spdif_src_send(chip, on, &chip->ae7.src_was) < 0) {
+		chip->ae7.src_fails++;
+		chip->ae7.src_sent = -1;
+		return;
+	}
+	chip->ae7.src_sent = on;
+}
+
+/*
+ * The board's spdif_source op (pcm.c's
+ * ae9_spdif_out_apply_locked(), spdif_mutex held). pcm.c asks for 1 while
+ * "Optical Out Mirror Switch" and "Optical Out Playback Switch" are on and
+ * the optical PCM (device 4) has no stream, else 0: the mirror yields to
+ * device 4 before 0x05 is bound (Windows never had both: what 1 does with
+ * 0x05 bound is unknown). Direct Mode doesn't change it: Windows keeps 1
+ * through Direct Mode on and off (W7.6-W7.8), and so does this (the S/PDIF
+ * transmitter's hold only unbinds 0x05). Sent when it differs from what the
+ * card holds; a failed send is tried again at the next apply. Not while the
+ * card is down: creative_ae7_spdif_src_restore() sends it at the bring-up.
+ */
+static void creative_ae7_spdif_source(struct creative_chip *chip, bool on)
+{
+	unsigned int errs = 0;
+	bool prime;
+
+	chip->ae7.src_want = on;
+	if (creative_ae9_dead(chip) || !chip->corb_buf || chip->suspended)
+		return;
+	/*
+	 * The first 1 after a bring-up: converter 0x05 set up and let go
+	 * first, as before every 1 that played (kit 16); not while the S/PDIF
+	 * transmitter carries a Direct Mode stream to the DAC (the hold: 0x05
+	 * stays unbound), then at the next 1. A 1 sent during the hold gets
+	 * its set-up when the hold ends (its refresh asks for 1 again, which
+	 * the card already holds): 0 first, as the bring-up's set-up has it,
+	 * then the set-up, then 1 again. Without it the mirror switched on in
+	 * Direct Mode at 44.1 kHz, or after such a stream, stayed silent after
+	 * the hold (found in a pre-release review). A set-up with a refused
+	 * verb is tried once more, at the next apply (pcm.c applies at every
+	 * prepare and release), then taken as done: no set-up at every stream.
+	 */
+	prime = on && !chip->ae7.src_primed && !READ_ONCE(chip->ae7.spdif_hold);
+	if (chip->ae7.src_sent == on && !prime)
+		return;
+	if (prime) {
+		if (chip->ae7.src_sent != 0) {
+			ae7_src_send(chip, false);
+			errs += chip->ae7.src_sent != 0;
+		}
+		errs += creative_ae7_spdif_prime(chip, true);
+		ae9_8051_wait_idle(chip, "AE-7: after the optical converter's bind");
+		errs += creative_ae7_spdif_prime(chip, false);
+		ae9_8051_wait_idle(chip, "AE-7: after the optical converter's unbind");
+		chip->ae7.src_primed = !errs || ++chip->ae7.src_prime_tries >= AE7_SRC_PRIME_TRIES;
+	}
+	ae7_src_send(chip, on);
+}
+
+/*
+ * The start-up wrote SPDIF1_SOURCE = 0 (creative_ae7_seq.c): the mirror
+ * again after every bring-up (load, resume, recovery) when it is on, with
+ * converter 0x05 set up first (a resume's card lost it: kit 16, s3boun3t,
+ * the mirror silent after a deep suspend though the card held 1). The
+ * first playback start after it sends 1 once more
+ * (creative_ae7_spdif_src_recheck()).
+ */
+static void creative_ae7_spdif_src_restore(struct creative_chip *chip)
+{
+	mutex_lock(&chip->spdif_mutex);
+	chip->ae7.src_sent = 0;
+	chip->ae7.src_primed = false;
+	chip->ae7.src_prime_tries = 0;
+	if (chip->ae7.src_want)
+		creative_ae7_spdif_source(chip, true);
+	WRITE_ONCE(chip->ae7.src_recheck, chip->ae7.src_sent == 1);
+	mutex_unlock(&chip->spdif_mutex);
+}
+
+/*
+ * The first playback start after a bring-up that sent the mirror's 1 (its
+ * path set up: creative_ae7_play_start(), path_mutex held; spdif_mutex
+ * after it, as ae7_spdif_hold_end()): the value read and 1 sent again,
+ * once, the read logged. At boot the mirror was switched on after streams
+ * had run; after the bring-up its 1 comes before the heartbeat's output
+ * block and the first stream (kit 16).
+ */
+static void creative_ae7_spdif_src_recheck(struct creative_chip *chip)
+{
+	if (!READ_ONCE(chip->ae7.src_recheck))
+		return;
+	mutex_lock(&chip->spdif_mutex);
+	if (chip->ae7.src_recheck && chip->ae7.src_want && chip->ae7.src_sent == 1) {
+		chip->ae7.src_sent = -1;
+		creative_ae7_spdif_source(chip, true);
+		dev_info(chip->dev, "AE-7: optical mirror: SPDIF1_SOURCE sent again at the first playback after the bring-up (it read 0x%x, holds %d)\n",
+			 chip->ae7.src_was, chip->ae7.src_sent);
+	}
+	WRITE_ONCE(chip->ae7.src_recheck, false);
+	mutex_unlock(&chip->spdif_mutex);
+}
+
+/* ------------------------------------------------------------------ */
 /* After the firmware							  */
 /* ------------------------------------------------------------------ */
 
@@ -375,6 +486,7 @@ static void creative_ae7_post_fw(struct creative_chip *chip)
 		creative_ae7_unmute(chip);
 	creative_ae7_led(chip, true);
 	creative_ext_writel(chip, CREATIVE_REG_1C, AE7_BAR2_CTL_1C);
+	creative_ae7_spdif_src_restore(chip);	/* optical mirror (W7) */
 	/* the heartbeat applies whatever is still pending, and retries */
 	queue_delayed_work(chip->wq, &chip->hb_work, msecs_to_jiffies(200));
 	/* every jack read (at a resume: what changed while asleep), then on its events */
@@ -838,6 +950,8 @@ int creative_ae7_play_start(struct creative_chip *chip, unsigned int rate, u16 f
 	mutex_lock(&chip->ae7.path_mutex);
 	err = ae7_play_start(chip, row, format);
 	ae7_spdif_hold_end(chip);
+	if (!err)
+		creative_ae7_spdif_src_recheck(chip);
 	mutex_unlock(&chip->ae7.path_mutex);
 	return err;
 }
@@ -1280,6 +1394,60 @@ static int ae7_input_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
 	return ret;
 }
 
+/*
+ * "Line-In Capture Volume" (with the input select, level 4): the Line-In
+ * recording level, Line-In's own. Windows keeps a recording level per
+ * endpoint (Microphone, Line-In), and a switch to Line-In applies the level
+ * its slider left there (W6 seq 22047). Line-In's is ADC 0x08 and the DSP's
+ * mic 2 (W6), on the mic's "Capture Volume" scale (core.c's info and TLV:
+ * 0 mute, 1..99 = -89..+9 dB; Windows' slider tops out at +9 dB), default
+ * 0 dB (Windows' first switch). Sent at once while the card holds Line-In,
+ * else kept for the next switch to it (creative_ae7_input()); a refused one
+ * has the heartbeat send the switch again. Under path_mutex, as the switch.
+ *
+ * Its own control, always Line-In's: 0.14.1's first take had "Capture
+ * Volume" follow the input select, but alsactl saves one value per control
+ * and restores the select first, so one of the two levels was lost at every
+ * restore (found in a pre-release review). "Capture Volume" is the mic's
+ * again (0.14.0's), on both boards. Not "Line Capture Volume" (nor a "Mic
+ * ..." name): PipeWire's analog-input path, the AE-7 profile set's, drops
+ * the card's mic port while a mixer element "Line" or "Mic" exists
+ * ([Element Line] / [Element Mic] required-absent = any); "Line-In" is
+ * neither.
+ */
+static int ae7_line_level_get(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
+{
+	struct creative_chip *chip = snd_kcontrol_chip(kc);
+
+	uv->value.integer.value[0] = READ_ONCE(chip->ae7.line_level);
+	return 0;
+}
+
+static int ae7_line_level_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
+{
+	struct creative_chip *chip = snd_kcontrol_chip(kc);
+	unsigned int v = clamp_t(long, uv->value.integer.value[0], 0, 99);
+	bool again = false;
+	int ret = 1;
+
+	if (creative_ae9_dead(chip))
+		return -ENODEV;
+	mutex_lock(&chip->ae7.path_mutex);
+	if (v == chip->ae7.line_level) {
+		ret = 0;
+	} else {
+		WRITE_ONCE(chip->ae7.line_level, v);
+		if (chip->ae7.input_sent == AE7_IN_LINE && creative_ae7_line_level(chip)) {
+			chip->ae7.input_sent = -1;
+			again = true;
+		}
+	}
+	mutex_unlock(&chip->ae7.path_mutex);
+	if (again)
+		creative_ae7_kick(chip);
+	return ret;
+}
+
 static const struct snd_kcontrol_new ae7_input_control = {
 	.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
 	.name = "Multipurpose Input Select",
@@ -1287,6 +1455,25 @@ static const struct snd_kcontrol_new ae7_input_control = {
 	.get = ae7_input_get,
 	.put = ae7_input_put,
 };
+
+static const struct snd_kcontrol_new ae7_line_level_control = {
+	.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
+	.name = "Line-In Capture Volume",
+	.access = SNDRV_CTL_ELEM_ACCESS_READWRITE | SNDRV_CTL_ELEM_ACCESS_TLV_READ,
+	.info = mic_level_info,
+	.get = ae7_line_level_get,
+	.put = ae7_line_level_put,
+	.tlv.p = mic_level_tlv,
+};
+
+/* the Line-in / Mic-in jack's two (level 4): the input select, then Line-In's level */
+static void ae7_line_in_controls_add(struct creative_chip *chip)
+{
+	chip->ae7.input_ctl = snd_ctl_new1(&ae7_input_control, chip);
+	if (snd_ctl_add(chip->card, chip->ae7.input_ctl) < 0)
+		chip->ae7.input_ctl = NULL;
+	snd_ctl_add(chip->card, snd_ctl_new1(&ae7_line_level_control, chip));
+}
 
 /*
  * "Direct Mode Switch" (level 4, ae7=1; the AE-9's control name): on, the
@@ -1367,10 +1554,11 @@ static const struct snd_kcontrol_new ae7_controls[] = {
 
 /*
  * The AE-7's controls (creative_ae9_hu_controls_add()'s op): Master
- * volume and switch, Head Unit Output, Headphone Gain, DAC Filter, the
- * AE-9's read-only Card Answering and Driver Health, and the jacks'
- * read-only "Card ... Plugged". Nothing of the head unit, SBX, CrystalVoice
- * or the inputs (probe gates those by board).
+ * volume and switch, Head Unit Output, Headphone Gain, DAC Filter; at level
+ * 4 Direct Mode Switch, Multipurpose Input Select and Line-In Capture
+ * Volume; the AE-9's read-only Card Answering and Driver Health, and the
+ * jacks' read-only "Card ... Plugged". Nothing of the head unit, SBX,
+ * CrystalVoice or the mic's controls (probe gates those by board).
  */
 static void creative_ae7_controls_add(struct creative_chip *chip)
 {
@@ -1391,9 +1579,7 @@ static void creative_ae7_controls_add(struct creative_chip *chip)
 		chip->ae7.direct_ctl = snd_ctl_new1(&ae7_direct_control, chip);
 		if (snd_ctl_add(chip->card, chip->ae7.direct_ctl) < 0)
 			chip->ae7.direct_ctl = NULL;
-		chip->ae7.input_ctl = snd_ctl_new1(&ae7_input_control, chip);
-		if (snd_ctl_add(chip->card, chip->ae7.input_ctl) < 0)
-			chip->ae7.input_ctl = NULL;
+		ae7_line_in_controls_add(chip);
 	}
 	chip->answer_ctl = snd_ctl_new1(&answer_control, chip);
 	if (snd_ctl_add(chip->card, chip->answer_ctl) < 0)
@@ -1792,6 +1978,9 @@ static void creative_ae7_state_show(struct seq_file *m, struct creative_chip *ch
 		   ae7_rbw(p43, sizeof(p43), chip->ae7.pin43), ae7_rbw(clk, sizeof(clk), chip->ae7.i2s_clk),
 		   ae7_rbw(rate, sizeof(rate), chip->ae7.i2s_rate), ae7_rbw(tx, sizeof(tx), chip->ae7.tx_ctl),
 		   chip->ae7.spdif_reclock ? "; the next S/PDIF start re-clocks the I2S first" : "");
+	seq_printf(m, "AE-7 optical mirror: SPDIF1_SOURCE %s (card holds %d); sends %u, failed %u\n",
+		   chip->ae7.src_want ? "1 (the DSP's mix)" : "0 (converter 0x05)",
+		   chip->ae7.src_sent, chip->ae7.src_sends, chip->ae7.src_fails);
 	creative_ae7_pins_show(m, chip);
 	ae7_plugs_show(m, chip);
 	creative_ae7_remap_show(m, chip);
@@ -1823,6 +2012,7 @@ static const struct ae9_board_ops ae7_ops = {
 	.unsol		= creative_ae7_unsol,
 	.rirb_irq	= creative_ae7_rirb_irq,
 	.cancel_works	= creative_ae7_cancel_works,
+	.spdif_source	= creative_ae7_spdif_source,
 };
 
 /* the AE-9: no ops, every capability (the code as in a release build) */
@@ -1850,8 +2040,9 @@ const struct ae9_board ae9_board_ae9 = {
  * Optical out (kit 12, W7): the AE-9's device 4 and controls on codec 1's
  *	converter 0x05 -> pin 0x0c (pcm.c's ae9_spdif_cad()), held unbound while
  *	Direct Mode plays 44.1/88.2 kHz through the S/PDIF transmitter
- *	(ae7.spdif_hold). The encoder (Dolby / DTS) needs 6-channel What U Hear
- *	first: not yet.
+ *	(ae7.spdif_hold). Its mirror (W7) is Windows': ChipIO SPDIF1_SOURCE = 1,
+ *	0x05 idle (the spdif_source op). The encoder (Dolby / DTS) needs
+ *	6-channel What U Hear first: not yet.
  * Kit 10: SBX, the EQ, the headphone profiles and Speaker Config on the
  *	AE-9's controls (AE9_CAP_SBX; creative_ae7_fx.c: the output block and
  *	the select's preset in every bracket); the Rear and C/Sub converters
@@ -1873,12 +2064,12 @@ const struct ae9_board ae9_board_ae9 = {
  * headphone profiles / Speaker Config (AE9_CAP_SBX); recording from the
  * Line-in / Mic-in jack and What U Hear (AE9_CAP_INPUTS: "Capture Volume",
  * "Mic Gain Capture Volume" up to +20 dB); CrystalVoice (AE9_CAP_CV, kit
- * 11); "Multipurpose Input Select" (Line-In on ADC 0x08, W6; level 4's
- * controls, creative_ae7_controls_add()); kit 12: the speaker setup
- * (AE9_CAP_SPK_SETUP) and optical out (AE9_CAP_OPTICAL, PCM device 4). Not
- * yet: DSD64, the encoder, the mic monitor; their caps
- * stay off (docs/dev/AE7.md lists what each needs). AE7_BOARD_CAPS
- * (creative_ae9_board.h): tools/tablesc's glue uses the same.
+ * 11); "Multipurpose Input Select" and "Line-In Capture Volume" (Line-In
+ * on ADC 0x08, W6; level 4's controls, creative_ae7_controls_add()); kit
+ * 12: the speaker setup (AE9_CAP_SPK_SETUP) and optical out
+ * (AE9_CAP_OPTICAL, PCM device 4). Not yet: DSD64, the encoder, the mic
+ * monitor; their caps stay off (docs/dev/AE7.md lists what each needs).
+ * AE7_BOARD_CAPS (creative_ae9_board.h): tools/tablesc's glue uses the same.
  */
 const struct ae9_board ae9_board_ae7 = {
 	.subsys = CREATIVE_SUBSYS_AE7,

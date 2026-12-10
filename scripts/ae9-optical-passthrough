@@ -1,10 +1,15 @@
-#!/bin/sh
+#!/bin/bash
 # SPDX-License-Identifier: GPL-2.0-or-later
-# Play a file's audio to the AE-9 optical output as a Dolby Digital or DTS
-# bitstream (IEC61937), straight to the hardware PCM (hw:AE9,4).
-# (DarkNikGr; non-audio bit and sink hand-back by 3xHelix)
+# Play a file's audio to the AE-9's (or AE-7's) optical output as a Dolby
+# Digital or DTS bitstream (IEC61937), straight to the hardware PCM
+# (hw:AE9,4; hw:AE7,4 on a PC with only an AE-7).
+# (DarkNikGr; non-audio bit and sink hand-back by 3xHelix; per-card sink,
+# card number, lock and restore fixes: ideas from s3boun3t's ZxR fork)
 #
 #   ae9-optical-passthrough FILE [hw:AE9,4]
+#
+# The device is the card's optical PCM, device 4, by id or number:
+# hw:AE9,4, hw:AE7,4, hw:2,4 or hw:CARD=AE9,DEV=4.
 #
 # AC-3 and DTS are passed through; anything else (AAC, FLAC, PCM...) is
 # encoded to Dolby Digital 5.1 640 kbps / 48 kHz. Sets the S/PDIF
@@ -12,51 +17,194 @@
 # on PCM device 4), so receivers don't play the bitstream as PCM noise, and
 # clears it again at the end. mpv can't do this: it appends AES0..AES3 to
 # the ALSA device and the raw hw device rejects them.
-# Needs ffmpeg, ffprobe, aplay, iecset (alsa-utils).
+# PipeWire's optical sink of that card (only that card's) is suspended
+# while it plays and handed back at the end; one run per card at a time.
+# Needs bash, ffmpeg, ffprobe, aplay and iecset (alsa-utils), flock
+# (util-linux: in every distribution's base system); pactl with PipeWire.
 set -u
-# the AE-9 only: on a Sound Blaster AE-7 (experimental) it has nothing to work on
+prog=${0##*/}
+die() { echo "$prog: $*" >&2; exit 1; }
+
+# the AE-7 (experimental) has optical out on PCM device 4 too
+defdev=hw:AE9,4
 if [ ! -e /proc/asound/AE9 ] && [ -e /proc/asound/AE7 ]; then
-	echo "ae9-optical-passthrough: for the AE-9 only; this PC's card is a Sound Blaster AE-7 (it has no optical out on this driver)" >&2
-	exit 1
+	defdev=hw:AE7,4
 fi
-file=${1:?usage: ae9-optical-passthrough FILE [hw:AE9,4]}
-dev=${2:-hw:AE9,4}
-card=${dev#hw:}; card=${card%%,*}
+if [ $# -lt 1 ] || [ $# -gt 2 ] || [ -z "$1" ]; then
+	echo "usage: $prog FILE [$defdev]" >&2
+	exit 2
+fi
+file=$1
+dev=${2:-$defdev}
+
+# --- everything is checked before anything changes ---------------------
+
+# card and device from hw:ID,4, hw:NUMBER,4 or hw:CARD=ID,DEV=4
+card= devno= subdev=
+case $dev in
+hw:*) ;;
+*) die "$dev: give the card's raw optical PCM, e.g. $defdev (plughw:, default or a PipeWire name can't carry the bitstream)" ;;
+esac
+spec=${dev#hw:}
+if [[ $spec == *=* ]]; then
+	IFS=, read -ra fields <<<"$spec"
+	for f in "${fields[@]}"; do
+		case $f in
+		CARD=*) card=${f#CARD=} ;;
+		DEV=*) devno=${f#DEV=} ;;
+		SUBDEV=*) subdev=${f#SUBDEV=} ;;
+		*) die "$dev: unknown field '$f' (e.g. hw:CARD=AE9,DEV=4)" ;;
+		esac
+	done
+else
+	IFS=, read -r card devno subdev <<<"$spec"
+fi
+[ -n "$card" ] || die "$dev: no card in it (e.g. $defdev)"
+[ "${devno:-0}" = 4 ] ||
+	die "$dev: that's PCM device ${devno:-0} (none given = 0); only device 4, the optical output, carries the bitstream: use hw:$card,4"
+[ "${subdev:-0}" = 0 ] || die "$dev: device 4 has only subdevice 0: use hw:$card,4"
+
+# the card's number (iecset, the lock, the sink filter) and id, from either
+if [[ $card =~ ^[0-9]+$ ]]; then
+	cardno=$card
+	[ -r "/proc/asound/card$cardno/id" ] || die "there's no sound card $cardno (see /proc/asound/cards)"
+	cardid=$(cat "/proc/asound/card$cardno/id")
+else
+	cardid=$card
+	link=$(readlink "/proc/asound/$cardid" 2>/dev/null)
+	cardno=${link#card}
+	[[ $link == card* && $cardno =~ ^[0-9]+$ ]] ||
+		die "there's no sound card '$cardid' (see /proc/asound/cards)"
+fi
+pcm=hw:$cardid,4
+[ -d "/proc/asound/card$cardno/pcm4p" ] ||
+	die "card $cardid ($cardno) has no optical playback PCM (device 4: the AE-9/AE-7 on snd-hda-codec-creative-ae9 0.12+)"
+
+missing=
+for t in ffmpeg ffprobe aplay iecset flock; do
+	command -v "$t" >/dev/null || missing="$missing $t"
+done
+[ -z "$missing" ] || die "missing:$missing (ffmpeg and ffprobe: ffmpeg; aplay and iecset: alsa-utils; flock: util-linux)"
+# amixer can't write IEC958 controls (it silently leaves them as they are)
+iecset -c "$cardno" -x >/dev/null 2>&1 ||
+	die "iecset can't read card $cardid's \"IEC958 Playback Default\" control (driver 0.12+ has it on device 4); without the non-audio bit a receiver may play the bitstream as noise"
 
 codec=$(ffprobe -v error -select_streams a:0 -show_entries stream=codec_name -of csv=p=0 "$file")
 rate=$(ffprobe -v error -select_streams a:0 -show_entries stream=sample_rate -of csv=p=0 "$file")
+[ -n "$codec" ] || die "$file: no audio stream found"
 
-# PipeWire's optical sink (card profile: alsa_output.*optical_out; or the
-# old drop-in's alsa_output.ae9_optical) holds the PCM: suspend it, and
-# give it back at the end
-sinks=$(pactl list sinks short 2>/dev/null | awk '$2 ~ /optical_out$|^alsa_output\.ae9_optical$/ {print $2}')
-# the card's number for iecset (amixer can't write IEC958 controls: it
-# silently leaves them as they are)
-cardno=$(awk -v id="$card" '$2 == "["id {print $1; exit}' /proc/asound/cards)
-iec() {	# non-audio on (1) or off (0): iecset "audio off" = AES0 non-audio bit
-	if ! command -v iecset >/dev/null || [ -z "$cardno" ] ||
-	   ! iecset -c "$cardno" audio "$([ "$1" = 1 ] && echo off || echo on)" >/dev/null 2>&1; then
-		echo "note: couldn't set the S/PDIF non-audio bit (needs iecset from alsa-utils and driver 0.12+): receivers must detect the bitstream themselves" >&2
-	fi
-}
+# one run per card: a second would fight over the PCM, and its end would
+# clear the bit under the first one. The card's control device is the lock
+# (shared by every user); a lockfile if it can't be opened.
+lock=/dev/snd/controlC$cardno
+[ -r "$lock" ] || lock=${XDG_RUNTIME_DIR:-}/ae9-optical-passthrough.$cardno.lock
+if { exec 9<"$lock" || { [ "${lock#/dev/}" = "$lock" ] && exec 9>"$lock"; }; } 2>/dev/null; then
+	flock -n 9 || die "card $cardid: another $prog is already playing to its optical output"
+else
+	echo "$prog: note: no lock ($lock): don't start a second one" >&2
+fi
+
+# PipeWire's optical sink holds the PCM: this card's (alsa.card), device
+# 4 (the card profile's *.optical_out, or a pro-audio sink), or the old
+# drop-in's alsa_output.ae9_optical on hw:AE9,4
+sinks=()
+if command -v pactl >/dev/null; then
+	mapfile -t sinks < <(LC_ALL=C pactl list sinks 2>/dev/null | awk -v n="$cardno" -v id="$cardid" '
+		function emit() {
+			if (name != "" && (path || card == n &&
+			    (dev == "4" || name ~ /[.]optical_out$/ || name == "alsa_output.ae9_optical")))
+				print name
+		}
+		/^Sink #/ { emit(); name = ""; card = ""; dev = ""; path = 0 }
+		$1 == "Name:" { name = $2 }
+		$2 == "=" { v = $3; gsub(/"/, "", v) }
+		$2 == "=" && ($1 == "alsa.card" || $1 == "api.alsa.pcm.card") { card = v }
+		$2 == "=" && $1 == "alsa.device" { dev = v }
+		$2 == "=" && $1 == "api.alsa.path" &&
+		    (v == "hw:" id ",4" || v == "hw:" n ",4" || v == "hw:CARD=" id ",DEV=4") { path = 1 }
+		END { emit() }')
+fi
+
+# --- from here on the exit path puts everything back ---------------------
+
+suspended=() nonaudio=0 pid= cleaned= cleanrc=0
 cleanup() {
-	iec 0
-	for s in $sinks; do pactl suspend-sink "$s" 0 >/dev/null 2>&1; done
+	[ -n "$cleaned" ] && return "$cleanrc"
+	cleaned=1
+	trap '' INT TERM HUP
+	# the player first: the bit stays set while any bitstream still plays
+	if [ -n "$pid" ]; then
+		kill "$pid" 2>/dev/null
+		wait "$pid" 2>/dev/null
+	fi
+	if [ "$nonaudio" = 1 ]; then
+		if ! iecset -c "$cardno" audio on >/dev/null 2>&1; then
+			# the driver keeps the bit across opens: a resumed sink
+			# would send the desktop's sound flagged as non-audio
+			echo "$prog: ERROR: couldn't clear the S/PDIF non-audio bit on card $cardid." >&2
+			if [ ${#suspended[@]} -gt 0 ]; then
+				echo "  PipeWire's optical sink stays suspended, or its sound would reach the receiver flagged as a bitstream." >&2
+			fi
+			echo "  To put it back (alsa-utils):" >&2
+			echo "    iecset -c $cardno audio on" >&2
+			for s in "${suspended[@]}"; do
+				echo "    pactl suspend-sink $s 0" >&2
+			done
+			cleanrc=1
+			return 1
+		fi
+		echo "$prog: S/PDIF non-audio bit cleared" >&2
+	fi
+	for s in "${suspended[@]}"; do
+		if pactl suspend-sink "$s" 0 >/dev/null 2>&1; then
+			echo "$prog: PipeWire sink $s handed back" >&2
+		else
+			echo "$prog: note: couldn't resume PipeWire sink $s (pactl suspend-sink $s 0)" >&2
+		fi
+	done
+	return 0
 }
-trap cleanup EXIT INT TERM
-for s in $sinks; do pactl suspend-sink "$s" 1 >/dev/null 2>&1; done
-sleep 1
-iec 1
+on_exit() {
+	local rc=$?
+	cleanup || [ "$rc" != 0 ] || rc=1
+	exit "$rc"
+}
+trap on_exit EXIT
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
+trap 'cleanup; exit 129' HUP
 
-case "$codec" in
-  ac3|dts)
-    echo "$codec $rate Hz: passing through" >&2
-    ffmpeg -v error -i "$file" -map 0:a:0 -c:a copy -f spdif - \
-      | aplay -D "$dev" -f S16_LE -c 2 -r "$rate" -q
-    ;;
-  *)
-    echo "${codec:-?}: encoding to Dolby Digital 5.1 640k/48k" >&2
-    ffmpeg -v error -i "$file" -map 0:a:0 -vn -c:a ac3 -b:a 640k -ar 48000 -ac 6 -f spdif - \
-      | aplay -D "$dev" -f S16_LE -c 2 -r 48000 -q
-    ;;
+for s in "${sinks[@]}"; do
+	# listed first: a signal can come while pactl is still at it
+	suspended+=("$s")
+	echo "$prog: suspending PipeWire sink $s" >&2
+	pactl suspend-sink "$s" 1 >/dev/null 2>&1 ||
+		echo "$prog: note: couldn't suspend $s: aplay may find $pcm busy" >&2
+done
+sleep 1
+nonaudio=1	# before iecset: cleared again even if it fails halfway
+iecset -c "$cardno" audio off >/dev/null 2>&1 ||
+	die "couldn't set the S/PDIF non-audio bit on card $cardid (iecset -c $cardno audio off)"
+
+case $codec in
+ac3|dts)
+	[ -n "$rate" ] || die "$file: no sample rate for its $codec stream"
+	echo "$codec $rate Hz: passing through to $pcm" >&2
+	enc=(-c:a copy)
+	;;
+*)
+	echo "$codec: encoding to Dolby Digital 5.1 640k/48k, to $pcm" >&2
+	enc=(-vn -c:a ac3 -b:a 640k -ar 48000 -ac 6)
+	rate=48000
+	;;
 esac
+# in the background, so a TERM is acted on at once (bash runs traps only
+# between commands); cleanup stops aplay (ffmpeg then gets EPIPE) and
+# waits for both: wait on $! waits for the whole pipeline
+ffmpeg -nostdin -v error -i "$file" -map 0:a:0 "${enc[@]}" -f spdif - 9<&- |
+	aplay -D "$pcm" -f S16_LE -c 2 -r "$rate" -q 9<&- &
+pid=$!
+wait "$pid"
+rc=$?
+pid=
+exit "$rc"

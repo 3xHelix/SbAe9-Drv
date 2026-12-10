@@ -105,6 +105,13 @@ struct ae9_board_ops {
 	void (*rirb_irq)(struct creative_chip *chip);
 	/* ae9_cancel_timed_works(): the board's own works, after the AE-9's */
 	void (*cancel_works)(struct creative_chip *chip);
+	/*
+	 * ae9_spdif_out_apply_locked() (pcm.c), spdif_mutex held: the board's
+	 * own optical mirror, in place of the AE-9's (converter 0x05 joining
+	 * the main stream's tag): on = the mirror wanted now; called before
+	 * a binding of 0x05 when off, after it when on
+	 */
+	void (*spdif_source)(struct creative_chip *chip, bool on);
 };
 
 struct ae9_board {
@@ -159,6 +166,8 @@ struct ae7_state {
 	int filter_sent;	/* filter last written, -1 none */
 	u8 input;		/* "Multipurpose Input Select": AE7_IN_MIC, AE7_IN_LINE (W5/W6) */
 	int input_sent;		/* the mode the card holds (the start-up's: Mic), -1 unknown */
+	u8 line_level;		/* "Line-In Capture Volume" (ADC 0x08 + the DSP's mic 2, W6):
+				 * 0 mute, 1..99 = -89..+9 dB; the mic's is chip->mic_level */
 	int att_sent;		/* attenuation last acknowledged, 0xff mute, -1 none */
 	bool att_new;		/* "Master Playback Volume" written (hu_att), not yet taken into
 				 * hu_att_out[] (chip->lock; creative_ae7_want_att()) */
@@ -194,6 +203,16 @@ struct ae7_state {
 				 * set-up re-clocks the I2S to 48 kHz first (the AE-9's fix) */
 	bool spdif_hold;	/* Direct Mode at 44.1/88.2 kHz: the S/PDIF transmitter feeds the
 				 * DAC, optical out's converter 0x05 stays unbound (pcm.c) */
+	/* "Optical Out Mirror Switch" (W7): ChipIO SPDIF1_SOURCE, 1 = the DSP's
+	 * mix on optical while converter 0x05 is idle (creative_ae7_spdif_source();
+	 * spdif_mutex) */
+	bool src_want;		/* the value pcm.c last asked for */
+	s8 src_sent;		/* the value the card holds (-1: unknown, sent again) */
+	bool src_primed;	/* converter 0x05 set up since the bring-up (creative_ae7_spdif_prime()) */
+	u8 src_prime_tries;	/* set-ups since the bring-up that had a refused verb */
+	bool src_recheck;	/* the first playback start after the bring-up sends 1 again */
+	u32 src_was;		/* SPDIF1_SOURCE as read before the last send */
+	unsigned int src_sends, src_fails;	/* since load */
 	int dac01, dac0a, dac0b, dac40;	/* the last read-backs (-1: not read) */
 	int pin43, i2s_clk, i2s_rate, tx_ctl;	/* the CA0132's: PLL/PMU 0x43, 0x189000,
 						 * 0x189024, 0x18a020 (-1: not read) */

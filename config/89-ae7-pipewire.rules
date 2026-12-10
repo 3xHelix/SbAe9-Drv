@@ -5,4 +5,8 @@
 # drives it (experimental, opt-in: ae9-ae7-enable). Installed for everyone
 # next to 89-ae9-pipewire.rules: DRIVERS== keeps it off an AE-7 that the
 # in-tree driver (snd_hda_intel + ca0132) runs, whose devices differ.
-SUBSYSTEM=="sound", ACTION=="change", KERNEL=="card*", ATTRS{vendor}=="0x1102", ATTRS{device}=="0x0010", ATTRS{subsystem_device}=="0x0081", DRIVERS=="snd-hda-codec-creative-ae9", ENV{ACP_PROFILE_SET}="creative-ae7.conf"
+# ID_MODEL_FROM_DATABASE (78-sound-card.rules imports it from the hwdb)
+# names the card on the desktop: "Sound Blaster AE-7" instead of the hwdb's
+# "CA0132 Sound Core3D [Sound Blaster AE-7/AE-9] (Sound Blaster AE-7)".
+# Only descriptions change; PipeWire node names stay the same.
+SUBSYSTEM=="sound", ACTION=="change", KERNEL=="card*", ATTRS{vendor}=="0x1102", ATTRS{device}=="0x0010", ATTRS{subsystem_device}=="0x0081", DRIVERS=="snd-hda-codec-creative-ae9", ENV{ACP_PROFILE_SET}="creative-ae7.conf", ENV{ID_MODEL_FROM_DATABASE}="Sound Blaster AE-7"

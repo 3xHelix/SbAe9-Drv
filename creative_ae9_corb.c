@@ -38,6 +38,56 @@ MODULE_PARM_DESC(ring_order, "Command-ring start order: -1 = auto (Windows' orde
 static void rirb_ring_clear(struct creative_chip *chip);
 static void rirb_ring_seeded(struct creative_chip *chip);
 
+/*
+ * A command-ring step not seen done in its 1 ms of polls (review s3boun3t
+ * 2026-12-01, #2): counted (ring_unconfirmed, debugfs state) and logged
+ * with what the register read. The caller goes on, as the in-tree driver
+ * does after the same waits ("CORB reset timeout#1/#2"): a card that is
+ * only slow must still load, and the commands after it tell (8 timeouts in
+ * a row stop the card, ae9_corb_hung_check()); the logs will say whether
+ * to stop there instead. An all-ones read on a card that is off the bus:
+ * true (nothing more to write).
+ */
+static bool ae9_ring_unconfirmed(struct creative_chip *chip, const char *where,
+				 const char *step, u32 val, bool ones)
+{
+	if (ones && creative_ae9_gone(chip, where))
+		return true;
+	chip->ring_unconfirmed++;
+	dev_warn_ratelimited(chip->dev, "%s: %s not seen done after 1 ms (0x%x); going on (%u unconfirmed so far)\n",
+			     where, step, val, chip->ring_unconfirmed);
+	return false;
+}
+
+/*
+ * ring_order=1: both ring DMA engines seen stopped (CORBRUN, then the
+ * RIRB's DMA run bit, read 0) before the base addresses are written.
+ * False: not seen in 1 ms (counted, logged, ae9_ring_unconfirmed()), or
+ * the card is off the bus (the start's own check fails it).
+ */
+static bool ae9_ring_wait_stopped(struct creative_chip *chip)
+{
+	u8 corb = 0, rirb = 0;
+	unsigned int t;
+
+	for (t = 0; t < 100; t++) {
+		corb = creative_hda_readb(chip, AZX_REG_CORBCTL);
+		if (!(corb & 0x02)) {
+			rirb = creative_hda_readb(chip, AZX_REG_RIRBCTL);
+			if (!(rirb & 0x02))
+				return true;
+		}
+		udelay(10);
+	}
+	if (corb & 0x02)
+		ae9_ring_unconfirmed(chip, "command ring start", "CORB DMA stop", corb,
+				     corb == 0xff);
+	else
+		ae9_ring_unconfirmed(chip, "command ring start", "RIRB DMA stop", rirb,
+				     rirb == 0xff);
+	return false;
+}
+
 int creative_ae9_corb_init(struct creative_chip *chip)
 {
 	bool order = ring_order < 0 ? chip->asmedia : !!ring_order;
@@ -127,15 +177,8 @@ int creative_ae9_corb_init(struct creative_chip *chip)
 	creative_hda_writeb(chip, AZX_REG_RIRBCTL, 0x00);
 
 	if (order) {
-		unsigned int t;
-
 		/* wait (up to 1 ms) for both DMA engines to report stopped */
-		for (t = 0; t < 100; t++) {
-			if (!(creative_hda_readb(chip, AZX_REG_CORBCTL) & 0x02) &&
-			    !(creative_hda_readb(chip, AZX_REG_RIRBCTL) & 0x02))
-				break;
-			udelay(10);
-		}
+		ae9_ring_wait_stopped(chip);
 		rirb_ring_clear(chip);
 	} else {
 		rirb_ring_clear(chip);	/* the DMA runs again just below */
@@ -341,7 +384,7 @@ int creative_ae9_corb_send_verb(struct creative_chip *chip, u32 verb)
 	/* Ensure verb is written to DMA buffer before updating WP */
 	wmb();
 
-	creative_ae9_vlog(verb, 0, false);
+	creative_ae9_vlog(chip, verb, 0, false);
 
 	/* Update CORB write pointer — this triggers the controller */
 	writew(next_wp, chip->hda_regs + AZX_REG_CORBWP);
@@ -374,7 +417,7 @@ int creative_ae9_corb_send_verb(struct creative_chip *chip, u32 verb)
  */
 static void rirb_unsol(struct creative_chip *chip, u32 res, u32 fl)
 {
-	creative_ae9_vlog(res, fl, true);
+	creative_ae9_vlog(chip, res, fl, true);
 	if ((fl & 0xf) == 1 && ((res >> 21) & 0x1f) == 0x16)
 		atomic_inc(&chip->scp_unsol);
 	AE9_CALL(chip, unsol, chip, res, fl);
@@ -618,7 +661,7 @@ static bool rirb_sweep(struct creative_chip *chip, u16 hw, int want, u32 *res, u
 			got = mine = true;
 			chip->rirb_wanswer++;
 		} else {
-			creative_ae9_vlog(r, f, true);	/* an old answer: dropped */
+			creative_ae9_vlog(chip, r, f, true);	/* an old answer: dropped */
 		}
 		dev_info_ratelimited(chip->dev, "RIRB entry %u landed after it was given up%s\n",
 				     z, mine ? ": the answer waited for" : "");
@@ -723,10 +766,17 @@ static inline bool hung_inject_take(struct creative_chip *chip)
 
 static void ae9_corb_hung_check(struct creative_chip *chip, u32 verb)
 {
+	unsigned long flags;
+
 	if (!chip->dsp_done || chip->card_hung ||
 	    ++chip->corb_to_run < CARD_HUNG_RUN)
 		return;
+	/* under chip->lock: a stream start ran wholly before (its stream is
+	 * stopped below with the others) or sees it (pcm.c
+	 * creative_ae9_stream_start()) */
+	spin_lock_irqsave(&chip->lock, flags);
 	chip->card_hung = true;
+	spin_unlock_irqrestore(&chip->lock, flags);
 	chip->hung_verb = verb;
 	creative_ae9_dma_dump(chip, "card stopped answering");
 	creative_ae9_dma_quiesce(chip);
@@ -892,6 +942,45 @@ static int ae9_r51_send(struct creative_chip *chip, u32 verb, unsigned int id, u
 	}
 	*rp = r;
 	return ret;
+}
+
+/*
+ * The command ring's reset after a timeout (ae9_corb_send_verb_sync()):
+ * the CORB stopped, its read pointer reset (bit 15 seen set, then clear),
+ * the write pointer 0, the CORB running again. Each wait (up to 1 ms) is
+ * checked: a step not seen done is counted and logged
+ * (ae9_ring_unconfirmed()), and the reset goes on. A card off the bus
+ * stops it: -ENODEV, nothing more written.
+ */
+static int ae9_corb_ring_reset(struct creative_chip *chip)
+{
+	void __iomem *r = chip->hda_regs;
+	u16 rp = 0;
+	u8 ctl = 0;
+	int t;
+
+	writeb(0x00, r + AZX_REG_CORBCTL);	/* stop */
+	for (t = 0; t < 100 && ((ctl = readb(r + AZX_REG_CORBCTL)) & 0x02); t++)
+		udelay(10);
+	if (t == 100 && ae9_ring_unconfirmed(chip, "command ring reset", "CORB DMA stop", ctl,
+					     ctl == 0xff))
+		return -ENODEV;
+	writew(0x8000, r + AZX_REG_CORBRP);	/* RP reset */
+	for (t = 0; t < 100 && !((rp = readw(r + AZX_REG_CORBRP)) & 0x8000); t++)
+		udelay(10);
+	if (t == 100 && ae9_ring_unconfirmed(chip, "command ring reset", "CORB read pointer reset",
+					     rp, false))
+		return -ENODEV;
+	writew(0x0000, r + AZX_REG_CORBRP);
+	for (t = 0; t < 100 && ((rp = readw(r + AZX_REG_CORBRP)) & 0x8000); t++)
+		udelay(10);
+	if (t == 100 && ae9_ring_unconfirmed(chip, "command ring reset",
+					     "CORB read pointer out of reset", rp, rp == 0xffff))
+		return -ENODEV;
+	writew(0x0000, r + AZX_REG_CORBWP);	/* WP = 0 */
+	chip->corb_wp = 0;
+	writeb(CORBCTL_RUN, r + AZX_REG_CORBCTL);	/* run + error irq */
+	return 0;
 }
 
 static int ae9_corb_send_verb_sync(struct creative_chip *chip, u32 verb, u32 *resp)
@@ -1061,7 +1150,6 @@ static int ae9_corb_send_verb_sync(struct creative_chip *chip, u32 verb, u32 *re
 	 */
 	{
 		u16 cur_rirb_wp = readw(chip->hda_regs + AZX_REG_RIRBWP);
-		int t;
 
 		/* the timed-out verb's answer, if it lands now, is an old one */
 		chip->rirb_send_wp = -1;
@@ -1071,18 +1159,11 @@ static int ae9_corb_send_verb_sync(struct creative_chip *chip, u32 verb, u32 *re
 			cur_rirb_wp = wp;
 		cur_rirb_wp &= 0xff;
 
-		writeb(0x00, chip->hda_regs + AZX_REG_CORBCTL);	/* stop */
-		for (t = 0; t < 100 && (readb(chip->hda_regs + AZX_REG_CORBCTL) & 0x02); t++)
-			udelay(10);
-		writew(0x8000, chip->hda_regs + AZX_REG_CORBRP);	/* RP reset */
-		for (t = 0; t < 100 && !(readw(chip->hda_regs + AZX_REG_CORBRP) & 0x8000); t++)
-			udelay(10);
-		writew(0x0000, chip->hda_regs + AZX_REG_CORBRP);
-		for (t = 0; t < 100 && (readw(chip->hda_regs + AZX_REG_CORBRP) & 0x8000); t++)
-			udelay(10);
-		writew(0x0000, chip->hda_regs + AZX_REG_CORBWP);	/* WP = 0 */
-		chip->corb_wp = 0;
-		writeb(CORBCTL_RUN, chip->hda_regs + AZX_REG_CORBCTL);	/* run + error irq */
+		/* each step checked; off the bus: stop here */
+		if (ae9_corb_ring_reset(chip) < 0) {
+			mutex_unlock(&chip->corb_mutex);
+			return -ENODEV;
+		}
 
 		/* skip responses that may still arrive for the dropped verb,
 		 * but count the DSP reply announcements among them: skipping
@@ -1109,7 +1190,7 @@ static int ae9_corb_send_verb_sync(struct creative_chip *chip, u32 verb, u32 *re
 
 got_response:
 	/* the solicited response, taken from the RIRB in the poll loop */
-	creative_ae9_vlog(got_res, got_fl, true);
+	creative_ae9_vlog(chip, got_res, got_fl, true);
 	if (resp)
 		*resp = got_res;
 

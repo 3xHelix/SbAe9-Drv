@@ -58,6 +58,10 @@ elif [ -d "$REPO/.tmp" ]; then LOGS=$REPO/.tmp/logs	# a development checkout
 else LOGS=$H/ae9-dumps; fi
 CMD=/sys/kernel/debug/creative_ae9/cmd
 P=/sys/module/snd_hda_codec_creative_ae9/parameters
+# 0.14.1+: creative_ae9/ goes with the first card bound; another card still
+# bound has only its own creative_ae9-<PCI address>/: start from the first
+# of those (the card picked below takes its own, as ever)
+[ -e "$CMD" ] || for c in /sys/kernel/debug/creative_ae9-*/cmd; do [ -e "$c" ] && { CMD=$c; break; }; done
 [ -e "$CMD" ] || { echo "driver not loaded or no debugfs ($CMD)" >&2; exit 1; }
 # debugfs there but not usable: kernel lockdown (Secure Boot) refuses every
 # open, root's too. The rest of the dump (ALSA, PipeWire, the log) still runs.
@@ -105,10 +109,11 @@ FUNCS=()
 for c in /sys/bus/pci/drivers/snd-hda-codec-creative-ae9/*:*:*.*; do
 	[ -e "$c" ] && FUNCS+=("${c##*/}")
 done
-# the card the debugfs files (state, cmd) act on: the driver points them at
-# the card it set up last, so with two cards ask it. A codec read (GET
-# vendor ID, no effect) whose log line carries that card's PCI address. Only
-# a line after our own mark counts: an earlier dump's could name another card.
+# the card creative_ae9/'s debugfs files (state, cmd) act on: the first card
+# bound (0.14.1+; until then the card set up last), so with two cards ask
+# it. A codec read (GET vendor ID, no effect) whose log line carries that
+# card's PCI address. Only a line after our own mark counts: an earlier
+# dump's could name another card.
 DBGPCI=""
 pci_of() { basename "$(readlink -f "/sys/class/sound/$1/device")"; }
 # The driver's replies to the debugfs reads land in the kernel log. Read the
@@ -154,6 +159,12 @@ PCI=""
 if [ -n "$SCARD" ]; then PCI=$(pci_of "$SCARD")
 elif [ ${#FUNCS[@]} = 1 ]; then PCI=${FUNCS[0]}
 else PCI=$DBGPCI; fi
+# 0.14.1+: another card than the first has its own debugfs directory,
+# creative_ae9-<PCI address>/: the debugfs sections read that one
+if [ -n "$PCI" ] && [ -e "/sys/kernel/debug/creative_ae9-$PCI/cmd" ]; then
+	CMD=/sys/kernel/debug/creative_ae9-$PCI/cmd
+	DBGPCI=$PCI
+fi
 DEV=""
 [ -n "$PCI" ] && DEV=$(readlink -f "/sys/bus/pci/devices/$PCI" 2>/dev/null)
 # the model, from the PCI subsystem: an ALSA id is only a name (a second
@@ -223,7 +234,7 @@ for f in $P/*; do printf '%-22s %s\n' "$(basename $f)" "$(cat $f 2>/dev/null)"; 
 
 sec "Driver state (debugfs state: modes, counters, router streams, chip flags)"
 if [ $NODBG = 1 ]; then echo "skipped: $DBGWHY"
-else cat /sys/kernel/debug/creative_ae9/state 2>/dev/null || echo "(no state file: driver older than 0.12.6)"; fi
+else cat "${CMD%/cmd}/state" 2>/dev/null || echo "(no state file: driver older than 0.12.6)"; fi
 
 sec "PipeWire"
 asuser pactl list sinks short

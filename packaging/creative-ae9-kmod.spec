@@ -10,7 +10,7 @@
 %global srcname SbAe9-Drv
 
 Name:           %{kmod_name}-kmod
-Version:        0.14.0
+Version:        0.14.1
 Release:        1%{?dist}
 Summary:        Kernel module for the Creative Sound Blaster AE-9
 License:        GPL-2.0-or-later
@@ -57,6 +57,13 @@ done
 %{?akmod_install}
 
 %changelog
+* Wed Dec 09 2026 3xHelix <86426476+3xHelix@users.noreply.github.com> - 0.14.1-1
+- Driver 0.14.1: AE-9 RCA out no longer stays muted after an output switch;
+  Direct Mode off at 192/384 kHz stays direct until the next stream; sturdier
+  when the card doesn't answer; desktop names the card; two-card groundwork
+  (untested); AE-7: optical mirror back, Dolby/DTS bits, 6-ch What U Hear,
+  Noise Reduction strength, Line-In level (several untested, see CHANGELOG)
+
 * Fri Dec 04 2026 3xHelix <86426476+3xHelix@users.noreply.github.com> - 0.14.0-1
 - Driver 0.14.0: the EQ works with SBX off (AE-9 and AE-7); interrupts on only
   once the driver answers them; sleeping codec parts woken at start-up; AE-7:

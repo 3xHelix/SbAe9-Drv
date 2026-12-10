@@ -135,11 +135,26 @@ static struct vlog_ent *vlog_buf;
 static atomic_t vlog_n = ATOMIC_INIT(0);
 static bool vlog_stale = true;	/* the next probe starts a new log */
 
-void creative_ae9_vlog(u32 val, u32 ex, bool is_resp)
+/*
+ * The log is one card's: the first bound while verb_log is on (its verbs,
+ * and with mmio_log its BAR0/BAR2 accesses). Until 0.14.1 every probe
+ * pointed the register log at its own card and every unbind switched it
+ * off and started a new log, and every card's verbs went in: with two
+ * cards the log mixed both, its register lines followed the last card
+ * bound, and the other card's unbind cut them (found by s3boun3t, his ZxR
+ * fork). Now only the owner's unbind ends it (a new log for the next card
+ * bound); a probe that fails hands it on as it was. ae9_owner_mutex: the
+ * owner's changes (probe, remove), and debugfs' creative_ae9/ name
+ * (ae9_debugfs_add()); the loggers only compare pointers.
+ */
+static DEFINE_MUTEX(ae9_owner_mutex);
+static struct creative_chip *vlog_owner;
+
+void creative_ae9_vlog(struct creative_chip *chip, u32 val, u32 ex, bool is_resp)
 {
 	int i;
 
-	if (!vlog_buf)
+	if (!vlog_buf || chip != READ_ONCE(vlog_owner))
 		return;
 	i = atomic_inc_return(&vlog_n) - 1;
 	if (i >= (int)verb_log)
@@ -157,18 +172,19 @@ static void __iomem *vlog_bar0, *vlog_bar2;
 
 void ae9_mmio_log(const volatile void __iomem *addr, u32 val, int size, bool write)
 {
-	unsigned long a = (unsigned long)addr;
+	unsigned long a = (unsigned long)addr, b0, b2;
 	u32 ex;
 	int i;
 
 	if (!vlog_buf || !mmio_log)
 		return;
-	if (vlog_bar0 && a >= (unsigned long)vlog_bar0 &&
-	    a < (unsigned long)vlog_bar0 + 0x4000)
-		ex = a - (unsigned long)vlog_bar0;
-	else if (vlog_bar2 && a >= (unsigned long)vlog_bar2 &&
-		 a < (unsigned long)vlog_bar2 + 0x4000)
-		ex = (a - (unsigned long)vlog_bar2) | BIT(24);
+	/* the owner's BARs (one card's; NULL after its unbind) */
+	b0 = (unsigned long)READ_ONCE(vlog_bar0);
+	b2 = (unsigned long)READ_ONCE(vlog_bar2);
+	if (b0 && a >= b0 && a < b0 + 0x4000)
+		ex = a - b0;
+	else if (b2 && a >= b2 && a < b2 + 0x4000)
+		ex = (a - b2) | BIT(24);
 	else
 		return;
 	ex |= BIT(30) | (write ? BIT(29) : 0) | ((u32)ilog2(size) << 26);
@@ -180,6 +196,44 @@ void ae9_mmio_log(const volatile void __iomem *addr, u32 val, int size, bool wri
 	vlog_buf[i].ns = ktime_get_ns();
 }
 EXPORT_SYMBOL_GPL(ae9_mmio_log);
+
+/* the log's owner gone: its unbind (new_log), or a probe that failed
+ * (the log goes on as it was, for the next probe, as before 0.14.1) */
+static void ae9_vlog_drop(struct creative_chip *chip, bool new_log)
+{
+	mutex_lock(&ae9_owner_mutex);
+	if (vlog_owner == chip) {
+		WRITE_ONCE(vlog_owner, NULL);
+		WRITE_ONCE(vlog_bar0, NULL);
+		WRITE_ONCE(vlog_bar2, NULL);
+		if (new_log)
+			vlog_stale = true;
+	}
+	mutex_unlock(&ae9_owner_mutex);
+}
+
+static void ae9_vlog_probe_failed(void *data)	/* devm: after remove() too */
+{
+	ae9_vlog_drop(data, false);
+}
+
+/* probe, BARs mapped: the log's owner if there is none (verb_log on) */
+static int ae9_vlog_take(struct creative_chip *chip)
+{
+	bool mine = false;
+
+	if (!vlog_buf)
+		return 0;
+	mutex_lock(&ae9_owner_mutex);
+	if (!vlog_owner) {
+		WRITE_ONCE(vlog_bar0, chip->hda_regs);
+		WRITE_ONCE(vlog_bar2, chip->ext_regs);
+		WRITE_ONCE(vlog_owner, chip);
+		mine = true;
+	}
+	mutex_unlock(&ae9_owner_mutex);
+	return mine ? devm_add_action_or_reset(chip->dev, ae9_vlog_probe_failed, chip) : 0;
+}
 
 static void *vlog_seq_start(struct seq_file *m, loff_t *pos)
 {
@@ -410,7 +464,7 @@ int creative_ae9_icw_send_verb(struct creative_chip *chip,
 	wmb();
 
 	/* Step 2: Write verb to ICW */
-	creative_ae9_vlog(verb, 0, false);
+	creative_ae9_vlog(chip, verb, 0, false);
 	creative_hda_writel(chip, AZX_REG_IC, verb);
 
 	/* Step 3: Poll IRS == 0x4 (command accepted, ready to fire) */
@@ -452,7 +506,7 @@ int creative_ae9_icw_send_verb(struct creative_chip *chip,
 	{
 		u32 r = creative_hda_readl(chip, AZX_REG_IR);
 
-		creative_ae9_vlog(r, verb >> 28, true);
+		creative_ae9_vlog(chip, r, verb >> 28, true);
 		if (resp)
 			*resp = r;
 	}
@@ -1596,6 +1650,12 @@ static int ae9_8051_queue_depth(struct creative_chip *chip)
 /*
  * Wait (up to ~100 ms) until the 8051 has worked through its queue. quiet:
  * a short wait goes to the debug log only (a giving up is always logged).
+ *
+ * A queue-depth read that fails ends the wait as before (the caller goes
+ * on as if the queue were empty), but no longer silently: it is counted
+ * (debugfs state, "not confirmed: ... router queue reads") and the first
+ * of a run of them is logged; the next read that works ends the run.
+ * Found by s3boun3t (his ZxR fork).
  */
 static void ae9_8051_wait_idle_q(struct creative_chip *chip, const char *why, bool quiet)
 {
@@ -1604,14 +1664,25 @@ static void ae9_8051_wait_idle_q(struct creative_chip *chip, const char *why, bo
 	mutex_lock(&chip->replay_mutex);
 	for (i = 0; i < 100; i++) {
 		d = ae9_8051_queue_depth(chip);
-		if (d <= 0)
+		if (d < 0) {
+			chip->r51_q_unread++;
+			if (!chip->r51_q_failing)
+				dev_warn_ratelimited(chip->dev, "router chip: queue depth unreadable (%d, %s): went on as if idle\n",
+						     d, why);
+			chip->r51_q_failing = true;
+			break;
+		}
+		chip->r51_q_failing = false;
+		if (!d)
 			break;
 		mutex_unlock(&chip->replay_mutex);
 		usleep_range(1000, 1500);
 		mutex_lock(&chip->replay_mutex);
 	}
 	mutex_unlock(&chip->replay_mutex);
-	if (i && quiet && d <= 0)
+	if (d < 0)	/* not seen idle: counted (and logged) above */
+		return;
+	if (i && quiet && !d)
 		ae9_dbg(chip, "router chip: queue idle after %d ms (%s)\n", i, why);
 	else if (i)
 		dev_info(chip->dev, "router chip: queue idle after %d ms (%s)%s\n", i, why,
@@ -1624,8 +1695,11 @@ static void ae9_8051_wait_idle(struct creative_chip *chip, const char *why)
 }
 
 /* One byte of the 8051's XRAM (0x70d/0x70e address, 0xf07 read); reads
- * glitch while audio plays, so two in a row must agree. Caller holds
- * replay_mutex. */
+ * glitch while audio plays, so two in a row must agree. An all-ones
+ * answer is a failed read, not a byte: it is no vote (two of them made
+ * 0xff, the end of a slot list, before; found by s3boun3t, his ZxR fork),
+ * and the next try goes on; no two that agree in the 6 tries = -EIO, as
+ * for a read that fails. Caller holds replay_mutex. */
 static int ae9_8051_xram_byte_locked(struct creative_chip *chip, u16 addr)
 {
 	u32 r, prev = ~0U;
@@ -1637,6 +1711,8 @@ static int ae9_8051_xram_byte_locked(struct creative_chip *chip, u16 addr)
 		    creative_ae9_corb_send_verb_sync(chip, 0x11570e00 | (addr >> 8), &r) < 0 ||
 		    creative_ae9_corb_send_verb_sync(chip, 0x115f0700, &r) < 0)
 			break;
+		if (r == ~0U)
+			continue;
 		r &= 0xff;
 		if (r == prev) {
 			v = r;
@@ -1928,6 +2004,19 @@ static void creative_ae9_dsp_switch_work(struct work_struct *w)
 	if (READ_ONCE(chip->unloading) ||
 	    !chip->dsp_switch_pending || chip->fx.direct || !chip->pcm_start_sent)
 		return;
+	/*
+	 * A stream at a rate the DSP can't take (Direct Mode went off while
+	 * it played, fx.c fx_put, which said so) stays direct until it
+	 * closes; the switch stays pending for the next stream (pcm_open
+	 * caps it at 96 kHz). Before 0.14.1 its restart (an xrun, a pause)
+	 * kicked this and switched the 192 or 384 kHz stream to DSP mode
+	 * anyway (card 2026-12-04, at 384 kHz with a router repair).
+	 */
+	if (!creative_ae9_dsp_rate(chip->pcm_start_rate)) {
+		ae9_dbg(chip, "SBX: the stream plays at %u Hz: no DSP mode for it, the switch waits for the next stream\n",
+			chip->pcm_start_rate);
+		return;
+	}
 	chip->dsp_switch_pending = false;
 	dev_info(chip->dev, "SBX: switching the running stream to DSP mode (after %u ms)\n",
 		 AE9_DSP_SWITCH_MS);
@@ -1960,10 +2049,15 @@ static void creative_ae9_pb_restart_work(struct work_struct *w)
 	mutex_unlock(&chip->pcm->open_mutex);
 }
 
-/* Playback trigger start (atomic): run a pending switch shortly after. */
+/*
+ * Playback trigger start (atomic): run a pending switch shortly after; not
+ * for a stream at a rate the DSP can't take (no log here: an xrun loop
+ * would repeat it; the work checks the same).
+ */
 void creative_ae9_dsp_switch_kick(struct creative_chip *chip)
 {
-	if (chip->dsp_switch_pending && !chip->fx.direct)
+	if (chip->dsp_switch_pending && !chip->fx.direct &&
+	    creative_ae9_dsp_rate(chip->pcm_start_rate))
 		queue_delayed_work(chip->wq, &chip->dsp_switch_work,
 				   msecs_to_jiffies(AE9_DSP_SWITCH_MS));
 }
@@ -2260,7 +2354,8 @@ static void creative_ae9_post_fw(struct creative_chip *chip)
 
 /* ------------------------------------------------------------------ */
 /* debugfs register-poke interface					  */
-/* Commands written to /sys/kernel/debug/creative_ae9/cmd:	  */
+/* Commands written to /sys/kernel/debug/creative_ae9/cmd (a second */
+/* card: creative_ae9-<PCI address>/cmd, ae9_debugfs_add()):	  */
 /*   w2 <off> <val>  - write BAR2[off] = val			  */
 /*   r2 <off>        - read BAR2[off]				  */
 /*   (not 0x840, 0x854 or 0x860: the DAC I2C status registers clear  */
@@ -2271,12 +2366,10 @@ static void creative_ae9_post_fw(struct creative_chip *chip)
 /*   r0 <off>        - read BAR0[off]				  */
 /* Result readable from the same file.				  */
 /* ------------------------------------------------------------------ */
-static struct creative_chip *g_dbg_chip;
-static char g_dbg_result[512];
-
 static ssize_t creative_dbg_write(struct file *f, const char __user *ubuf,
 				  size_t len, loff_t *ppos)
 {
+	struct creative_chip *chip = f->private_data;	/* this file's card */
 	char buf[256];
 	char op[8];
 	unsigned int off, val;
@@ -2288,7 +2381,7 @@ static ssize_t creative_dbg_write(struct file *f, const char __user *ubuf,
 		return -EFAULT;
 	buf[len] = '\0';
 
-	if (!g_dbg_chip)
+	if (!chip)
 		return -ENODEV;
 
 	/*
@@ -2302,17 +2395,17 @@ static ssize_t creative_dbg_write(struct file *f, const char __user *ubuf,
 
 		if (kstrtou32(strim(buf + 5), 16, &v))
 			return -EINVAL;
-		mutex_lock(&g_dbg_chip->replay_mutex);
-		ret = creative_ae9_corb_send_verb_dbg(g_dbg_chip, v, &resp);
+		mutex_lock(&chip->replay_mutex);
+		ret = creative_ae9_corb_send_verb_dbg(chip, v, &resp);
 		creative_dsp_chipio_addr_invalidate();
-		mutex_unlock(&g_dbg_chip->replay_mutex);
-		dev_info(g_dbg_chip->dev, "dbg verb 0x%08x -> 0x%08x (%d)\n", v, resp, ret);
+		mutex_unlock(&chip->replay_mutex);
+		dev_info(chip->dev, "dbg verb 0x%08x -> 0x%08x (%d)\n", v, resp, ret);
 		return len;
 	}
 	/* "vlogreset": start the verb log over (log just one test) */
 	if (!strncmp(buf, "vlogreset", 9)) {
 		atomic_set(&vlog_n, 0);
-		scnprintf(g_dbg_result, sizeof(g_dbg_result), "verb log reset\n");
+		scnprintf(chip->dbg_result, sizeof(chip->dbg_result), "verb log reset\n");
 		return len;
 	}
 	/* "scpprobe <mid> <req> <count> <wait_us>": raw reply timing probe */
@@ -2323,11 +2416,11 @@ static ssize_t creative_dbg_write(struct file *f, const char __user *ubuf,
 		if (sscanf(buf + 9, "%x %x %u %u", &mid, &req, &cnt, &wus) != 4 ||
 		    cnt > 500 || wus > 20000)
 			return -EINVAL;
-		mutex_lock(&g_dbg_chip->replay_mutex);
-		ret = creative_dsp_scp_probe(g_dbg_chip, mid, req & 0x7f, cnt, wus);
+		mutex_lock(&chip->replay_mutex);
+		ret = creative_dsp_scp_probe(chip, mid, req & 0x7f, cnt, wus);
 		creative_dsp_chipio_addr_invalidate();
-		mutex_unlock(&g_dbg_chip->replay_mutex);
-		scnprintf(g_dbg_result, sizeof(g_dbg_result),
+		mutex_unlock(&chip->replay_mutex);
+		scnprintf(chip->dbg_result, sizeof(chip->dbg_result),
 			  "scpprobe done (%d); results in the kernel log\n", ret);
 		return len;
 	}
@@ -2338,12 +2431,12 @@ static ssize_t creative_dbg_write(struct file *f, const char __user *ubuf,
 
 		if (sscanf(buf + 4, "%x %x %x", &mid, &req, &v) != 3)
 			return -EINVAL;
-		mutex_lock(&g_dbg_chip->replay_mutex);
-		ret = creative_dsp_scp_send(g_dbg_chip, ((req & 0x7f) << 17) |
+		mutex_lock(&chip->replay_mutex);
+		ret = creative_dsp_scp_send(chip, ((req & 0x7f) << 17) |
 					    (0x20 << 8) | (mid & 0xff), &v, 1);
 		creative_dsp_chipio_addr_invalidate();
-		mutex_unlock(&g_dbg_chip->replay_mutex);
-		dev_info(g_dbg_chip->dev, "dbg scp 0x%02x/0x%02x = 0x%08x (%d)\n",
+		mutex_unlock(&chip->replay_mutex);
+		dev_info(chip->dev, "dbg scp 0x%02x/0x%02x = 0x%08x (%d)\n",
 			 mid, req, v, ret);
 		return len;
 	}
@@ -2372,21 +2465,21 @@ static ssize_t creative_dbg_write(struct file *f, const char __user *ubuf,
 		if (wr) {
 			const u8 cmd[1][3] = { { grp, reg, v } };
 
-			r = creative_dsp_ca0113_list_quiet(g_dbg_chip, cmd, 1);
-			dev_info(g_dbg_chip->dev, "dbg dacw 0x%02x/0x%02x = 0x%02x%s\n", grp, reg, v,
+			r = creative_dsp_ca0113_list_quiet(chip, cmd, 1);
+			dev_info(chip->dev, "dbg dacw 0x%02x/0x%02x = 0x%02x%s\n", grp, reg, v,
 				 r ? " (not acknowledged)" : "");
 		} else {
-			r = creative_dsp_ca0113_read_checked(g_dbg_chip, grp, reg, raw);
+			r = creative_dsp_ca0113_read_checked(chip, grp, reg, raw);
 			if (r >= 0)
-				scnprintf(g_dbg_result, sizeof(g_dbg_result),
+				scnprintf(chip->dbg_result, sizeof(chip->dbg_result),
 					  "dacr 0x%02x/0x%02x = 0x%02x (0x208 0x%08x, then 0x%08x)\n",
 					  grp, reg, r, raw[0], raw[1]);
 			else
-				scnprintf(g_dbg_result, sizeof(g_dbg_result),
+				scnprintf(chip->dbg_result, sizeof(chip->dbg_result),
 					  "dacr 0x%02x/0x%02x: %s (0x208 0x%08x, then 0x%08x)\n",
 					  grp, reg, r == -ENODEV ? "card off the bus" :
 					  "not acknowledged (I2C NACK)", raw[0], raw[1]);
-			dev_info(g_dbg_chip->dev, "dbg %s", g_dbg_result);
+			dev_info(chip->dev, "dbg %s", chip->dbg_result);
 		}
 		return len;
 	}
@@ -2400,11 +2493,11 @@ static ssize_t creative_dbg_write(struct file *f, const char __user *ubuf,
 
 		if (kstrtouint(buf + 8, 0, &on) || on > 1)
 			return -EINVAL;
-		mutex_lock(&g_dbg_chip->ca0113_mutex);
-		g_dbg_chip->dac_i2c.abrt_src = on;
-		mutex_unlock(&g_dbg_chip->ca0113_mutex);
-		scnprintf(g_dbg_result, sizeof(g_dbg_result), "dacabrt %u\n", on);
-		dev_info(g_dbg_chip->dev, "dbg dacabrt %u: TX_ABRT_SOURCE (0x880) %s\n", on,
+		mutex_lock(&chip->ca0113_mutex);
+		chip->dac_i2c.abrt_src = on;
+		mutex_unlock(&chip->ca0113_mutex);
+		scnprintf(chip->dbg_result, sizeof(chip->dbg_result), "dacabrt %u\n", on);
+		dev_info(chip->dev, "dbg dacabrt %u: TX_ABRT_SOURCE (0x880) %s\n", on,
 			 on ? "read with each DAC command's status" : "not read (as Windows)");
 		return len;
 	}
@@ -2440,11 +2533,11 @@ static ssize_t creative_dbg_write(struct file *f, const char __user *ubuf,
 		}
 		if (!k)
 			return -EINVAL;
-		spin_lock_irqsave(&g_dbg_chip->lock, flags);
-		memcpy(g_dbg_chip->hu_dbg_tx, tx, k);
-		g_dbg_chip->hu_dbg_len = k;
-		spin_unlock_irqrestore(&g_dbg_chip->lock, flags);
-		scnprintf(g_dbg_result, sizeof(g_dbg_result),
+		spin_lock_irqsave(&chip->lock, flags);
+		memcpy(chip->hu_dbg_tx, tx, k);
+		chip->hu_dbg_len = k;
+		spin_unlock_irqrestore(&chip->lock, flags);
+		scnprintf(chip->dbg_result, sizeof(chip->dbg_result),
 			  "huframe queued (%d bytes); read again for the reply\n", k);
 		return len;
 	}
@@ -2458,10 +2551,10 @@ static ssize_t creative_dbg_write(struct file *f, const char __user *ubuf,
 
 		if (kstrtouint(strim(buf + 8), 0, &ms) || ms > 30000)
 			return -EINVAL;
-		g_dbg_chip->hu_pause_until = jiffies + msecs_to_jiffies(ms);
-		g_dbg_chip->hu_paused = ms > 0;
-		dev_info(g_dbg_chip->dev, "head unit: poll paused for %u ms\n", ms);
-		scnprintf(g_dbg_result, sizeof(g_dbg_result), "hupause %u ms\n", ms);
+		chip->hu_pause_until = jiffies + msecs_to_jiffies(ms);
+		chip->hu_paused = ms > 0;
+		dev_info(chip->dev, "head unit: poll paused for %u ms\n", ms);
+		scnprintf(chip->dbg_result, sizeof(chip->dbg_result), "hupause %u ms\n", ms);
 		return len;
 	}
 	if (!strncmp(buf, "hutext", 6)) {
@@ -2476,10 +2569,10 @@ static ssize_t creative_dbg_write(struct file *f, const char __user *ubuf,
 				return -EINVAL;
 			t[k++] = buf[i];
 		}
-		spin_lock_irqsave(&g_dbg_chip->lock, flags);	/* vs. hu_label */
-		memcpy(g_dbg_chip->hu_text, t, sizeof(t));
-		spin_unlock_irqrestore(&g_dbg_chip->lock, flags);
-		scnprintf(g_dbg_result, sizeof(g_dbg_result),
+		spin_lock_irqsave(&chip->lock, flags);	/* vs. hu_label */
+		memcpy(chip->hu_text, t, sizeof(t));
+		spin_unlock_irqrestore(&chip->lock, flags);
+		scnprintf(chip->dbg_result, sizeof(chip->dbg_result),
 			  k ? "hutext \"%s\"\n" : "hutext cleared\n", t);
 		return len;
 	}
@@ -2500,10 +2593,10 @@ static ssize_t creative_dbg_write(struct file *f, const char __user *ubuf,
 			data[i] = d[i] & 0xff;
 		/* a jack frame by hand: see huframe */
 		if ((reg & 0xff) == 0x03 && n > 2 && data[0] == 0x02)
-			creative_ae9_hu_amp_hold(g_dbg_chip);
-		creative_i2c_raw_tx(g_dbg_chip, reg & 0xff,
+			creative_ae9_hu_amp_hold(chip);
+		creative_i2c_raw_tx(chip, reg & 0xff,
 				    (n > 2) ? data : NULL, n - 2);
-		scnprintf(g_dbg_result, sizeof(g_dbg_result),
+		scnprintf(chip->dbg_result, sizeof(chip->dbg_result),
 			  "hutx reg=0x%02x len=%d sent\n", reg & 0xff, n - 2);
 		return len;
 	}
@@ -2517,10 +2610,10 @@ static ssize_t creative_dbg_write(struct file *f, const char __user *ubuf,
 
 		if (sscanf(buf + 5, "%x", &a) != 1 || a > 0xffff)
 			return -EINVAL;
-		if (!g_dbg_chip->corb_buf)
+		if (!chip->corb_buf)
 			return -ENODEV;
-		v = ae9_8051_xram_byte(g_dbg_chip, a);
-		scnprintf(g_dbg_result, sizeof(g_dbg_result),
+		v = ae9_8051_xram_byte(chip, a);
+		scnprintf(chip->dbg_result, sizeof(chip->dbg_result),
 			  v < 0 ? "xram[0x%04x] read failed (%d)\n" : "xram[0x%04x]=0x%02x\n",
 			  a, v);
 		return len;
@@ -2533,12 +2626,12 @@ static ssize_t creative_dbg_write(struct file *f, const char __user *ubuf,
 			return -EINVAL;
 		/* serialized with the driver's own ChipIO use: unlocked reads
 		 * raced it and returned 0 or another address's value */
-		mutex_lock(&g_dbg_chip->replay_mutex);
+		mutex_lock(&chip->replay_mutex);
 		creative_dsp_chipio_addr_invalidate();
-		ret = creative_dsp_chipio_read(g_dbg_chip, a, &v);
+		ret = creative_dsp_chipio_read(chip, a, &v);
 		creative_dsp_chipio_addr_invalidate();
-		mutex_unlock(&g_dbg_chip->replay_mutex);
-		scnprintf(g_dbg_result, sizeof(g_dbg_result),
+		mutex_unlock(&chip->replay_mutex);
+		scnprintf(chip->dbg_result, sizeof(chip->dbg_result),
 			  "chipio[0x%x]=0x%x ret=%d\n", a, v, ret);
 		return len;
 	}
@@ -2550,12 +2643,12 @@ static ssize_t creative_dbg_write(struct file *f, const char __user *ubuf,
 		if (sscanf(buf, "%7s %x %x", op, &a, &v) != 3)
 			return -EINVAL;
 		/* serialized with the driver's own ChipIO use, as chipior */
-		mutex_lock(&g_dbg_chip->replay_mutex);
+		mutex_lock(&chip->replay_mutex);
 		creative_dsp_chipio_addr_invalidate();
-		ret = creative_dsp_chipio_write(g_dbg_chip, a, v);
+		ret = creative_dsp_chipio_write(chip, a, v);
 		creative_dsp_chipio_addr_invalidate();
-		mutex_unlock(&g_dbg_chip->replay_mutex);
-		scnprintf(g_dbg_result, sizeof(g_dbg_result),
+		mutex_unlock(&chip->replay_mutex);
+		scnprintf(chip->dbg_result, sizeof(chip->dbg_result),
 			  "chipiow[0x%x]=0x%x ret=%d\n", a, v, ret);
 		return len;
 	}
@@ -2566,14 +2659,14 @@ static ssize_t creative_dbg_write(struct file *f, const char __user *ubuf,
 		u32 resp = 0;
 		int ret;
 
-		dev_info(g_dbg_chip->dev, "corbs handler: buf=\"%s\" len=%zu\n", buf, len);
+		dev_info(chip->dev, "corbs handler: buf=\"%s\" len=%zu\n", buf, len);
 		if (sscanf(buf, "%7s %x", op, &v) != 2) {
-			dev_info(g_dbg_chip->dev, "corbs sscanf failed (op=\"%s\")\n", op);
+			dev_info(chip->dev, "corbs sscanf failed (op=\"%s\")\n", op);
 			return -EINVAL;
 		}
-		dev_info(g_dbg_chip->dev, "corbs: v=0x%08x\n", v);
-		ret = creative_ae9_corb_send_verb_dbg(g_dbg_chip, v, &resp);
-		scnprintf(g_dbg_result, sizeof(g_dbg_result),
+		dev_info(chip->dev, "corbs: v=0x%08x\n", v);
+		ret = creative_ae9_corb_send_verb_dbg(chip, v, &resp);
+		scnprintf(chip->dbg_result, sizeof(chip->dbg_result),
 			  "corbs 0x%08x -> ret=%d resp=0x%08x\n", v, ret, resp);
 		return len;
 	}
@@ -2586,8 +2679,8 @@ static ssize_t creative_dbg_write(struct file *f, const char __user *ubuf,
 
 		if (sscanf(buf, "%7s %x", op, &v) != 2)
 			return -EINVAL;
-		ret = creative_ae9_icw_send_verb(g_dbg_chip, v, &resp);
-		scnprintf(g_dbg_result, sizeof(g_dbg_result),
+		ret = creative_ae9_icw_send_verb(chip, v, &resp);
+		scnprintf(chip->dbg_result, sizeof(chip->dbg_result),
 			  "rawverb 0x%08x -> ret=%d resp=0x%08x\n", v, ret, resp);
 		return len;
 	}
@@ -2604,9 +2697,9 @@ static ssize_t creative_dbg_write(struct file *f, const char __user *ubuf,
 
 		if (sscanf(buf, "%7s %x %x %x %x", op, &cad, &nid, &vid, &pl) != 5)
 			return -EINVAL;
-		ret = creative_ae9_icw_send_verb(g_dbg_chip,
+		ret = creative_ae9_icw_send_verb(chip,
 			creative_ae9_verb(cad, nid, vid, pl), &resp);
-		scnprintf(g_dbg_result, sizeof(g_dbg_result),
+		scnprintf(chip->dbg_result, sizeof(chip->dbg_result),
 			  "icwverb cad=%x nid=%x v=%x p=%x -> ret=%d resp=0x%08x\n",
 			  cad, nid, vid, pl, ret, resp);
 		return len;
@@ -2620,22 +2713,22 @@ static ssize_t creative_dbg_write(struct file *f, const char __user *ubuf,
 		return -EINVAL;
 
 	if (!strcmp(op, "w2") && n == 3) {
-		creative_ext_writel(g_dbg_chip, off, val);
-		scnprintf(g_dbg_result, sizeof(g_dbg_result),
+		creative_ext_writel(chip, off, val);
+		scnprintf(chip->dbg_result, sizeof(chip->dbg_result),
 			  "w2 0x%x <= 0x%x (rb 0x%x)\n", off, val,
-			  creative_ext_readl(g_dbg_chip, off));
+			  creative_ext_readl(chip, off));
 	} else if (!strcmp(op, "r2")) {
-		val = creative_ext_readl(g_dbg_chip, off);
-		scnprintf(g_dbg_result, sizeof(g_dbg_result),
+		val = creative_ext_readl(chip, off);
+		scnprintf(chip->dbg_result, sizeof(chip->dbg_result),
 			  "r2 0x%x = 0x%x\n", off, val);
 	} else if (!strcmp(op, "w0") && n == 3) {
-		creative_hda_writel(g_dbg_chip, off, val);
-		scnprintf(g_dbg_result, sizeof(g_dbg_result),
+		creative_hda_writel(chip, off, val);
+		scnprintf(chip->dbg_result, sizeof(chip->dbg_result),
 			  "w0 0x%x <= 0x%x (rb 0x%x)\n", off, val,
-			  creative_hda_readl(g_dbg_chip, off));
+			  creative_hda_readl(chip, off));
 	} else if (!strcmp(op, "r0")) {
-		val = creative_hda_readl(g_dbg_chip, off);
-		scnprintf(g_dbg_result, sizeof(g_dbg_result),
+		val = creative_hda_readl(chip, off);
+		scnprintf(chip->dbg_result, sizeof(chip->dbg_result),
 			  "r0 0x%x = 0x%x\n", off, val);
 	} else {
 		return -EINVAL;
@@ -2647,12 +2740,16 @@ static ssize_t creative_dbg_write(struct file *f, const char __user *ubuf,
 static ssize_t creative_dbg_read(struct file *f, char __user *ubuf,
 				 size_t len, loff_t *ppos)
 {
+	struct creative_chip *chip = f->private_data;
+
 	return simple_read_from_buffer(ubuf, len, ppos,
-				       g_dbg_result, strlen(g_dbg_result));
+				       chip->dbg_result, strlen(chip->dbg_result));
 }
 
+/* each card's cmd file: simple_open() hands the handlers its card */
 static const struct file_operations creative_dbg_fops = {
 	.owner = THIS_MODULE,
+	.open  = simple_open,
 	.write = creative_dbg_write,
 	.read  = creative_dbg_read,
 };
@@ -2710,6 +2807,12 @@ static void creative_ae9_dac_i2c_show(struct seq_file *m, struct creative_chip *
 	if (s->abrt_src)
 		seq_puts(m, "; dacabrt on");
 	seq_putc(m, '\n');
+	/* the head unit's output pair (dsp.c; core.c creative_ae9_hu_rca_resend()) */
+	if (chip->dac_1d)
+		seq_printf(m, "card's RCA out: DAC 48/1d = 0x%02x (%s), last write %s; not acknowledged %u, heartbeat resends %u, sent again for a same-output pick %u\n",
+			   chip->dac_1d, chip->dac_1d == 0x80 ? "muted, headphones" : "on",
+			   chip->dac_1d_bad ? "NOT acknowledged" : "acknowledged",
+			   chip->dac_1d_failed, chip->dac_1d_resent, chip->dac_1d_asked);
 }
 
 static void creative_ae9_hu_miss_show(struct seq_file *m, struct creative_chip *chip)
@@ -2815,7 +2918,7 @@ static const char *ae9_bridge_name(struct creative_chip *chip)
 
 static int creative_dbg_state_show(struct seq_file *m, void *v)
 {
-	struct creative_chip *chip = g_dbg_chip;
+	struct creative_chip *chip = m->private;	/* this file's card */
 	static const u32 slots[] = { 0x190060, 0x190064, 0x190068, 0x19006c,
 				     0x190070, 0x190074 };
 	u32 flags = 0, val;
@@ -2893,6 +2996,9 @@ static int creative_dbg_state_show(struct seq_file *m, void *v)
 		   chip->corb_timeouts, chip->scp_full_words, chip->scp_busy_words,
 		   chip->fx.fails, chip->fx.dead ? " (DSP not answering)" : "",
 		   chip->hp_tries, chip->hp_leaks);
+	seq_printf(m, "not confirmed: command-ring steps %u, stream resets %u, DSP DMA status reads %u, download clean-up verbs %u, DSP words %u, router queue reads %u\n",
+		   chip->ring_unconfirmed, chip->sd_reset_unconfirmed, chip->dsp_dma_unread,
+		   chip->fw_cleanup_failed, chip->scp_unsure_words, chip->r51_q_unread);
 	if (chip->card_hung)
 		seq_printf(m, "card: STOPPED ANSWERING (last verb 0x%08x); reload the driver\n",
 			   chip->hung_verb);
@@ -3101,6 +3207,56 @@ static int creative_dbg_state_show(struct seq_file *m, void *v)
 }
 DEFINE_SHOW_ATTRIBUTE(creative_dbg_state);
 
+/*
+ * debugfs, one directory per card. The first card bound gets creative_ae9/
+ * (the tools' path: ae9-full-dump, fw-readback, ae9-read-stress, ...),
+ * another card creative_ae9-<PCI address>/ (creative_ae9-0000:07:00.0);
+ * verblog is in the verb log's card's (verb_log). Each file's data is its
+ * own card (cmd: simple_open(), state: single_open()). Until 0.14.1 cmd
+ * and state used one pointer for the module, the last card bound, under
+ * the first card's directory, and either card's unbind cleared it for
+ * both (found by s3boun3t, his ZxR fork). The first card's unbind frees
+ * the name for the next card bound. ae9_owner_mutex: the name's owner.
+ */
+static struct creative_chip *ae9_dbg_first;	/* has creative_ae9/ */
+
+static void ae9_debugfs_add(struct creative_chip *chip)
+{
+	mutex_lock(&ae9_owner_mutex);
+	if (!ae9_dbg_first) {
+		ae9_dbg_first = chip;
+		chip->dbg_dir = debugfs_create_dir("creative_ae9", NULL);
+	} else {
+		char name[48];
+
+		snprintf(name, sizeof(name), "creative_ae9-%s", pci_name(chip->pci));
+		chip->dbg_dir = debugfs_create_dir(name, NULL);
+	}
+	debugfs_create_file("cmd", 0600, chip->dbg_dir, chip, &creative_dbg_fops);
+	debugfs_create_file("state", 0400, chip->dbg_dir, chip, &creative_dbg_state_fops);
+	creative_ae9_pcm_debugfs(chip);	/* "readahead" (pcm.c) */
+	if (vlog_buf && vlog_owner == chip)
+		debugfs_create_file("verblog", 0400, chip->dbg_dir, NULL, &vlog_seq_fops);
+	mutex_unlock(&ae9_owner_mutex);
+}
+
+/*
+ * remove(): the directory first. debugfs_remove_recursive() waits for a
+ * cmd, state or readahead handler still running on this card (debugfs'
+ * removal protection: the proxy's debugfs_file_get()/put(), since 4.15, so
+ * in every kernel we build for, Ubuntu 24.04's 6.8 the oldest); a file
+ * still open gets -EIO from then on. So no handler outlives the card. Then
+ * the name is free.
+ */
+static void ae9_debugfs_remove(struct creative_chip *chip)
+{
+	debugfs_remove_recursive(chip->dbg_dir);
+	mutex_lock(&ae9_owner_mutex);
+	if (ae9_dbg_first == chip)
+		ae9_dbg_first = NULL;
+	mutex_unlock(&ae9_owner_mutex);
+}
+
 /* ------------------------------------------------------------------ */
 /* Delayed ACM head-unit re-init					  */
 /* The head unit's microcontroller is not ready at early boot (~2s),  */
@@ -3136,6 +3292,7 @@ MODULE_PARM_DESC(hu_auto_switch, "Start with \"Head Unit Auto Switch\" on: plugg
 #define HU_AMP_SETTLE_MS	1000	/* amp bit must disagree this long (2+ full polls) */
 #define HU_AMP_TRIES		3	/* jack frame resends before giving up */
 #define HU_VOL_RESENDS		3	/* volume lists the DACs refused: resends */
+#define HU_RCA_RESENDS		3	/* DAC 48/1d writes the DAC refused: resends */
 
 unsigned int ae9_debug;
 module_param_named(debug, ae9_debug, uint, 0644);
@@ -3201,6 +3358,61 @@ static void creative_ae9_hu_vol_resend(struct creative_chip *chip)
 	ae9_dbg(chip, "head unit: volume not acknowledged by the DACs: sent again (%u of %u)\n",
 		chip->hu_vol_fails, HU_VOL_RESENDS);
 	creative_ae9_hu_apply_volume(chip);
+}
+
+/*
+ * The heartbeat: DAC 48/1d (the card's RCA out on, or muted for the
+ * headphone jack) that the DAC didn't acknowledge, even sent once more
+ * (dsp.c: dac_1d_bad; the output switch's, the jack select's or a playback
+ * start's), sent again: write only, as Windows writes it (never read
+ * back), the value the output wants now (chip->dac_1d), under ca0113_mutex
+ * as every such write (creative_dsp_ca0113_out()). Up to HU_RCA_RESENDS
+ * times, then one warning; then left until a 48/1d write gets through (a
+ * playback start's) or the next switch or jack select, which start the
+ * count over. Each refused resend is a late NACK as any (Driver Health
+ * [8]). Not to a card that is gone or stopped answering (not a NACK:
+ * nothing to resend). "Head Unit Output" keeps showing the output picked.
+ *
+ * Also once when "Head Unit Output" was set to the output already playing
+ * (hu_out_put(): dac_1d_ask), refused or not: a repair by hand (the RCA
+ * out muted on speakers, or playing along with the headphones), with no
+ * switch and no change event. Refused again, its resends start over.
+ */
+static void creative_ae9_hu_rca_resend(struct creative_chip *chip)
+{
+	unsigned long flags;
+	bool ask;
+
+	spin_lock_irqsave(&chip->lock, flags);
+	ask = chip->dac_1d_ask;
+	chip->dac_1d_ask = false;
+	spin_unlock_irqrestore(&chip->lock, flags);
+	if (ask && chip->dac_1d && !creative_ae9_dead(chip)) {
+		chip->dac_1d_tries = 0;
+		chip->dac_1d_asked++;
+		creative_dsp_ca0113_out(chip, chip->dac_1d);
+		dev_info(chip->dev, "head unit: DAC 48/1d = 0x%02x (the card's RCA out %s) sent again: \"Head Unit Output\" set to the output playing%s\n",
+			 chip->dac_1d, chip->dac_1d == 0x80 ? "muted" : "on",
+			 chip->dac_1d_bad ? " (not acknowledged)" : "");
+		return;
+	}
+	if (!chip->dac_1d_bad) {
+		chip->dac_1d_tries = 0;		/* got through since */
+		return;
+	}
+	if (chip->dac_1d_tries >= HU_RCA_RESENDS || creative_ae9_dead(chip))
+		return;
+	chip->dac_1d_tries++;
+	chip->dac_1d_resent++;
+	ae9_dbg(chip, "head unit: DAC 48/1d not acknowledged: 0x%02x sent again (%u of %u)\n",
+		chip->dac_1d, chip->dac_1d_tries, HU_RCA_RESENDS);
+	creative_dsp_ca0113_out(chip, chip->dac_1d);
+	if (!chip->dac_1d_bad)
+		dev_info(chip->dev, "head unit: DAC 48/1d = 0x%02x (the card's RCA out %s) got through, resend %u\n",
+			 chip->dac_1d, chip->dac_1d == 0x80 ? "muted" : "on", chip->dac_1d_tries);
+	else if (chip->dac_1d_tries == HU_RCA_RESENDS)
+		dev_warn(chip->dev, "head unit: the DAC did not acknowledge 48/1d = 0x%02x (the card's RCA out %s; I2C NACK), %u resends; left until a playback start or an output switch gets it through\n",
+			 chip->dac_1d, chip->dac_1d == 0x80 ? "muted" : "on", HU_RCA_RESENDS);
 }
 
 /*
@@ -3485,6 +3697,7 @@ static void creative_ae9_hu_route(struct creative_chip *chip, bool hp)
 {
 	chip->hu_amp_since = 0;		/* a fresh jack frame: the amp check starts over */
 	chip->hu_amp_fix = false;
+	chip->dac_1d_tries = 0;		/* and a fresh 48/1d: its resends too */
 	chip->lo_virt_phys = hp && ae9_lo_virt_on(chip);
 	creative_ae9_out_switch(chip, hp, chip->lo_virt_phys);
 }
@@ -3497,6 +3710,7 @@ static void creative_ae9_hu_jack(struct creative_chip *chip, bool lo)
 {
 	chip->hu_amp_since = 0;		/* a fresh jack frame: the amp check starts over */
 	chip->hu_amp_fix = false;
+	chip->dac_1d_tries = 0;		/* and a fresh 48/1d: its resends too */
 	chip->lo_virt_phys = lo;
 	creative_ae9_out_jack(chip, lo);
 }
@@ -3706,6 +3920,8 @@ static void creative_ae9_hu_update(struct creative_chip *chip, int steps,
 	/* the headphone amp disagreed with our jack frame (hu_amp_track) */
 	if (chip->hu_amp_fix)
 		creative_ae9_hu_amp_fix(chip);
+	/* the RCA out's mute (DAC 48/1d) not acknowledged: sent again */
+	creative_ae9_hu_rca_resend(chip);
 	/* a knob turn or button press ends "AE-9" at once (Windows keeps
 	 * it; showing the change feels better) */
 	if (steps || press_ms >= 0)
@@ -4283,6 +4499,11 @@ static int hu_out_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
 		/* the heartbeat does the switch; back to the live output
 		 * before it did = no switch */
 		chip->hu_switch_to = v == chip->hu_att_for ? -1 : v;
+	else if (chip->hu_switch_to < 0)
+		/* the output playing, picked again: its DAC 48/1d once more
+		 * (the RCA out's mute; the heartbeat, creative_ae9_hu_rca_resend()),
+		 * nothing else: no switch, no change event (0.14.1) */
+		chip->dac_1d_ask = true;
 	spin_unlock_irqrestore(&chip->lock, flags);
 	if (v == cur)
 		return 0;
@@ -4734,7 +4955,7 @@ static void creative_ae9_hb_work(struct work_struct *work)
 					o += scnprintf(hex + o, sizeof(hex) - o, " %02x", rx[j]);
 				dev_info(chip->dev, "huframe: sent %*ph, reply%s (%d)\n",
 					 f, tx + p, n > 0 ? hex : " none", n);
-				r += scnprintf(g_dbg_result + r, sizeof(g_dbg_result) - r,
+				r += scnprintf(chip->dbg_result + r, sizeof(chip->dbg_result) - r,
 					       "huframe reply:%s (%d)\n", n > 0 ? hex : " none", n);
 			}
 		}
@@ -4820,6 +5041,34 @@ module_param(posted_flush, int, 0444);
 MODULE_PARM_DESC(posted_flush, "Read back after every register write, as Windows: -1 = auto (ASMedia bridge, default), 0 = off, 1 = on");
 module_param(dma_pad, int, 0444);
 MODULE_PARM_DESC(dma_pad, "Spare KB after every DMA buffer (-1=auto: 64 behind an ASMedia bridge, else 0; default)");
+
+/*
+ * posted_flush for a card being bound. ae9_posted_flush is one switch for
+ * the whole module (the accessors and the raw-write macros in
+ * creative_ae9.h have no chip to ask), so it is sticky: on once any card
+ * bound wants it, and a later card never turns it off. Until 0.14.1 each
+ * probe set it, and with two cards the last one bound decided for both: an
+ * ASMedia card bound first and a Tsi381 card second, and the ASMedia card
+ * lost its read-backs, the bridge wedge they prevent (found by s3boun3t,
+ * his ZxR fork). posted_flush=0 and =1 still decide for every card. On a
+ * PC with both bridges the Tsi381 card gets the extra read-backs too:
+ * Windows reads after its writes there as well (its trace on a Tsi381
+ * card: a read after each of its 38470 BAR2 writes and after 20431 of its
+ * 20585 BAR0 writes), and posted_flush=1 ran clean on one (2026-11-06:
+ * start-up, 48 kHz playback, the DSP-mode switch). One card: as before.
+ */
+static void ae9_posted_flush_pick(struct creative_chip *chip)
+{
+	bool want = posted_flush < 0 ? chip->asmedia : !!posted_flush;
+
+	if (want) {
+		ae9_posted_flush = true;
+		dev_info(chip->dev, "posted_flush: every register write is read back (%s)\n",
+			 posted_flush < 0 ? "ASMedia bridge" : "posted_flush=1");
+	} else if (ae9_posted_flush) {
+		dev_info(chip->dev, "posted_flush: every register write is read back (another card's ASMedia bridge: one switch for all cards)\n");
+	}
+}
 
 static void creative_ae9_bridge_log(struct creative_chip *chip, const char *step)
 {
@@ -5021,6 +5270,11 @@ static int creative_ae9_hw_bringup(struct creative_chip *chip)
 	chip->hu_att_tick = 0;		/* a marker check after it says */
 	chip->hu_quiet = false;
 	chip->hu_dark_polls = 0;
+	/* the set-up ends with the speakers' 48/1d (post_dac_setup(),
+	 * seq_run.c), as hu_output = 0 says; none on the AE-7 */
+	chip->dac_1d = ae9_has(chip, AE9_CAP_HEAD_UNIT) ? 0x40 : 0;
+	chip->dac_1d_bad = false;
+	chip->dac_1d_tries = 0;
 	creative_ae9_bridge_log(chip, "before bring-up");
 
 	if (do_reset && pdev->bus->self && !creative_ae9_alone_on_bus(pdev)) {
@@ -5355,13 +5609,17 @@ static int creative_ae9_probe(struct pci_dev *pdev,
 
 	pci_set_master(pdev);
 
-	if (verb_log && vlog_stale) {
-		vlog_stale = false;
-		atomic_set(&vlog_n, 0);
-		if (!vlog_buf)
-			vlog_buf = vzalloc(array_size(verb_log, sizeof(*vlog_buf)));
-		dev_info(&pdev->dev, "verb_log: %s (%u entries)\n",
-			 vlog_buf ? "on" : "allocation failed", verb_log);
+	if (verb_log) {
+		mutex_lock(&ae9_owner_mutex);
+		if (vlog_stale) {
+			vlog_stale = false;
+			atomic_set(&vlog_n, 0);
+			if (!vlog_buf)
+				vlog_buf = vzalloc(array_size(verb_log, sizeof(*vlog_buf)));
+			dev_info(&pdev->dev, "verb_log: %s (%u entries)\n",
+				 vlog_buf ? "on" : "allocation failed", verb_log);
+		}
+		mutex_unlock(&ae9_owner_mutex);
 	}
 
 	/*
@@ -5411,10 +5669,7 @@ static int creative_ae9_probe(struct pci_dev *pdev,
 	    pdev->bus->self->device == 0x1080)
 		chip->asmedia = true;
 	chip->dma_pad = (dma_pad < 0 ? (chip->asmedia ? 64 : 0) : dma_pad) * 1024;
-	ae9_posted_flush = posted_flush < 0 ? chip->asmedia : !!posted_flush;
-	if (ae9_posted_flush)
-		dev_info(&pdev->dev, "posted_flush: every register write is read back (%s)\n",
-			 posted_flush < 0 ? "ASMedia bridge" : "posted_flush=1");
+	ae9_posted_flush_pick(chip);
 	if (chip->asmedia || chip->dma_pad)
 		dev_info(&pdev->dev, "bridge %s%s: %zu KB spare after each DMA buffer\n",
 			 pdev->bus->self ? pci_name(pdev->bus->self) : "-",
@@ -5428,8 +5683,9 @@ static int creative_ae9_probe(struct pci_dev *pdev,
 	chip->hu_display_to = -1;
 	chip->hda_regs = pcim_iomap_table(pdev)[layout->hda_bar];
 	chip->ext_regs = pcim_iomap_table(pdev)[layout->ext_bar];
-	vlog_bar0 = chip->hda_regs;
-	vlog_bar2 = chip->ext_regs;
+	ret = ae9_vlog_take(chip);	/* verb_log: the log's card, if it has none */
+	if (ret)
+		return ret;
 	spin_lock_init(&chip->lock);
 	mutex_init(&chip->corb_mutex);
 	mutex_init(&chip->r51_mutex);
@@ -5568,16 +5824,7 @@ static int creative_ae9_probe(struct pci_dev *pdev,
 		goto err_card;
 	}
 
-	g_dbg_chip = chip;
-	chip->dbg_dir = debugfs_create_dir("creative_ae9", NULL);
-	debugfs_create_file("cmd", 0600, chip->dbg_dir, NULL,
-			    &creative_dbg_fops);
-	debugfs_create_file("state", 0400, chip->dbg_dir, NULL,
-			    &creative_dbg_state_fops);
-	creative_ae9_pcm_debugfs(chip);	/* "readahead" (pcm.c) */
-	if (vlog_buf)
-		debugfs_create_file("verblog", 0400, chip->dbg_dir, NULL,
-				    &vlog_seq_fops);
+	ae9_debugfs_add(chip);
 
 	dev_info(chip->dev, "Init complete: card %s\n", chip->card->longname);
 	return 0;
@@ -5668,13 +5915,17 @@ static irqreturn_t creative_ae9_irq_handler(int irq, void *dev_id)
 		u8 sd_sts = readb(chip->hda_regs +
 				  chip->playback_stream_base + AZX_REG_SD_STS);
 		if (sd_sts & SD_INT_COMPLETE) {
+			struct snd_pcm_substream *ss;
+
 			/* W1C: clear completion interrupt */
 			writeb(SD_INT_COMPLETE, chip->hda_regs +
 			       chip->playback_stream_base + AZX_REG_SD_STS);
 			wmb();
-			/* Notify ALSA that a period has completed */
-			if (chip->playback_substream)
-				snd_pcm_period_elapsed(chip->playback_substream);
+			/* Notify ALSA that a period has completed (the
+			 * substream read once: open and close set it) */
+			ss = READ_ONCE(chip->playback_substream);
+			if (ss)
+				snd_pcm_period_elapsed(ss);
 		}
 		/* Clear any error bits */
 		if (sd_sts & (SD_INT_FIFO_ERR | SD_INT_DESC_ERR)) {
@@ -5874,13 +6125,11 @@ static void creative_ae9_remove(struct pci_dev *pdev)
 	/* fx_remove first: after it an hp_custom write can't queue hp_work */
 	creative_ae9_fx_remove(chip);
 	creative_ae9_stop_works(chip);
-	debugfs_remove_recursive(chip->dbg_dir);
-	g_dbg_chip = NULL;
-	vlog_bar0 = vlog_bar2 = NULL;
-	/* a new log for the next probe. The buffer stays until the module
-	 * goes: verbs, register accesses (the IRQ handler's too) and a second
-	 * card still write into it */
-	vlog_stale = true;
+	ae9_debugfs_remove(chip);
+	/* the log's card: a new log for the next probe. The buffer stays
+	 * until the module goes: a verb or register access past the owner
+	 * check may still write into it */
+	ae9_vlog_drop(chip, true);
 
 	/* card first: it closes open streams while the hardware still runs */
 	if (chip->card) {
@@ -5967,6 +6216,7 @@ static void creative_ae9_resume_work(struct work_struct *work)
 	chip->spdif_out_sent = 0;	/* and the boot replay reset 0x05 */
 	chip->cv.route_on = false;	/* the bring-up came back with the plain route */
 	chip->cv.sent_voicefx = chip->cv.sent_miceq = -1;	/* and the DSP's defaults */
+	chip->cv.sent_nr = 0;		/* the start-up table's Noise Reduction strength */
 	chip->cv.mon_bound = false;	/* and ADC 0x07 unbound */
 
 	/* the boot replay brings the head unit up on speakers; the heartbeat
