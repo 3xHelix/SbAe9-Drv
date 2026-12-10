@@ -126,7 +126,7 @@ Creative stops at DSD64 too. Those files still play, as PCM.
 - **[SbAe9-AudioMon](https://github.com/3xHelix/SbAe9-AudioMon)**: level
   meters for every AE-9 input and output, with a debug log.
 
-Driver v0.14.1 works with **SbAe9-SBC v0.25.0** and
+Driver v0.14.1 works with **SbAe9-SBC v0.26.0** and
 **SbAe9-AudioMon v0.5.1**. Older app versions still
 work on the AE-9, with fewer controls. Earlier pairings are in the
 [changelog](CHANGELOG.md).

@@ -11,7 +11,7 @@ doesn't answer, and new AE-7 features. Items marked **(untested, feedback
 wanted)** are built and desk-checked but haven't run on a card yet: please
 report how they work for you.
 
-Works with **SbAe9-SBC v0.25.0** and **SbAe9-AudioMon v0.5.1**.
+Works with **SbAe9-SBC v0.26.0** and **SbAe9-AudioMon v0.5.1**.
 
 ### AE-9
 - **The RCA out no longer stays muted on speakers after an output switch**
