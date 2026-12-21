@@ -496,6 +496,9 @@ static int creative_ae9_stream_reset(struct creative_chip *chip,
  * stream like any other running then) or is refused: -ENODEV, nothing
  * written. Before, a capture start could pass its check just before the
  * AE-7's fence and set RUN after it, reporting a start that never runs.
+ * Refused too once the driver is going away (unloading: shutdown(),
+ * remove()), for every stream: a start there would set RUN in the middle
+ * of the power-down (desk audit 3, F5).
  */
 static int creative_ae9_stream_start(struct creative_chip *chip,
 				     unsigned int base)
@@ -515,7 +518,7 @@ static int creative_ae9_stream_start(struct creative_chip *chip,
 	u32 ctl, intctl;
 
 	spin_lock_irqsave(&chip->lock, flags);
-	if (creative_ae9_dead(chip)) {
+	if (creative_ae9_dead(chip) || READ_ONCE(chip->unloading)) {
 		spin_unlock_irqrestore(&chip->lock, flags);
 		return -ENODEV;
 	}
@@ -1508,14 +1511,19 @@ static int ae9_dsd_dac(struct creative_chip *chip, u8 reg, u8 val, const char *w
 /*
  * DAC 48/07 bit 0 (the filter bits stay: dsp.c puts the user's in); sent
  * also when dac48_07 already says so but the last 48/07 write wasn't
- * acknowledged (dac_i2c.d07_bad: the DAC may not have it)
+ * acknowledged (dac_i2c.d07_bad: the DAC may not have it). Its other bits
+ * are the last 48/07 written, taken inside dsp.c's ca0113_mutex section
+ * (creative_dsp_ca0113_list_rmw07()): a "DAC Filter" change at the same
+ * time can't send back a stale mute bit, nor this one a stale filter.
  */
 static int ae9_dsd_dac_mute(struct creative_chip *chip, bool mute)
 {
+	const u8 cmd[1][3] = { { AE9_DSD_DAC, ES9038_REG_MUTE, mute } };
+
 	if (!!(chip->dac48_07 & 1) == mute && !chip->dac_i2c.d07_bad)
 		return 0;
-	return ae9_dsd_dac(chip, ES9038_REG_MUTE, (chip->dac48_07 & ~1) | mute,
-			   mute ? "DSD64: DAC muted" : "DSD64: DAC unmuted");
+	return creative_dsp_ca0113_list_rmw07(chip, cmd, 1, 0xfe,	/* all but the mute */
+					      mute ? "DSD64: DAC muted" : "DSD64: DAC unmuted");
 }
 
 /*
@@ -1682,6 +1690,8 @@ static void ae9_dsd_exit(struct creative_chip *chip, const char *why)
 		{ AE9_DSD_DAC, ES9038_REG_SPDIF, 0x20 },
 	};
 
+	/* the AE-7: its own (creative_ae7_dsd_exit(); the AE-9 has no ops) */
+	AE9_HOOK(chip, dsd_exit, chip, why);
 	WRITE_ONCE(chip->dsd_active, false);
 	WRITE_ONCE(chip->dsd_running, false);
 	chip->pcm_start_sent = 0;
@@ -2492,7 +2502,9 @@ static int creative_ae9_opt_prepare(struct snd_pcm_substream *substream)
 	int i;
 	int err;
 
-	if (creative_ae9_dead(chip))	/* the card stopped answering */
+	/* the card stopped answering, or the driver is going away (as the
+	 * playback's prepare) */
+	if (creative_ae9_dead(chip) || READ_ONCE(chip->unloading))
 		return -ENODEV;
 
 	ae9_wait_hp_upload(chip);
@@ -2871,7 +2883,10 @@ static int creative_ae9_cap_prepare(struct snd_pcm_substream *substream)
 	u32 ctl;
 	int err;
 
-	if (creative_ae9_dead(chip))	/* the card stopped answering */
+	/* the card stopped answering, or the driver is going away (as the
+	 * playback's prepare: a recording prepared again after shutdown()'s
+	 * streams_down() would send its start block into the power-down) */
+	if (creative_ae9_dead(chip) || READ_ONCE(chip->unloading))
 		return -ENODEV;
 
 	if (periods > CREATIVE_CAP_BDL_MAX)
@@ -3207,7 +3222,10 @@ static int creative_ae9_xcap_prepare(struct snd_pcm_substream *substream)
 	u32 ctl;
 	int err;
 
-	if (creative_ae9_dead(chip))	/* the card stopped answering */
+	/* the card stopped answering, or the driver is going away (as the
+	 * playback's prepare: a recording prepared again after shutdown()'s
+	 * streams_down() would send its start block into the power-down) */
+	if (creative_ae9_dead(chip) || READ_ONCE(chip->unloading))
 		return -ENODEV;
 
 	if (periods > CREATIVE_CAP_BDL_MAX)

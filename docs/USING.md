@@ -138,6 +138,15 @@ v0.22.1 (it writes `pcm_dsd=0`), or write the line above.
 - **DSD64 only** (2.8224 MHz). DSD128/256 files play as PCM (any player
   converts them). The card can't clock DSD128: its I2S block has no 44.1 kHz
   family rate above 88.2 kHz (tested).
+- **The AE-7** (since 0.14.2): the same, on `hw:AE7,0` with its "Direct
+  Mode Switch" on, on the headphones (the Front jack: same path, not
+  tested), once you opt in: SbAe9-SBC v0.30.0 and later have a switch
+  (Settings > Device), or set `ae7_dsd=1` (off by default; `pcm_dsd`
+  stays on). To keep the option across boots:
+  `echo "options snd-hda-codec-creative-ae9 ae7_dsd=1" | sudo tee /etc/modprobe.d/ae9-ae7-dsd.conf`
+  (the file SBC writes). Tested on a Tsi381 AE-7. An output switch there
+  keeps the stream playing (the DAC is muted across it; not card-tested
+  yet). Start at a low volume.
 - **Direct Mode only**, on the card's RCA out and the head unit's headphones
   (not Rear, Center/Sub or optical). Direct Mode off stops a DSD stream.
   An output switch stops it too; the player starts it again, and since

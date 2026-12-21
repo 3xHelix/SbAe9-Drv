@@ -10,7 +10,7 @@
 %global srcname SbAe9-Drv
 
 Name:           %{kmod_name}-kmod
-Version:        0.14.1
+Version:        0.14.2
 Release:        1%{?dist}
 Summary:        Kernel module for the Creative Sound Blaster AE-9
 License:        GPL-2.0-or-later
@@ -57,6 +57,11 @@ done
 %{?akmod_install}
 
 %changelog
+* Mon Dec 21 2026 3xHelix <86426476+3xHelix@users.noreply.github.com> - 0.14.2-1
+- Driver 0.14.2: AE-7 native DSD64 in Direct Mode, opt-in (ae7_dsd=1);
+  command-ring memory-error interrupt off; DAC filter and DSD mute under one
+  lock; recordings refused during shutdown; small fixes (see CHANGELOG)
+
 * Wed Dec 09 2026 3xHelix <86426476+3xHelix@users.noreply.github.com> - 0.14.1-1
 - Driver 0.14.1: AE-9 RCA out no longer stays muted after an output switch;
   Direct Mode off at 192/384 kHz stays direct until the next stream; sturdier

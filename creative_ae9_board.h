@@ -23,7 +23,8 @@
 #define AE9_CAP_ES9038		BIT(5)	/* the ES9038Q2M's filters (DAC Filter, 7 items) */
 /* stubs for the AE-7's later phases (docs/dev/AE7.md): nothing checks them yet */
 #define AE9_CAP_DIRECT		BIT(6)	/* Direct Mode and its rates */
-#define AE9_CAP_DSD		BIT(7)	/* native DSD64 */
+/* native DSD64 (pcm_dsd); the AE-7's open checks it, with ae7_dsd (creative_ae7_pcm.c) */
+#define AE9_CAP_DSD		BIT(7)
 #define AE9_CAP_OPTICAL		BIT(8)	/* optical out */
 #define AE9_CAP_SURROUND	BIT(9)	/* 5.1: the Rear and C/Sub outputs */
 /* kit 10: AE9_CAP_SBX alone no longer brings CrystalVoice */
@@ -50,11 +51,13 @@
  * The AE-7 board's (ae9_board_ae7; tools/tablesc's glue the same): SBX and
  * recording / What U Hear (kit 10), CrystalVoice (kit 11), the speaker
  * setup and optical out (kit 12, W7: the AE-9's messages; optical on codec
- * 1), the EQ with SBX off (s3boun3t, 2026-12-02); not the AE-9's mic
- * monitor (AE9_CAP_MIC_MON) or the rest
+ * 1), the EQ with SBX off (s3boun3t, 2026-12-02), native DSD64 in Direct
+ * Mode (the AE-9's I2S-wrapper path with the AE-7's DAC and switch chip:
+ * creative_ae7_dsd_start()); not the AE-9's mic monitor (AE9_CAP_MIC_MON)
+ * or the rest
  */
 #define AE7_BOARD_CAPS		(AE9_CAP_SBX | AE9_CAP_INPUTS | AE9_CAP_CV | AE9_CAP_SPK_SETUP | \
-				 AE9_CAP_OPTICAL | AE9_CAP_EQ_ALONE)
+				 AE9_CAP_OPTICAL | AE9_CAP_EQ_ALONE | AE9_CAP_DSD)
 
 struct creative_chip;
 struct seq_file;
@@ -112,6 +115,12 @@ struct ae9_board_ops {
 	 * a binding of 0x05 when off, after it when on
 	 */
 	void (*spdif_source)(struct creative_chip *chip, bool on);
+	/*
+	 * native DSD64 (pcm.c, pcm_dsd): ae9_dsd_exit() in place of the AE-9's
+	 * way out of DSD, under dsd_mutex, the stream stopped (its release, a
+	 * PCM stream after it, creative_ae9_dsd_abort()'s callers)
+	 */
+	void (*dsd_exit)(struct creative_chip *chip, const char *why);
 };
 
 struct ae9_board {
@@ -222,6 +231,20 @@ struct ae7_state {
 	bool lock_wait;		/* this start's lock bit read 0: polled alone until it is 1 */
 	unsigned int lock_ms;	/* the last wait for the lock, from lock_from (0: none) */
 	unsigned int lock_waits, lock_late;	/* since load: waits, waits past AE7_LOCK_WAIT_MS */
+	/*
+	 * Native DSD64 (pcm_dsd, Direct Mode; creative_ae7_dsd_start(), under
+	 * path_mutex): dsd_path, the card's path is DSD's (the gate opens the
+	 * DAC only while its stream runs, the lock counted from dsd_run_at, its
+	 * last RUN); dsd_left, DSD's stop left the path unknown (the gate keeps
+	 * the DAC muted, quietly, until the next start sets a path up);
+	 * sw_dsd, the switch chip's 0x2b may hold 0x3f (the next PCM start
+	 * writes 0 first, as Windows' SetFormat); mute_owed, a DAC mute at
+	 * DSD's stop (or the heartbeat's at its STOP) wasn't confirmed: the
+	 * heartbeat sends it again until creative_ae7_mute_checked() confirms
+	 * one
+	 */
+	bool dsd_path, dsd_left, sw_dsd, mute_owed;
+	unsigned long dsd_run_at;	/* jiffies: the DSD stream's last RUN (its trigger) */
 	struct snd_kcontrol *gain_ctl, *out_ctl, *filter_ctl, *direct_ctl, *input_ctl;
 	/* kit 10: SBX and the DSP's output block (creative_ae7_fx.c) */
 	bool fx_armed;		/* the probe's fx state is in (probe_done): brackets may run */

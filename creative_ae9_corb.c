@@ -17,7 +17,15 @@
 /* CORB / RIRB initialization					  */
 /* ae9_mmio_capture.txt:180-330					  */
 /* ------------------------------------------------------------------ */
-#define CORBCTL_RUN	0x03	/* run + memory-error irq */
+/*
+ * CORBCTL: CORBRUN (bit 1) only. Windows also sets bit 0, CMEIE (the CORB
+ * memory-error interrupt), but nothing here reads or clears CORBSTS, and
+ * the interrupt handler only acknowledges the RIRB: a CORB memory error
+ * would keep the card's INTx line (level, no MSI) asserted with every
+ * call answered IRQ_HANDLED, a CPU stuck in the handler. The in-tree HDA
+ * driver never enables CMEIE either (snd_hdac_bus_init_cmd_io()).
+ */
+#define CORBCTL_RUN	0x02
 
 /*
  * ring_order: 0 = our long-standing order: the run bits are set
@@ -138,7 +146,8 @@ int creative_ae9_corb_init(struct creative_chip *chip)
 	 *
 	 * Register values in the working Windows state (standard HDA layout):
 	 *   CORBCTL (0x4c) = 0x03        bit 1 CORBRUN + bit 0 CMEIE (memory
-	 *                                error interrupt enable)
+	 *                                error interrupt enable); we leave
+	 *                                CMEIE off (CORBCTL_RUN, above)
 	 *   RINTCNT (0x5a) = 0xc0        raise a response interrupt every 192
 	 *                                responses
 	 *   RIRBCTL (0x5c) = 0x07        bit 0 RINTCTL (response interrupt),
@@ -182,7 +191,7 @@ int creative_ae9_corb_init(struct creative_chip *chip)
 		rirb_ring_clear(chip);
 	} else {
 		rirb_ring_clear(chip);	/* the DMA runs again just below */
-		/* Step 3: CORBCTL = 0x03 and RIRBCTL = 0x07 BEFORE base
+		/* Step 3: CORBRUN and RIRBCTL = 0x07 BEFORE base
 		 * addresses, as the first two writes of the capture (which
 		 * then resets the controller; see ring_order). */
 		creative_hda_writeb(chip, AZX_REG_CORBCTL, CORBCTL_RUN);
@@ -236,12 +245,12 @@ int creative_ae9_corb_init(struct creative_chip *chip)
 	creative_hda_writeb(chip, AZX_REG_RIRBCTL, 0x07);
 	wmb();
 
-	/* Step 7: CORBCTL = 0x01 (memory-error interrupt only, CORB DMA not
-	 * running yet). The base-address write leaves CORBCTL at 0x00 (fresh
-	 * capture readback); the first corb_send_verb sets 0x03, which starts
-	 * the CORB DMA (CORBRUN).
+	/* Step 7: CORBCTL = 0x00, CORB DMA not running yet (Windows writes
+	 * 0x01 here: CMEIE, which we leave off, see CORBCTL_RUN). The
+	 * base-address write leaves CORBCTL at 0x00 (fresh capture readback);
+	 * the first corb_send_verb sets CORBRUN, which starts the CORB DMA.
 	 */
-	creative_hda_writeb(chip, AZX_REG_CORBCTL, 0x01);
+	creative_hda_writeb(chip, AZX_REG_CORBCTL, 0x00);
 	wmb();
 
 	/* rings running: unsolicited responses have somewhere to go again.
@@ -292,7 +301,7 @@ int creative_ae9_corb_init(struct creative_chip *chip)
 	udelay(10);
 
 	ctl = creative_hda_readb(chip, AZX_REG_CORBCTL);
-	dev_info(chip->dev, "CORBCTL=0x%02x (expected 0x%02x)%s\n", ctl, 0x01,
+	dev_info(chip->dev, "CORBCTL=0x%02x (expected 0x%02x)%s\n", ctl, 0x00,
 		 order ? " (ring_order=1: addresses and sizes set while stopped)" : "");
 	ctl = creative_hda_readb(chip, AZX_REG_RINTCNT);
 	dev_info(chip->dev, "RINTCNT=0x%02x (expected 0xc0)\n", ctl);
@@ -390,9 +399,9 @@ int creative_ae9_corb_send_verb(struct creative_chip *chip, u32 verb)
 	writew(next_wp, chip->hda_regs + AZX_REG_CORBWP);
 	wmb();
 
-	/* CORBCTL = 0x03 (CORBRUN + memory-error interrupt) after every
-	 * CORBWP advance, as the Windows capture does. Only the first one
-	 * changes anything (it starts the CORB DMA); later ones are no-ops.
+	/* CORBRUN after every CORBWP advance, as the Windows capture does
+	 * (with CMEIE: 0x03; see CORBCTL_RUN). Only the first one changes
+	 * anything (it starts the CORB DMA); later ones are no-ops.
 	 */
 	writeb(CORBCTL_RUN, chip->hda_regs + AZX_REG_CORBCTL);
 	wmb();
@@ -979,7 +988,7 @@ static int ae9_corb_ring_reset(struct creative_chip *chip)
 		return -ENODEV;
 	writew(0x0000, r + AZX_REG_CORBWP);	/* WP = 0 */
 	chip->corb_wp = 0;
-	writeb(CORBCTL_RUN, r + AZX_REG_CORBCTL);	/* run + error irq */
+	writeb(CORBCTL_RUN, r + AZX_REG_CORBCTL);	/* run */
 	return 0;
 }
 

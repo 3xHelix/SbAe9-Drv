@@ -50,6 +50,7 @@
 #define K2M_CLK_SLAVE		0x05	/* register 10's default */
 #define K2M_CLK_SYNC		0x15	/* with sync_mode (bit 4, MCLK = 128 fs): 384 kHz */
 #define K2M_SYNC_MODE		0x10	/* register 10 bit 4: the DPLL bypassed (lock_status no measure) */
+#define K2M_IN_DSD		0x83	/* DSD input (native DSD64; Windows' SetFormat with isDSD) */
 /* the switch chip's registers (Windows' item table) */
 #define SW_INPUT		0x28	/* 0x00 mic, 0x3f line in */
 /* "Multipurpose Input Select" (W5, W6): its modes and the Line-In's path */
@@ -68,7 +69,7 @@
 #define AE7_SPDIF_PRIME_FMT	0x0031
 #define AE7_SPDIF_PRIME_TAG	3
 #define AE7_SRC_PRIME_TRIES	2	/* set-ups with a refused verb before it is taken as done */
-#define SW_DSD			0x2b	/* 0x00 except in DSD (P4) */
+#define SW_DSD			0x2b	/* item 0xd: 0x3f in native DSD64, else 0x00 */
 #define SW_FRONT		0x2e	/* item 0xc Front_MutePin: 0x3f on headphones */
 #define SW_HP			0x30	/* item 0xb HP_MutePin (inverted): 0x3f on headphones */
 #define SW_MUX_OUT		0x32	/* item 4: follows pin 0x10 (0x00 headphones, 0x3f speakers) */
@@ -141,6 +142,13 @@ struct ae7_rate {
 					 * Direct Mode at 44.1/48/88.2/96/192/384 kHz */
 #define AE7_OPT_MAX		5	/* ae7=2-5 (the test kits' values) run as ae7=1 */
 
+/*
+ * Native DSD64 (pcm_dsd, Direct Mode; creative_ae7_pcm.c, creative_ae7_dsd_start()):
+ * the link at 88.2 kHz, six 16-bit channels (pcm.c's AE9_DSD_RATE, AE9_DSD_FMT)
+ */
+#define AE7_DSD_RATE		88200
+#define AE7_DSD_FMT		0x4815
+
 /* DSP floats */
 #define AE7_F_ONE		0x3f800000
 #define AE7_F_TWO		0x40000000
@@ -202,6 +210,11 @@ int creative_ae7_dsp_path(struct creative_chip *chip);
 int creative_ae7_path_check(struct creative_chip *chip, const struct ae7_rate *row);
 int creative_ae7_spdif_src_send(struct creative_chip *chip, bool on, u32 *was);
 int creative_ae7_spdif_prime(struct creative_chip *chip, bool bind);
+int creative_ae7_dsd_route(struct creative_chip *chip, const struct ae7_rate *row);
+int creative_ae7_dsd_clock(struct creative_chip *chip, const struct ae7_rate *row);
+int creative_ae7_dsd_tx(struct creative_chip *chip, const struct ae7_rate *row);
+int creative_ae7_dsd_asi(struct creative_chip *chip);
+int creative_ae7_dsd_check(struct creative_chip *chip, const struct ae7_rate *row);
 void creative_ae7_bar2_init(struct creative_chip *chip);
 int creative_ae7_select(struct creative_chip *chip, bool hp, bool runtime);
 int creative_ae7_preset_held(struct creative_chip *chip, bool hp);
@@ -224,6 +237,11 @@ extern const u32 ae7_gain_trim[AE7_GAINS];
 extern const u8 ae7_filter_bits[AE7_FILTERS];
 /* creative_ae7_pcm.c */
 int creative_ae7_pcm_init(struct creative_chip *chip);
+void creative_ae7_dsd_i2s_save(struct creative_chip *chip);
+void creative_ae7_dsd_i2s_words(struct creative_chip *chip);
+void creative_ae7_dsd_i2s_route(struct creative_chip *chip, bool on);
+void creative_ae7_dsd_i2s_out(struct creative_chip *chip, bool on);
+void creative_ae7_dsd_exit(struct creative_chip *chip, const char *why);
 /* creative_ae7_fx.c (creative_ae9_fx.c's senders) */
 void creative_ae7_fx_out_block(struct creative_chip *chip);
 void creative_ae7_fx_out_done(struct creative_chip *chip);
@@ -235,6 +253,8 @@ void creative_ae7_probe_done(struct creative_chip *chip);
 void creative_ae7_stream_start(struct creative_chip *chip, u16 format);
 int creative_ae7_play_start(struct creative_chip *chip, unsigned int rate, u16 format);
 void creative_ae7_play_stop(struct creative_chip *chip);
+int creative_ae7_dsd_start(struct creative_chip *chip);
+void creative_ae7_dsd_stop(struct creative_chip *chip, bool reachable);
 
 /*
  * One DAC or switch-chip command, a list of its own (dsp.c: its own
@@ -248,15 +268,26 @@ static inline int ae7_dac(struct creative_chip *chip, u8 grp, u8 reg, u8 val)
 	return creative_dsp_ca0113_list_quiet(chip, cmd, 1);
 }
 
-/* the 48/07 read-modify-write Windows does (its read checked; unread: our last write) */
+/*
+ * The 48/07 read-modify-write Windows does: its read first (checked), then
+ * the write through dsp.c's creative_dsp_ca0113_list_rmw07() (0.14.2, as
+ * the AE-9's filter put and DSD mute): the bits not in clear/set from the
+ * last 48/07 written (chip->dac48_07), taken inside ca0113_mutex, so a
+ * write between the read and this one can't be undone (bits 7:5 are the
+ * filter's in any case). Before any 48/07 was written: from the read
+ * (unread: the filter's alone). dac48_07 only ever goes 0 -> written.
+ */
 static inline int ae7_dac07(struct creative_chip *chip, u8 clear, u8 set)
 {
 	u32 raw[2];
 	int v = creative_dsp_ca0113_read_checked(chip, AE7_DAC, K2M_FILTER_MUTE, raw);
+	u8 cmd[1][3] = { { AE7_DAC, K2M_FILTER_MUTE, 0 } };
 
 	if (v < 0)
-		v = chip->dac48_07 ? chip->dac48_07 : chip->dac_filter_bits;
-	return ae7_dac(chip, AE7_DAC, K2M_FILTER_MUTE, (v & ~clear) | set);
+		v = chip->dac_filter_bits;
+	cmd[0][2] = (v & ~clear) | set;
+	return creative_dsp_ca0113_list_rmw07(chip, (const u8 (*)[3])cmd, 1,
+					      chip->dac48_07 ? 0xff & ~(clear | set) : 0, NULL);
 }
 
 /*

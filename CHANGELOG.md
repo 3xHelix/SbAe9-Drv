@@ -5,6 +5,94 @@ tested on two cards (IDT bridge `10e3:8111`; ASMedia bridge `1b21:1080` since 0.
 Since 0.13.0 also the Sound Blaster AE-7, experimental and opt-in (tested on
 three cards: two with an ASMedia bridge, one with a Tsi381).
 
+## 0.14.2 (2026-12-21)
+Native DSD64 on the AE-7 (opt-in), and small fixes for both cards found by
+a desk audit.
+
+Works with **SbAe9-SBC v0.30.0** and **SbAe9-AudioMon v0.5.4**. The AE-7's
+native DSD has a switch in SbAe9-SBC v0.30.0 and later (Settings > Device),
+or use the module option `ae7_dsd=1`. For native DSD on the AE-7, keep
+AudioMon's "Let the AE-7 idle" on (the default) so the player can open
+`hw:AE7,0`; AudioMon doesn't meter DSD streams.
+
+### AE-7 (experimental)
+- **Native DSD64 on the AE-7, opt-in.** Like the AE-9: with Direct Mode on,
+  playback device 0 (`hw:AE7,0`) also offers `DSD_U32_BE`, 2 channels at
+  "88200" (DSD64, 2.8224 MHz), on the headphones (tested) and the Front jack
+  (same path, not tested yet). It follows what Creative's Windows driver
+  does on the AE-7: the AE-9's DSD path, with the AE-7's DAC set to its DSD
+  input and its switch chip's DSD route on. DSD64 only (DSD128 plays as
+  PCM, as on the AE-9).
+  - Turn it on with SbAe9-SBC v0.30.0's switch (Settings > Device) or the
+    new option `ae7_dsd=1` (off by default; writable at runtime, read at the
+    next stream open). To keep the option across boots (the file SBC
+    writes):
+    `echo "options snd-hda-codec-creative-ae9 ae7_dsd=1" | sudo tee /etc/modprobe.d/ae9-ae7-dsd.conf`.
+    `pcm_dsd=0` still turns DSD off on both cards. With MPD: point it at `hw:AE7,0` with `dop "no"`.
+  - The DAC stays muted until the DSD stream runs and the DAC has locked to
+    it, and mutes again when the stream stops. Turning Direct Mode off stops
+    a DSD stream; suspend and unload take DSD down too. After DSD, the next
+    stream sets its path up from scratch, PCM included.
+  - Tested on one AE-7 (Tsi381 bridge) by
+    [mstreurman](https://github.com/mstreurman): silence with "Master
+    Playback Switch" off, left and right the right way round, "Master
+    Playback Volume" works on DSD, a clean stop, Direct Mode off in the
+    middle of a DSD stream, and PCM afterwards. An output switch during
+    DSD wasn't part of the test. MPD played `.dsf` files natively, and
+    with `ae7_dsd` off it converted them to PCM cleanly. **Not yet tested
+    on an ASMedia AE-7**, so it stays opt-in for now: reports welcome.
+    Start at a low volume the first time.
+
+  The AE-9 gets exactly the same commands as before.
+
+### Both cards
+- **One rare way for the card to lock up a CPU core is closed.** The driver
+  had the command ring's memory-error interrupt on, as Windows does, but
+  never cleared it. If it had ever fired, the card's interrupt line would
+  have stayed on. It is off now, as in Linux's own HD-Audio driver. Never
+  seen on a card.
+- **A "DAC Filter" change during a DSD start can't leave the DAC muted (or
+  unmuted) any more.** The filter and the DSD mute share one DAC register;
+  both now change it under the same lock. Very narrow before. On the AE-7,
+  every write to that register goes through the same path.
+- **During a reboot or power-off, recordings and stream starts are
+  refused** once the driver has started shutting the card down, as
+  playback already was. Before, a recording opened at that moment could
+  send its start-up commands into the power-down.
+- An out-of-range item for "FX Smart Volume Mode", "EQ Preset", "Speaker
+  Config" or "Headphone Profile" is refused with an error, as every other
+  list control already did. Valid items behave as before.
+- The driver refuses a card whose memory windows are smaller than 16 KB
+  (every AE-9 and AE-7 seen has 16 KB), and the debugfs register tools
+  stay inside them.
+- A ChipIO setting the chip wasn't ready for (for example Voice Clarity's
+  rate change) is still dropped after 1 s, but now with a warning in the
+  kernel log that names it.
+- debugfs `state` has a new line, `DSP replies nobody waited for: N`
+  (normally 0). Nothing else changes for it.
+
+### Upstream Linux
+- Fixes from this project are now in mainline Linux. Linux 7.5 (from
+  7.5-rc1) has three for the kernel's own ca0132/HD-Audio driver: the
+  AE-5's front headphone jack is reported after a plug, the DSP's buffer
+  list is set up again after a resume (no more silence after suspend while
+  playing), and a race in the jack table is fixed. Linux 7.4 (from 7.4-rc7)
+  has the Sound Blaster AE-X mixer fix (USB audio: controls of mixer units
+  with a short bitmap are skipped).
+
+### Tested
+On the AE-9 (Tsi381 bridge): each change compared against 0.14.1 command
+for command on the card (the same commands, except the command ring's
+control value), then a smoke test of the merged build with a real suspend
+and resume, Driver Health clean, no refused DAC commands. On the AE-7: kit
+18.1 on mstreurman's Tsi381 card (start-up, suspend, PCM, native DSD64 and
+MPD) all passed. Every change also passed the desk tests: every command
+the card gets is compared against the last release, and every
+deliberately broken version of the code was caught.
+
+Thanks to mstreurman for running the AE-7 DSD tests the same day, and to
+s3boun3t and everyone who ran a kit.
+
 ## 0.14.1 (2026-12-09)
 Fixes for the AE-9's RCA out and Direct Mode, a sturdier driver when the card
 doesn't answer, and new AE-7 features. Items marked **(untested, feedback
@@ -128,7 +216,7 @@ setting. The levels come from the card's DSP. Turn **Sub Boost** on for a
 louder sub (about +17 dB LFE, +15 dB redirected bass).
 
 ### Tested
-On the AE-9 (Joe's card): a full card session (load, playback, the mic, the
+On the AE-9 (the developer's card): a full card session (load, playback, the mic, the
 RCA mute repair, a playback start during an output switch 32 of 32 clean,
 Dolby/DTS passthrough including Ctrl-C, suspend and reload), the Direct Mode
 fix at 192/384 kHz, the desktop name, and the Bass Redirect comparison with

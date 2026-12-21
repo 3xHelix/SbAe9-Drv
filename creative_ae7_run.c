@@ -592,12 +592,15 @@ int creative_ae7_gain(struct creative_chip *chip)
 /*
  * The DAC filter: 48/07 with the new filter bits and the mute bits kept
  * (Windows reads 48/07 first; dsp.c's list puts chip->dac_filter_bits in
- * bits 7:5 of every 48/07 it sends, the mute bits from our last write)
+ * bits 7:5 of every 48/07 it sends, the rest from our last write, taken
+ * inside ca0113_mutex: creative_dsp_ca0113_list_rmw07(); none written
+ * yet: muted)
  */
 int creative_ae7_filter(struct creative_chip *chip)
 {
-	int bad = ae7_dac(chip, AE7_DAC, K2M_FILTER_MUTE,
-			  chip->dac48_07 ? chip->dac48_07 : chip->dac_filter_bits | K2M_MUTE);
+	static const u8 cmd[1][3] = { { AE7_DAC, K2M_FILTER_MUTE, K2M_MUTE } };
+	int bad = creative_dsp_ca0113_list_rmw07(chip, cmd, 1,
+						 chip->dac48_07 ? 0x1f : 0, NULL);
 
 	chip->ae7.filter_sent = bad ? -1 : chip->ae7.filter;
 	return bad;
@@ -732,8 +735,12 @@ int creative_ae7_input(struct creative_chip *chip)
  * output picked) is not a refusal either (kit 11): quiet, -ESTALE, not
  * counted; the caller has the heartbeat send it (kit 10's load counted a
  * Master restored during the bracket as "volume not acknowledged"). 0 =
- * unmuted, -EAGAIN = waiting for the lock, -EBUSY = waiting for the block,
- * -ESTALE = the level changed since it was sent, -EIO = refused.
+ * unmuted, -EAGAIN = waiting for the lock, -EBUSY = waiting for the block
+ * (or for native DSD64's stream to run, or for a start after DSD's stop),
+ * -ESTALE = the level changed since it was sent, -EIO = refused. Native
+ * DSD64 (ae7.dsd_path) goes through the same checks, with the lock (the
+ * K2M's DPLL on its DSD input, 48/0c's DSD bandwidth) waited for from the
+ * stream's RUN: the DAC only gets DSD while the I2S wrapper's output is on.
  */
 static unsigned int ae7_lock_age(struct creative_chip *chip)
 {
@@ -750,6 +757,7 @@ static bool ae7_lock_waiting(struct creative_chip *chip)
 		chip->ae7.lock_wait = true;
 		chip->ae7.lock_waits++;
 		dev_info(chip->dev, "AE-7: waiting for the DAC to lock to its %s input (48/40 0x%02x, %u ms after the path; up to %u ms)\n",
+			 chip->ae7.dac01 == K2M_IN_DSD ? "DSD" :
 			 chip->ae7.dac01 == K2M_IN_SPDIF ? "S/PDIF" : "I2S", chip->ae7.dac40 & 0xff, ms,
 			 AE7_LOCK_WAIT_MS);
 	} else {
@@ -770,6 +778,7 @@ static const char *ae7_hexb(char *buf, size_t n, int v)
 
 int creative_ae7_unmute(struct creative_chip *chip)
 {
+	static const u8 unmute07[1][3] = { { AE7_DAC, K2M_FILTER_MUTE, 0 } };
 	int out = chip->ae7.out_sent;
 	const char *why = NULL;
 	bool sync = false, stale, changed = false;
@@ -778,6 +787,20 @@ int creative_ae7_unmute(struct creative_chip *chip)
 	u32 raw[2];
 	int l = -1, r = -1;
 
+	/*
+	 * Native DSD64 (creative_ae7_dsd_start(); the AE-9's rule): unmuted
+	 * only while its stream runs (its trigger kicks the heartbeat), the
+	 * DAC's lock counted from that RUN; after DSD's stop, muted until the
+	 * next start sets a path up. Quietly: nothing refused.
+	 */
+	if (chip->ae7.dsd_left || (chip->ae7.dsd_path && !READ_ONCE(chip->dsd_running))) {
+		ae9_dbg(chip, "AE-7: DAC kept muted: %s\n", chip->ae7.dsd_left ?
+			"native DSD64 stopped, until the next playback start" :
+			"the native DSD64 stream isn't running");
+		return -EBUSY;
+	}
+	if (chip->ae7.dsd_path)
+		chip->ae7.lock_from = READ_ONCE(chip->ae7.dsd_run_at);
 	/* DSP mode: the output block first (creative_ae7_fx.c), quietly: the
 	 * heartbeat's fx step sends it, then runs the gate again */
 	if (!chip->ae7.direct && !chip->ae7.block_sent) {
@@ -829,8 +852,11 @@ int creative_ae7_unmute(struct creative_chip *chip)
 			chip->ae7.lock_late += chip->ae7.lock_wait && !chip->ae7.gate_fails;
 		}
 	}
-	if (!why && ae7_dac(chip, AE7_DAC, K2M_FILTER_MUTE,
-			    (chip->dac48_07 ? chip->dac48_07 : chip->dac_filter_bits) & ~K2M_MUTE))
+	/* the unmute: the mute bits cleared, the rest of the last 48/07
+	 * written kept, taken inside ca0113_mutex (dsp.c's
+	 * creative_dsp_ca0113_list_rmw07(); none written yet: the filter's) */
+	if (!why && creative_dsp_ca0113_list_rmw07(chip, unmute07, 1,
+						   0xff & ~K2M_MUTE, NULL))
 		why = "unmute not acknowledged";
 	if (why) {
 		chip->ae7.gate_blocks++;
@@ -1127,7 +1153,9 @@ const struct ae7_rate *creative_ae7_rate_row(unsigned int rate, int mode)
  * The DAC muted and the mute confirmed (48/07 bits 1:0 set, acknowledged,
  * read back set), the Rear/C-Sub converters muted first (their verbs
  * answered), before any path or rate switch: the gate shuts whatever the
- * answer (it reopens only through creative_ae7_unmute()). 0 = muted.
+ * answer (it reopens only through creative_ae7_unmute()). 0 = muted; a
+ * confirmed mute pays a mute owed since native DSD64's stop (ae7.mute_owed,
+ * the heartbeat's retry; the callers that owe one set it).
  */
 int creative_ae7_mute_checked(struct creative_chip *chip)
 {
@@ -1139,7 +1167,10 @@ int creative_ae7_mute_checked(struct creative_chip *chip)
 	if (ae7_dac07(chip, 0, K2M_MUTE))
 		return -EIO;
 	v = creative_dsp_ca0113_read_checked(chip, AE7_DAC, K2M_FILTER_MUTE, raw);
-	return !conv && v >= 0 && (v & K2M_MUTE) == K2M_MUTE ? 0 : -EIO;
+	if (conv || v < 0 || (v & K2M_MUTE) != K2M_MUTE)
+		return -EIO;
+	chip->ae7.mute_owed = false;
+	return 0;
 }
 
 /* a verb's answer in a block (fallback when it isn't answered) */
@@ -1249,9 +1280,11 @@ int creative_ae7_dsp_out_off(struct creative_chip *chip, int *bad)
  * (blk_ctl_param(): the two-verb form after a ChipIO status read).
  * Captured at 48 kHz (capture B, 13 starts, verb for verb); after stream
  * 0x18's stop (creative_ae7_dsp_out_off()), before the bind. Returns the
- * verbs not answered.
+ * verbs not answered. Native DSD64 (creative_ae7_dsd_route()): the same
+ * stage with stream 0x05 at 6 channels (FUN_0003c318: route(0x05, 0x43 ->
+ * 0x91, the SetFormat's count), 88.2 kHz: the S/PDIF transmitter).
  */
-int creative_ae7_direct_route(struct creative_chip *chip, const struct ae7_rate *row)
+static int ae7_route(struct creative_chip *chip, const struct ae7_rate *row, u8 ch)
 {
 	u8 dst = row->spdif ? AE9_CP_SRC : AE9_CP_FRONT_DAC;
 	struct ae9_blk b;
@@ -1260,7 +1293,7 @@ int creative_ae7_direct_route(struct creative_chip *chip, const struct ae7_rate 
 	blk_ctl_param(&b, CONTROL_PARAM_STREAM_ID, AE9_STREAM_HOST);
 	blk_ctl_param(&b, CONTROL_PARAM_STREAM_SOURCE_CONN, AE9_CP_HOST);
 	blk_ctl_param(&b, CONTROL_PARAM_STREAM_DEST_CONN, dst);
-	blk_ctl_param(&b, CONTROL_PARAM_STREAMS_CHANNELS, 2);
+	blk_ctl_param(&b, CONTROL_PARAM_STREAMS_CHANNELS, ch);
 	blk_ctl_param(&b, CONTROL_PARAM_CONN_POINT_ID, dst);
 	blk_ctl_param(&b, CONTROL_PARAM_CONN_POINT_SR, row->cp_code);
 	blk_ctl_param(&b, CONTROL_PARAM_STREAM_ID, AE9_STREAM_DIRECT);
@@ -1270,9 +1303,20 @@ int creative_ae7_direct_route(struct creative_chip *chip, const struct ae7_rate 
 	blk_ctl_param(&b, CONTROL_PARAM_CONN_POINT_SR, AE9_SR_96000);
 	blk_ctl_param(&b, CONTROL_PARAM_STREAM_ID, AE9_STREAM_DIRECT);
 	blk_ctl_param(&b, CONTROL_PARAM_STREAMS_CHANNELS, 2);
-	blk_end(&b, row->spdif ? "AE-7: Direct Mode route (stream 0x05 to the S/PDIF transmitter)" :
+	blk_end(&b, ch != 2 ? "AE-7: DSD64 route (stream 0x05, 6 channels, to the S/PDIF transmitter)" :
+		    row->spdif ? "AE-7: Direct Mode route (stream 0x05 to the S/PDIF transmitter)" :
 				 "AE-7: Direct Mode route (stream 0x05 to the DAC)");
 	return b.errs;
+}
+
+int creative_ae7_direct_route(struct creative_chip *chip, const struct ae7_rate *row)
+{
+	return ae7_route(chip, row, 2);
+}
+
+int creative_ae7_dsd_route(struct creative_chip *chip, const struct ae7_rate *row)
+{
+	return ae7_route(chip, row, 6);
 }
 
 /*
@@ -1299,9 +1343,13 @@ int creative_ae7_direct_route(struct creative_chip *chip, const struct ae7_rate 
  * The DAC is muted (the callers' creative_ae7_mute_checked()) through all
  * of it: between the pin and the DAC's input the DAC reads the wrong kind
  * of signal. Returns the verbs not answered plus the DAC commands not
- * acknowledged; ae7.path_rate = the rate only when none.
+ * acknowledged; ae7.path_rate = the rate only when none. Native DSD64
+ * (creative_ae7_dsd_clock(), the 88.2 kHz row): the same, without 48/01
+ * and 48/0b (FUN_0003c8cc writes those only with isDSD = 0: the DSD
+ * SetFormat sent 48/01 = 0x83); the cache is the same (Windows' +0x48), so
+ * a DSD start after an 88.2 kHz Direct stream sends none of it.
  */
-int creative_ae7_rate_clock(struct creative_chip *chip, const struct ae7_rate *row)
+static int ae7_rate_clock(struct creative_chip *chip, const struct ae7_rate *row, bool dsd)
 {
 	struct ae9_blk b;
 	int bad;
@@ -1343,7 +1391,9 @@ int creative_ae7_rate_clock(struct creative_chip *chip, const struct ae7_rate *r
 	}
 	blk_end(&b, row->spdif ? "AE-7: S/PDIF transmitter clock" : "AE-7: I2S clock");
 	bad = b.errs;
-	if (row->spdif) {
+	if (dsd) {
+		/* DSD: the DAC's input is the SetFormat's (0x83) */
+	} else if (row->spdif) {
 		bad += ae7_dac(chip, AE7_DAC, K2M_INPUT, K2M_IN_SPDIF);
 		bad += ae7_dac(chip, AE7_DAC, K2M_SPDIF_SRC, K2M_SPDIF_DATA2);
 	} else {
@@ -1353,6 +1403,16 @@ int creative_ae7_rate_clock(struct creative_chip *chip, const struct ae7_rate *r
 	if (!bad)
 		chip->ae7.path_rate = row->rate;
 	return bad;
+}
+
+int creative_ae7_rate_clock(struct creative_chip *chip, const struct ae7_rate *row)
+{
+	return ae7_rate_clock(chip, row, false);
+}
+
+int creative_ae7_dsd_clock(struct creative_chip *chip, const struct ae7_rate *row)
+{
+	return ae7_rate_clock(chip, row, true);
 }
 
 /*
@@ -1365,9 +1425,12 @@ int creative_ae7_rate_clock(struct creative_chip *chip, const struct ae7_rate *r
  * enabled (the AE-9's 384 kHz trap reads 0x02), the path isn't confirmed
  * (the DAC stays muted), the rate isn't cached and the next start sets it
  * up again, re-clocking the I2S first (ae7.spdif_reclock). Returns the
- * verbs not answered (plus 1 for a transmitter not enabled).
+ * verbs not answered (plus 1 for a transmitter not enabled). Native DSD64
+ * (creative_ae7_dsd_tx(), the 88.2 kHz row): the transmitter's part alone;
+ * Windows starts no stream 0x14 in DSD and sends ASI 7 after its "enter
+ * DSD routing" (creative_ae7_dsd_asi()).
  */
-int creative_ae7_direct_on(struct creative_chip *chip, const struct ae7_rate *row)
+static int ae7_stage3_end(struct creative_chip *chip, const struct ae7_rate *row, bool dsd)
 {
 	struct ae9_blk b;
 	bool tx_off = false;
@@ -1384,9 +1447,12 @@ int creative_ae7_direct_on(struct creative_chip *chip, const struct ae7_rate *ro
 			chip->ae7.tx_ctl = v & 0xffff;
 		tx_off = (v & 0xff) != row->src[3];
 	}
-	chip->ae7.s14 = ae7_blk_stream_start(&b, AE9_STREAM_DIRECT) >= 0;
-	blk_ctl_param(&b, CONTROL_PARAM_ASI, 7);
-	blk_end(&b, "AE-7: Direct Mode, stream 0x14 on");
+	if (!dsd) {
+		chip->ae7.s14 = ae7_blk_stream_start(&b, AE9_STREAM_DIRECT) >= 0;
+		blk_ctl_param(&b, CONTROL_PARAM_ASI, 7);
+	}
+	blk_end(&b, dsd ? "AE-7: DSD64, the S/PDIF transmitter's control written back" :
+		"AE-7: Direct Mode, stream 0x14 on");
 	if (tx_off) {
 		chip->ae7.path_rate = 0;
 		chip->ae7.spdif_reclock = true;
@@ -1396,6 +1462,27 @@ int creative_ae7_direct_on(struct creative_chip *chip, const struct ae7_rate *ro
 		chip->ae7.spdif_reclock = false;
 	}
 	return b.errs + tx_off;
+}
+
+int creative_ae7_direct_on(struct creative_chip *chip, const struct ae7_rate *row)
+{
+	return ae7_stage3_end(chip, row, false);
+}
+
+int creative_ae7_dsd_tx(struct creative_chip *chip, const struct ae7_rate *row)
+{
+	return ae7_stage3_end(chip, row, true);
+}
+
+/* stage 3's end in DSD (FUN_0003c4a4 after FUN_0003c71c): ASI 7; returns the verbs not answered */
+int creative_ae7_dsd_asi(struct creative_chip *chip)
+{
+	struct ae9_blk b;
+
+	blk_begin(&b, chip);
+	blk_ctl_param(&b, CONTROL_PARAM_ASI, 7);
+	blk_end(&b, "AE-7: DSD64, ASI 7 (no stream 0x14 in DSD)");
+	return b.errs;
 }
 
 /* Windows' stage 0 (FUN_0003c0f4(0)) at a Direct stream's stop: stream 0x14 stopped */
@@ -1536,6 +1623,30 @@ int creative_ae7_path_check(struct creative_chip *chip, const struct ae7_rate *r
 	}
 	blk_end(&b, "AE-7: the path read back (PLL/PMU 0x43, the I2S descriptors)");
 	return bad;
+}
+
+/*
+ * Native DSD64's path read back (ours, as above; row: the 88.2 kHz one):
+ * the DAC on its DSD input (48/01 = 0x83), 48/0a as the row wants, the
+ * DAC's data pin on the S/PDIF transmitter (PLL/PMU 0x43 = 0x06: DSD runs
+ * on the 88.2 kHz Direct path's clocks). Kept for debugfs state; returns
+ * the registers that differ or weren't read.
+ */
+int creative_ae7_dsd_check(struct creative_chip *chip, const struct ae7_rate *row)
+{
+	struct ae9_blk b;
+	u32 raw[2];
+	int n;
+
+	chip->ae7.dac01 = creative_dsp_ca0113_read_checked(chip, AE7_DAC, K2M_INPUT, raw);
+	chip->ae7.dac0a = creative_dsp_ca0113_read_checked(chip, AE7_DAC, K2M_CLOCK, raw);
+	chip->ae7.dac0b = -1;
+	n = (chip->ae7.dac01 != K2M_IN_DSD) + (chip->ae7.dac0a != row->dac0a);
+	blk_begin(&b, chip);
+	chip->ae7.pin43 = ae7_blk_pll_check(&b, AE7_PLL_DAC_PIN, AE7_PIN_SPDIF);
+	blk_end(&b, "AE-7: DSD64, the path read back (PLL/PMU 0x43)");
+	chip->ae7.i2s_clk = chip->ae7.i2s_rate = -1;
+	return n + (chip->ae7.pin43 != AE7_PIN_SPDIF);
 }
 
 /* ------------------------------------------------------------------ */

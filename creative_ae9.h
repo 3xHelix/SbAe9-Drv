@@ -61,7 +61,7 @@ static inline void ae9_writel(u32 v, volatile void __iomem *a)
 #define writel(v, a)	ae9_writel((v), (a))
 
 #define CREATIVE_AE9_DRV_NAME		"snd-hda-codec-creative-ae9"
-#define CREATIVE_AE9_DRV_VERSION	"0.14.1"
+#define CREATIVE_AE9_DRV_VERSION	"0.14.2"
 #define CREATIVE_AE9_DRV_DESC		"Creative Sound Blaster AE-9 (and AE-7, experimental) HDA controller"
 
 /* ------------------------------------------------------------------ */
@@ -142,6 +142,7 @@ enum { DEVICE_AE7_AE9 = 0x0010,	/* every AE-9 and AE-7 seen (CA0132) */
 struct creative_ae9_bar_layout {
 	unsigned int	hda_bar;
 	unsigned int	ext_bar;
+	unsigned int	hda_min_size;	/* bytes the driver may touch (probe checks) */
 	unsigned int	ext_min_size;
 };
 
@@ -394,10 +395,10 @@ struct creative_chip {
 	u8			rt_moved_n;
 	bool			rt_direct_swept;	/* Direct Mode: stale DSP -> DAC routes swept */
 	int			dsp_done;
-	int			standup_done; /* set after ae9_standup completes — disables keepalive CORB reads */
 	unsigned int		scp_busy_words;	/* DSP words not sent: no room after 2 s */
 	unsigned int		scp_full_words;	/* DSP words answered "command queue full" */
 	unsigned int		scp_unsure_words;	/* DSP words whose status couldn't be read (twice) */
+	unsigned int		scp_stray_replies;	/* DSP replies nobody waited for (scp_mutex) */
 	unsigned int		unmute_resends;	/* DSP output unmutes resent: read back still muted (or the read failed) */
 	unsigned int		unmute_stuck;	/* times it stayed muted after 10 unmutes */
 	unsigned int		rirb_late;	/* RIRB entries read again: RIRBWP was ahead of the entry in memory */
@@ -901,6 +902,8 @@ int creative_dsp_ca0113_list(struct creative_chip *chip, const u8 (*cmds)[3],
 			     size_t n, const char *what);
 int creative_dsp_ca0113_list_quiet(struct creative_chip *chip,
 				   const u8 (*cmds)[3], size_t n);
+int creative_dsp_ca0113_list_rmw07(struct creative_chip *chip, const u8 (*cmds)[3],
+				   size_t n, u8 keep07, const char *what);
 int creative_dsp_ca0113_out(struct creative_chip *chip, u8 val);
 int creative_dsp_ca0113_list_out(struct creative_chip *chip, const u8 (*cmds)[3],
 				 size_t n, const char *what);

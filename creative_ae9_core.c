@@ -353,7 +353,7 @@ static const struct {
 static const struct creative_ae9_bar_layout *ae9_board_lookup(struct pci_dev *pdev)
 {
 	static const struct creative_ae9_bar_layout ae9_layout = {
-		.hda_bar = 0, .ext_bar = 2, .ext_min_size = 0x4000,
+		.hda_bar = 0, .ext_bar = 2, .hda_min_size = 0x4000, .ext_min_size = 0x4000,
 	};
 	const char *name = "Unknown device", *why = "not a Creative CA0132 sound card";
 	bool known = false;
@@ -2709,7 +2709,10 @@ static ssize_t creative_dbg_write(struct file *f, const char __user *ubuf,
 	if (n < 2)
 		return -EINVAL;
 
-	if (off >= 0x4000)
+	/* a 32-bit access: all four bytes inside the 16 KB both BARs have
+	 * (the probe checks their sizes); off 0x3ffd-0x3fff used to reach
+	 * up to 3 bytes past the map */
+	if (off > 0x4000 - 4)
 		return -EINVAL;
 
 	if (!strcmp(op, "w2") && n == 3) {
@@ -2996,6 +2999,8 @@ static int creative_dbg_state_show(struct seq_file *m, void *v)
 		   chip->corb_timeouts, chip->scp_full_words, chip->scp_busy_words,
 		   chip->fx.fails, chip->fx.dead ? " (DSP not answering)" : "",
 		   chip->hp_tries, chip->hp_leaks);
+	/* error replies to SETs, or messages the DSP bounced (dsp.c) */
+	seq_printf(m, "DSP replies nobody waited for: %u\n", chip->scp_stray_replies);
 	seq_printf(m, "not confirmed: command-ring steps %u, stream resets %u, DSP DMA status reads %u, download clean-up verbs %u, DSP words %u, router queue reads %u\n",
 		   chip->ring_unconfirmed, chip->sd_reset_unconfirmed, chip->dsp_dma_unread,
 		   chip->fw_cleanup_failed, chip->scp_unsure_words, chip->r51_q_unread);
@@ -4404,6 +4409,11 @@ static const u8 dac_filter_values[] = {
 
 #define DAC_FILTER_SLOW_BITS		0x20	/* the one with 49/0e = 0 */
 
+/*
+ * 48/07's other bits (bit 0 the DSD mute) are the last 48/07 written,
+ * taken inside dsp.c's ca0113_mutex section: read here, before the mutex,
+ * a DSD mute or unmute sent in between was undone by this write.
+ */
 static void creative_ae9_dac_filter_apply(struct creative_chip *chip)
 {
 	u8 cmd[2][3];
@@ -4412,12 +4422,12 @@ static void creative_ae9_dac_filter_apply(struct creative_chip *chip)
 		return;
 	cmd[0][0] = 0x48;
 	cmd[0][1] = 0x07;
-	cmd[0][2] = (chip->dac48_07 & ~DAC_FILTER_MASK) |
-		    chip->dac_filter_bits;
+	cmd[0][2] = chip->dac_filter_bits;
 	cmd[1][0] = 0x49;
 	cmd[1][1] = 0x0e;
 	cmd[1][2] = chip->dac_filter_bits == DAC_FILTER_SLOW_BITS ? 0x00 : 0x01;
-	creative_dsp_ca0113_list_quiet(chip, (const u8 (*)[3])cmd, 2);
+	creative_dsp_ca0113_list_rmw07(chip, (const u8 (*)[3])cmd, 2,
+				       0xff & ~DAC_FILTER_MASK, NULL);
 }
 
 static int dac_filter_info(struct snd_kcontrol *kc, struct snd_ctl_elem_info *ui)
@@ -5600,6 +5610,16 @@ static int creative_ae9_probe(struct pci_dev *pdev,
 	layout = ae9_board_lookup(pdev);
 	if (!layout)
 		return -ENODEV;
+	/* both BARs at least the 16 KB the driver (and debugfs r0/w0/r2/w2)
+	 * may touch; every AE-9 and AE-7 seen has exactly that */
+	if (pci_resource_len(pdev, layout->hda_bar) < layout->hda_min_size ||
+	    pci_resource_len(pdev, layout->ext_bar) < layout->ext_min_size) {
+		dev_err(&pdev->dev, "BAR%u is %llu bytes, BAR%u %llu (at least %u and %u expected): leaving it alone\n",
+			layout->hda_bar, (unsigned long long)pci_resource_len(pdev, layout->hda_bar),
+			layout->ext_bar, (unsigned long long)pci_resource_len(pdev, layout->ext_bar),
+			layout->hda_min_size, layout->ext_min_size);
+		return -ENODEV;
+	}
 
 	ret = pcim_enable_device(pdev);
 	if (ret < 0) {
@@ -6197,7 +6217,6 @@ static int creative_ae9_suspend(struct device *dev)
 	creative_ext_writew(chip, 0x320, 0x0000);
 	chip->dsp_done = 0;
 	chip->hs_done = 0;
-	chip->standup_done = 0;
 	dev_info(chip->dev, "suspend: output %s, volume att 0x%02x%s\n",
 		 chip->hu_output ? "headphones" : "speakers", chip->hu_att,
 		 chip->hu_mute ? ", muted" : "");
@@ -6246,7 +6265,6 @@ static void creative_ae9_resume_work(struct work_struct *work)
 		chip->dsp_done = 0;
 		chip->hs_done = 0;
 		chip->hs_ok = false;
-		chip->standup_done = 0;
 		chip->pcm_start_sent = 0;
 		chip->cap_start_sent = 0;
 		chip->dsp_primed = false;

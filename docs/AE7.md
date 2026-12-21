@@ -42,6 +42,16 @@ so):
 - **Direct Mode** ("Direct Mode Switch" on): straight to the DAC at 44.1,
   48, 88.2, 96, 192 and 384 kHz, stereo. 176.4 kHz isn't offered (Windows
   refuses it on the AE-7 too).
+- **Native DSD64** (0.14.2, opt-in): with Direct Mode on, `hw:AE7,0`
+  takes `DSD_U32_BE`, 2 channels at "88200", as the AE-9 does
+  ([USING.md](USING.md#native-dsd64)). Turn it on with SbAe9-SBC v0.30.0's
+  switch (Settings > Device) or `ae7_dsd=1` (as well as `pcm_dsd`, on by
+  default; see [OPTIONS.md](OPTIONS.md)). Tested on one Tsi381 AE-7, on
+  the headphones (the Front jack takes the same path, not tested yet):
+  silence with "Master Playback Switch" off, both sides, "Master Playback Volume" on DSD, a clean stop, Direct Mode off
+  mid-stream, MPD with `dop "no"`. Not tested on an ASMedia AE-7 yet, so
+  it stays opt-in. The DAC unmutes only once the stream runs and the DAC
+  has locked to it. Start at a low volume.
 - **A 6-channel (5.1) stream and "Speaker Config"** (2.0, 2.1, 4.0, 4.1,
   5.1), in DSP mode: front, rear, center and subwoofer each from the
   right jack, checked by ear on a 5.1 speaker set.
@@ -118,7 +128,7 @@ the mic and What U Hear.
   at the next switch to Line-In). But in the only test with a real source
   so far, Line-In recorded near-silence (the source itself is being
   checked): use Microphone mode.
-- **The mic monitor**, **native DSD64**.
+- **The mic monitor**.
 
 ## The ASMedia bridge and the kernel's driver
 

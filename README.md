@@ -9,19 +9,15 @@ this one does, by doing what Creative's Windows driver does, step by step.
 Since v0.13.0 it also runs the **Sound Blaster AE-7**, experimental and
 opt-in.
 
-**Latest: v0.14.1** (2026-12-09) · [Changelog](CHANGELOG.md) ·
+**Latest: v0.14.2** (2026-12-21) · [Changelog](CHANGELOG.md) ·
 [Releases](https://github.com/3xHelix/SbAe9-Drv/releases) ·
-Pre-releases, tested on two AE-9s and three AE-7s; 0.14.1's own card tests
-ran on an AE-9 (Tsi381 bridge), with some AE-7 items checked on an ASMedia
-AE-7.
+Pre-releases, tested on two AE-9s and three AE-7s; 0.14.2's own card tests
+ran on an AE-9 (Tsi381 bridge) and a Tsi381 AE-7.
 
-**New in v0.14.1:** the AE-9's RCA out no longer stays muted after an output
-switch; Direct Mode switched off at 192/384 kHz stays direct until the next
-stream; a sturdier driver when the card doesn't answer; the desktop names the
-card; and on the AE-7, the optical mirror is back, with Dolby/DTS bits,
-6-channel What U Hear, Noise Reduction strength and a Line-In level. **Some of
-it hasn't run on a card yet** and is marked "untested, feedback wanted" in the
-[changelog](CHANGELOG.md): reports welcome.
+**New in v0.14.2:** native DSD64 on the AE-7 (opt-in: `ae7_dsd=1`), and
+small fixes for both cards from a desk audit. Fixes from this project are
+also in mainline Linux now: 7.5 for the kernel's own AE-5 driver, 7.4 for
+the AE-X mixer. What changed is in the [changelog](CHANGELOG.md).
 
 ## Sound Blaster AE-7 (experimental, since v0.13.0)
 
@@ -42,6 +38,9 @@ through fifteen rounds of test kits). On those cards:
 - **The mic** (44.1/48/96 kHz), **What U Hear**, jack detection, a DAC that
   unmutes only after the volume reads back, and clean reloads, reboots and
   suspend.
+- **Native DSD64** in Direct Mode (0.14.2), opt-in (SbAe9-SBC v0.30.0's
+  switch, or `ae7_dsd=1`): tested on a Tsi381 AE-7 on the headphones, with
+  MPD too (the Front jack takes the same path, not tested yet).
 
 **A huge thank-you to [s3boun3t](https://github.com/s3boun3t)**, who did the
 heavy lifting for the AE-7: his own early AE-7 work in his fork, the Windows
@@ -50,8 +49,9 @@ candidates run on it, each sent back with careful logs and reports (he
 diagnosed the DKMS bug himself, and made his own subwoofer test file to
 prove the C/Sub jack). This release is his as much as ours. 🙌
 
-Not yet: Line-In mode, mic monitor, optical out, the LED and DSD64. The
-driver leaves an AE-7 alone until you turn it on:
+Not yet: Line-In mode, mic monitor, the LED. Native DSD64 stays opt-in
+(`ae7_dsd=1`) until it's tested on an ASMedia AE-7 too. The driver leaves
+an AE-7 alone until you turn it on:
 
 ```sh
 sudo ae9-ae7-enable      # then reboot
@@ -126,9 +126,13 @@ Creative stops at DSD64 too. Those files still play, as PCM.
 - **[SbAe9-AudioMon](https://github.com/3xHelix/SbAe9-AudioMon)**: level
   meters for every AE-9 input and output, with a debug log.
 
-Driver v0.14.1 works with **SbAe9-SBC v0.26.0** and
-**SbAe9-AudioMon v0.5.1**. Older app versions still
-work on the AE-9, with fewer controls. Earlier pairings are in the
+Driver v0.14.2 works with **SbAe9-SBC v0.30.0** and
+**SbAe9-AudioMon v0.5.4**. Older app versions still
+work on the AE-9, with fewer controls. The AE-7's native DSD has a switch
+in SbAe9-SBC v0.30.0 and later (Settings > Device), or use the module
+option `ae7_dsd=1`. For native DSD on the AE-7, keep AudioMon's "Let the
+AE-7 idle" on (the default) so the player can open `hw:AE7,0`; AudioMon
+doesn't meter DSD streams. Earlier pairings are in the
 [changelog](CHANGELOG.md).
 
 ## Hardware
@@ -197,7 +201,7 @@ Download `creative-ae9-dkms_<version>-1_all.deb` from the
 [latest release](https://github.com/3xHelix/SbAe9-Drv/releases), then:
 
 ```sh
-sudo apt install ./creative-ae9-dkms_0.14.1-1_all.deb innoextract
+sudo apt install ./creative-ae9-dkms_0.14.2-1_all.deb innoextract
 ```
 
 Secure Boot: `sudo mokutil --import /var/lib/dkms/mok.pub` once, then
@@ -324,8 +328,8 @@ This driver stands on other people's work:
 - **arkhodakov**: the head unit's start-up race (PR #3) and the source
   install's early load.
 - **[mstreurman](https://github.com/mstreurman)**: testing and reports on a
-  Tsi381-bridge AE-7, and a headphone profile measured with an ear cup
-  against a microphone.
+  Tsi381-bridge AE-7 (the first native DSD64 on an AE-7), and a headphone
+  profile measured with an ear cup against a microphone.
 - **HandsomeHans**: help decoding the boot tables, and the report behind the
   source install's command-line tools.
 - **[craciunoiuc](https://github.com/craciunoiuc)**

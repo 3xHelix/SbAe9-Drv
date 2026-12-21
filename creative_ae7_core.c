@@ -462,6 +462,10 @@ static void creative_ae7_post_fw(struct creative_chip *chip)
 	chip->ae7.walked = chip->ae7.walk_want = 0;
 	chip->ae7.levels_set = false;
 	chip->ae7.dsp_ch = 0;		/* the start-up's DSP path: no stream bound yet */
+	chip->ae7.dsd_path = false;	/* and not native DSD's (the start-up wrote 30/2b = 0) */
+	chip->ae7.dsd_left = false;
+	chip->ae7.sw_dsd = false;	/* (so the next start doesn't send it again, or refuse on it) */
+	chip->ae7.mute_owed = false;	/* the start-up's DAC init muted it (ae7_dac_init()) */
 	/* the DSP's output block: from the heartbeat, after the probe's
 	 * (probe_done) or, on a resume, now's fx state; the gate waits for it */
 	chip->ae7.block_sent = false;
@@ -876,7 +880,13 @@ static int ae7_lanes_rewalk(struct creative_chip *chip)
  * the level refuses (creative_ae7_rate_row()). A 6-channel stream (level 4,
  * kit 10) is DSP mode's whatever the switch says (Direct Mode is stereo);
  * a DSP-mode stream with another count than the last since the DSP path
- * was built rebuilds it first (ae7_dsp_rebuild()).
+ * was built rebuilds it first (ae7_dsp_rebuild()). After native DSD64
+ * (creative_ae7_dsd_stop() left the path unknown: path_rate 0, not
+ * confirmed) every start sets its path up from the top; the switch
+ * chip's DSD route goes off first if DSD's stop didn't get it
+ * acknowledged (Windows' SetFormat with isDSD = 0, FUN_0003be94 ->
+ * FUN_0003e2dc(0)): refused, -EIO and nothing switched (the DAC stays
+ * muted since DSD's stop).
  */
 static int ae7_play_start(struct creative_chip *chip, const struct ae7_rate *row, u16 format)
 {
@@ -888,6 +898,15 @@ static int ae7_play_start(struct creative_chip *chip, const struct ae7_rate *row
 	int err;
 
 	creative_ae7_play_stop(chip);
+	if (chip->ae7.sw_dsd) {
+		if (ae7_dac(chip, AE7_SW, SW_DSD, 0)) {
+			chip->ae7.path_fails++;
+			dev_warn(chip->dev, "AE-7: playback refused: the switch chip's DSD route off (30/2b = 0) isn't acknowledged; nothing switched\n");
+			return -EIO;
+		}
+		chip->ae7.sw_dsd = false;
+	}
+	chip->ae7.dsd_left = false;
 	chip->ae7.stay_logged = false;
 	chip->ae7.start_direct = direct;
 	chip->ae7.lock_wait = false;
@@ -971,6 +990,209 @@ void creative_ae7_play_stop(struct creative_chip *chip)
 		creative_ae7_direct_stop(chip);
 }
 
+/* ------------------------------------------------------------------ */
+/* Native DSD64 (pcm_dsd, Direct Mode; creative_ae7_pcm.c)		  */
+/* ------------------------------------------------------------------ */
+
+/*
+ * The card's side of a native DSD64 stream's start (its prepare, once per
+ * open; the caller holds dsd_mutex). Windows plays DSD64 on the AE-7 with
+ * the AE-9's code: CtxDsd64.dll (no board check) through CtxHda's DSD
+ * stream class (FUN_0012fa08; SetState RUN -> run prep FUN_0002d694 with
+ * isDSD = 1), the board class being the AE-7's (CBoard vtable 0x114870;
+ * codec slot 0x38 FUN_0003159c = "DSD capable"). The stream is the
+ * AE-9's: 6 x 16 bit at 88.2 kHz (0x4815), taken by the CA0113's I2S
+ * wrapper in BAR2 (channels 2/3, data on GPIO 6/7), pcm.c's packing. The
+ * order, from the AE-7 board's functions (decompiled; no AE-7 DSD capture
+ * yet):
+ * - ours: the DAC muted and the mute confirmed (creative_ae7_mute_checked(),
+ *   else -EIO and nothing switched);
+ * - SetState RUN's first step (FUN_0012ff98 -> FUN_00022778, before the
+ *   SetFormat): 0x18b008 read, bit 3 cleared, written back
+ *   (creative_ae7_hold_off(), as every AE-7 start and the AE-9's DSD
+ *   start); not the PCM start's DSP output unmute (SCP 0x96/0x3a, which
+ *   Windows' DSD stream class skips);
+ * - ours: BAR2 0x100/0x104 saved and the I2S
+ *   output off until the stream runs (the AE-9's: Windows' first DSD start
+ *   after boot finds it on); optical out's converter 0x05 held unbound, as
+ *   in Direct Mode at 88.2 kHz (the S/PDIF transmitter is on this path);
+ * - SetFormat (FUN_0003be94) with isDSD: 48/01 = 0x83 (the K2M's DSD
+ *   input, FUN_000387e8(1, 0x83)), then the switch chip's 0x2b = 0x3f (board
+ *   slot 0x250, FUN_0003e2dc -> item 0xd), where the AE-9 sets GPIO pin 1;
+ * - stage 2 (FUN_0003c318): stream 0x18 stopped (FUN_00039a48(0);
+ *   creative_ae7_dsp_out_off(); ours, as a Direct start: no DSP route left
+ *   on an I2S port); stream 0x05 0x43 -> 0x91 (the S/PDIF transmitter: dst
+ *   0x91 "for DSD") with the SetFormat's 6 channels, 0x91 at 88.2 kHz;
+ *   stream 0x14 0x43 -> 0, 0 at 96 kHz, 2 channels (creative_ae7_dsd_route());
+ * - converter 0x02's format 0x4815 and the bind (FUN_000206ec,
+ *   FUN_000203a4; ae7_bind_checked(): the router chip's copy checked);
+ * - stage 3 (FUN_0003c4a4): FUN_0003c8cc(88200) when the card's clocks
+ *   aren't there yet: FUN_0003cbcc (the 44.1 kHz family clock and the
+ *   transmitter's words, k = 1), 48/0a = 0x05, no 48/01 in DSD
+ *   (creative_ae7_dsd_clock()), and the I2S wrapper's 16-bit words and rate
+ *   code 88.2 kHz (BAR2 0x100 bits 28, 31:29; Windows' slots 0x38 / 0x40,
+ *   with the clock only, ours always: the AE-9's); the transmitter's control
+ *   read and written back (+0x60, the 44.1 kHz family; creative_ae7_dsd_tx());
+ *   "enter DSD routing" (FUN_0003c71c: GPIO 6/7 to their I2S function,
+ *   channels 2/3 flushed, 0x104 = the stream's slots 0 and 2, 0x100 bits
+ *   6/7 then 14/15; creative_ae7_dsd_i2s_route()), 48/01 = 0x83 again; no
+ *   stream 0x14 start in DSD; ASI 7 (creative_ae7_dsd_asi(); the AE-9's
+ *   board sends 0x0f there);
+ * - ours: 48/01, 48/0a and the DAC's data pin read back
+ *   (creative_ae7_dsd_check()); coming from DSP mode, the fx bracket into
+ *   Direct Mode, as a Direct start's.
+ * The DAC stays muted here. Windows' stage 4 unmutes it and its slot 0xd8
+ * (FUN_0002d878 -> FUN_00035680(1)) turns the I2S output on after RUN; ours:
+ * the trigger turns the output on and kicks the heartbeat, whose gate
+ * (creative_ae7_unmute()) unmutes only while the stream runs, with the
+ * volume read back and the DAC locked to its DSD input. Returns 0, or < 0
+ * when nothing was switched.
+ */
+int creative_ae7_dsd_start(struct creative_chip *chip)
+{
+	const struct ae7_rate *row = creative_ae7_rate_row(AE7_DSD_RATE, ae9_ae7_mode);
+	unsigned int ports = 0;
+	int bad = 0, rb, got, ran;
+	char p43[12];
+
+	if (!row)
+		return -EINVAL;
+	mutex_lock(&chip->ae7.path_mutex);
+	/* a PCM start on this open (new hw_params without a release): its
+	 * stop first; on Windows a DSD stream is a stream of its own */
+	creative_ae7_play_stop(chip);
+	chip->ae7.stay_logged = false;
+	chip->ae7.start_direct = true;
+	chip->ae7.gate_fails = 0;
+	if (creative_ae7_mute_checked(chip)) {
+		chip->ae7.path_fails++;
+		mutex_unlock(&chip->ae7.path_mutex);
+		dev_warn(chip->dev, "AE-7: DSD64 refused: the DAC's mute isn't confirmed (48/07); nothing switched\n");
+		return -EIO;
+	}
+	creative_ae7_hold_off(chip);
+	chip->ae7.path_ok = false;
+	chip->ae7.path_switches++;
+	chip->ae7.dsd_path = true;
+	chip->ae7.dsd_left = false;
+	chip->ae7.lock_wait = false;
+	WRITE_ONCE(chip->dsd_running, false);
+	creative_ae7_dsd_i2s_save(chip);
+	if (!chip->ae7.spdif_hold) {
+		WRITE_ONCE(chip->ae7.spdif_hold, true);
+		creative_ae9_spdif_out_refresh(chip);
+	}
+
+	/* SetFormat, isDSD: the DAC's DSD input, the switch chip's DSD route */
+	chip->ae7.sw_dsd = true;
+	bad += ae7_dac(chip, AE7_DAC, K2M_INPUT, K2M_IN_DSD);
+	bad += ae7_dac(chip, AE7_SW, SW_DSD, AE7_SW_ON);
+
+	/* stage 2 */
+	ran = creative_ae7_dsp_out_off(chip, &bad);
+	if (ran || !chip->ae7.direct) {
+		chip->ae7.direct = true;
+		ae9_8051_wait_idle(chip, "AE-7: DSD64, after stream 0x18's stop");
+		mutex_lock(&chip->replay_mutex);
+		ports = creative_ae7_ports_off(chip, 0xc0, 0xe0);
+		mutex_unlock(&chip->replay_mutex);
+	}
+	bad += creative_ae7_dsd_route(chip, row);
+
+	/* converter 0x02: the format, the bind */
+	got = ae7_bind_checked(chip, AE7_DSD_FMT);
+	bad += got != (AE7_DSD_FMT & 0xff);
+
+	/* stage 3 */
+	bad += creative_ae7_dsd_clock(chip, row);
+	creative_ae7_dsd_i2s_words(chip);
+	chip->ae7.walked = chip->ae7.walk_want = 0;
+	bad += creative_ae7_dsd_tx(chip, row);
+	creative_ae7_dsd_i2s_route(chip, true);
+	bad += ae7_dac(chip, AE7_DAC, K2M_INPUT, K2M_IN_DSD);
+	bad += creative_ae7_dsd_asi(chip);
+
+	rb = creative_ae7_dsd_check(chip, row);
+	chip->ae7.path_ok = !bad && !rb;
+	if (!chip->ae7.path_ok)
+		chip->ae7.path_fails++;
+	WRITE_ONCE(chip->dsd_active, true);	/* the trigger reads it */
+	dev_info(chip->dev, "AE-7: DSD64: native DSD on (DSD_U32_BE 2 ch at %u Hz = 2.8224 MHz, link format 0x%04x): router chip 0x%02x, DAC 48/01 0x%02x 48/0a 0x%02x, pin 0x43 %s, %u DSP route(s) left on a DAC port switched off; %s\n",
+		 AE7_DSD_RATE, AE7_DSD_FMT, got & 0xff, chip->ae7.dac01 & 0xff,
+		 chip->ae7.dac0a & 0xff, ae7_rbw(p43, sizeof(p43), chip->ae7.pin43), ports,
+		 chip->ae7.path_ok ? "path confirmed; the DAC unmutes once the stream runs" :
+		 "path NOT confirmed: the DAC stays muted (stop and start playback to try again)");
+	/* from DSP mode: the DSP's Direct block, its effects off, as a Direct start */
+	if (!chip->fx.direct) {
+		creative_ae7_fx_direct(chip, true);
+		creative_ae7_fx_apply(chip);	/* the Direct block (the DAC still muted) */
+	}
+	mutex_unlock(&chip->ae7.path_mutex);
+	return 0;
+}
+
+/*
+ * Native DSD64's stop, the card's side (creative_ae7_dsd_exit(), under
+ * dsd_mutex; the stream stopped): Windows' DSD STOP (FUN_0012ff98: the I2S
+ * output off first, FUN_00035680(0); converter 0x02 unbound, FUN_000203a4
+ * with tag 0; board stage 0, FUN_0003c0f4(0) in DSD: "leave DSD routing"
+ * FUN_0003c62c alone, no stream 0x14 stop), then what Windows' next PCM
+ * SetFormat sends (FUN_0003be94 with isDSD = 0): the DAC's input
+ * (FUN_0003b8ac(2): 48/01 = 0x81, 48/0b = 0x12, the input the 88.2 kHz
+ * clocks DSD leaves feed; 48/01 = 0x80 for the other rates comes with the
+ * next start's clock) and the switch chip's 0x2b = 0 (FUN_0003e2dc(0)).
+ * Ours around it, as the AE-9's: the DAC muted (checked) first, BAR2's I2S
+ * wrapper back as it was before DSD (creative_ae7_dsd_i2s_route()). The
+ * path then counts as unknown (path_rate 0, not confirmed): the next start
+ * sets its own up from the top (the clocks and 48/01 with it), and until
+ * then the gate keeps the DAC muted, quietly (dsd_left). A mute that isn't
+ * confirmed is owed (ae7.mute_owed): the heartbeat sends it again, as its
+ * other DAC writes, until it is (or the next start's own mute confirms
+ * it). reachable false (the card stopped answering, suspended, its DSP not
+ * up): nothing sent, the state only (a bring-up starts from its own path,
+ * 30/2b = 0).
+ */
+void creative_ae7_dsd_stop(struct creative_chip *chip, bool reachable)
+{
+	bool muted, sw_on;
+	int bad = 0;
+
+	mutex_lock(&chip->ae7.path_mutex);
+	chip->ae7.dsd_path = false;
+	chip->ae7.dsd_left = true;
+	chip->ae7.path_ok = false;
+	chip->ae7.path_rate = 0;	/* the next start sets the clocks and 48/01 again */
+	chip->ae7.lock_wait = false;
+	if (!reachable) {
+		chip->ae7.bound = false;	/* a bring-up starts unbound (post_fw) */
+		mutex_unlock(&chip->ae7.path_mutex);
+		return;
+	}
+	muted = !creative_ae7_mute_checked(chip);
+	if (!muted)
+		chip->ae7.mute_owed = true;
+	creative_ae7_dsd_i2s_out(chip, false);
+	creative_ae7_unbind(chip);
+	chip->ae7.bound = false;
+	creative_ae7_dsd_i2s_route(chip, false);
+	bad += ae7_dac(chip, AE7_DAC, K2M_INPUT, K2M_IN_SPDIF);
+	bad += ae7_dac(chip, AE7_DAC, K2M_SPDIF_SRC, K2M_SPDIF_DATA2);
+	if (ae7_dac(chip, AE7_SW, SW_DSD, 0))
+		bad++;
+	else
+		chip->ae7.sw_dsd = false;
+	sw_on = chip->ae7.sw_dsd;
+	mutex_unlock(&chip->ae7.path_mutex);
+	if (!muted) {
+		dev_warn(chip->dev, "AE-7: DSD64 stop: the DAC's mute isn't confirmed (48/07): the heartbeat sends it again; %d other DAC/switch command(s) not acknowledged; the next start sets the path up again%s\n",
+			 bad, sw_on ? " (the switch chip's 30/2b = 0 first)" : "");
+		creative_ae7_kick(chip);
+	} else if (bad) {
+		dev_warn(chip->dev, "AE-7: DSD64 stop: %d DAC/switch command(s) not acknowledged; the DAC stays muted, the next start sets the path up again%s\n",
+			 bad, sw_on ? " (the switch chip's 30/2b = 0 first)" : "");
+	}
+}
+
 /*
  * The AE-7's heartbeat (creative_ae9_hb_work()'s op): only when something
  * is pending (no traffic when idle, as Windows). In order: an output
@@ -1011,6 +1233,22 @@ static void ae7_tick(struct creative_chip *chip)
 	/* a Master write is taken here, AE7_KICK_MS after it (the kick), for
 	 * the output picked now, not after the bracket below */
 	want_att = creative_ae7_want_att(chip, want_out, NULL, NULL);
+
+	/* native DSD64: the DAC muted (checked) as its stream stops (its
+	 * trigger kicks this; the AE-9's rule: DSD unmuted only while it
+	 * runs); the gate below opens it again after the next RUN. A mute
+	 * not confirmed (here or at DSD's stop) is owed: sent again from
+	 * here, as the other DAC writes, until it is (the mute clears
+	 * ae7.unmuted before it writes, so that flag can't tell) */
+	if (chip->ae7.dsd_path && !READ_ONCE(chip->dsd_running))
+		chip->ae7.lock_wait = false;
+	if ((chip->ae7.dsd_path && !READ_ONCE(chip->dsd_running) && chip->ae7.unmuted) ||
+	    chip->ae7.mute_owed) {
+		if (creative_ae7_mute_checked(chip)) {
+			chip->ae7.mute_owed = true;
+			bad++;
+		}
+	}
 
 	if (want_out != chip->ae7.out_sent) {
 		/* the Rear/C-Sub converters first, then the DAC */
@@ -1067,9 +1305,11 @@ static void ae7_tick(struct creative_chip *chip)
 	 * prepare switches (creative_ae7_play_start()); the gate waits for that
 	 * start. A stream at 192 or 384 kHz has no DSP path: it stays in Direct Mode
 	 * until it stops; a 6-channel stream (kit 10) has no Direct path: it
-	 * stays in DSP mode until it stops.
+	 * stays in DSP mode until it stops. Native DSD64 isn't restarted here:
+	 * Direct Mode off stops it (ae7_direct_put(): creative_ae9_dsd_abort()).
 	 */
 	if (ae9_ae7_mode >= AE7_MODE_DIRECT && chip->ae7.bound && chip->pcm_start_sent &&
+	    !chip->ae7.dsd_path &&
 	    READ_ONCE(chip->ae7.direct_want) != chip->ae7.start_direct) {
 		if (!chip->ae7.direct_want && !creative_ae7_dsp_rate(chip->pcm_start_rate, ae9_ae7_mode)) {
 			if (!chip->ae7.stay_logged)
@@ -1499,7 +1739,14 @@ static int ae7_direct_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv
 		return 0;
 	WRITE_ONCE(chip->ae7.direct_want, v);
 	dev_info(chip->dev, "AE-7: Direct Mode Switch %s (%s)\n", v ? "on" : "off",
+		 READ_ONCE(chip->dsd_active) && !v ? "the native DSD64 stream stops" :
 		 chip->ae7.bound ? "the playing stream restarts on it" : "from the next stream");
+	/* native DSD64 plays in Direct Mode only (the AE-9's rule, fx.c): its
+	 * stream stops as an xrun and DSD goes down; the player's next prepare
+	 * is refused (-EBUSY). The switch is set first: a prepare checks it
+	 * under dsd_mutex, which the abort takes */
+	if (!v)
+		creative_ae9_dsd_abort(chip, "Direct Mode off");
 	creative_ae7_kick(chip);
 	return 1;
 }
@@ -1946,9 +2193,11 @@ static void creative_ae7_state_show(struct seq_file *m, struct creative_chip *ch
 		   filt[chip->ae7.filter % AE7_FILTERS], chip->ae7.filter_sent, chip->hu_att,
 		   chip->hu_mute ? " muted" : "", chip->ae7.att_sent, chip->hu_att_out[0],
 		   chip->hu_att_out[1], chip->ae7.att_new ? "; a Master write pending" : "",
+		   chip->ae7.mute_owed ? "mute NOT confirmed (the heartbeat sends it again)" :
 		   chip->ae7.unmuted ? "unmuted" : "MUTED", chip->ae7.gate_blocks,
 		   chip->ae7.amp_hold ? ", headphone amp HELD OFF" : "", chip->ae7.selects);
 	seq_printf(m, "AE-7 path: %s, clocks at %u Hz, ASI class 0x%02x, %s; Direct Mode Switch %s; playback %u ch (DSP path's last %u ch); stream 0x05 slots %u of %u, stream 0x14 %s; DAC 48/01 %s 48/0a %s 48/0b %s 48/40 %s (last read-backs); switches %u, failed %u\n",
+		   chip->ae7.dsd_path ? "native DSD64 (Direct Mode)" :
 		   chip->ae7.direct ? "Direct Mode" : "DSP mode", chip->ae7.path_rate,
 		   chip->ae7.asi_class, chip->ae7.path_ok ? "confirmed" : "NOT confirmed",
 		   ae9_ae7_mode < AE7_MODE_DIRECT ? "n/a (a test level)" :
@@ -2013,6 +2262,7 @@ static const struct ae9_board_ops ae7_ops = {
 	.rirb_irq	= creative_ae7_rirb_irq,
 	.cancel_works	= creative_ae7_cancel_works,
 	.spdif_source	= creative_ae7_spdif_source,
+	.dsd_exit	= creative_ae7_dsd_exit,
 };
 
 /* the AE-9: no ops, every capability (the code as in a release build) */
@@ -2031,8 +2281,11 @@ const struct ae9_board ae9_board_ae9 = {
  * Phase 2 (Direct Mode, its rates) is in, at level 4 and without
  *	AE9_CAP_DIRECT (that cap turns on the AE-9's fx.direct readers): the
  *	AE-7's own path state is ae7.direct, debugfs state's "AE-7 path" line.
- * TODO(ae7 P4): DSD64, AE9_CAP_DSD: the AE-9's I2S-wrapper path with 48/01 =
- *	0x83 and 30/2b = 0x3f in place of GPIO pin 1 (report 4.9 DSD, P8).
+ * Native DSD64 (AE9_CAP_DSD, Direct Mode, pcm_dsd): the AE-9's I2S-wrapper
+ *	path with 48/01 = 0x83 and 30/2b = 0x3f in place of GPIO pin 1 (report
+ *	4.9 DSD, P8; creative_ae7_dsd_start(), creative_ae7_pcm.c). Decompile
+ *	only: no AE-7 DSD capture yet, card-test it at a low level first;
+ *	until then opt-in (ae7_dsd=1, creative_ae7_pcm.c, besides pcm_dsd).
  * Line-In on the combo jack ("Multipurpose Input Select", W5/W6): 30/28 =
  *	0x3f, pin 0x11 -> ADC 0x08 (creative_ae7_input(), the recording's
  *	converter by mode: creative_ae7_pcm.c). Its level isn't a control yet
@@ -2067,8 +2320,9 @@ const struct ae9_board ae9_board_ae9 = {
  * 11); "Multipurpose Input Select" and "Line-In Capture Volume" (Line-In
  * on ADC 0x08, W6; level 4's controls, creative_ae7_controls_add()); kit
  * 12: the speaker setup (AE9_CAP_SPK_SETUP) and optical out
- * (AE9_CAP_OPTICAL, PCM device 4). Not yet: DSD64, the encoder, the mic
- * monitor; their caps stay off (docs/dev/AE7.md lists what each needs).
+ * (AE9_CAP_OPTICAL, PCM device 4); native DSD64 in Direct Mode
+ * (AE9_CAP_DSD, pcm_dsd with ae7_dsd). Not yet: the encoder, the mic monitor; their
+ * caps stay off (docs/dev/AE7.md lists what each needs).
  * AE7_BOARD_CAPS (creative_ae9_board.h): tools/tablesc's glue uses the same.
  */
 const struct ae9_board ae9_board_ae7 = {

@@ -18,7 +18,7 @@
 %endif
 
 Name:           creative-ae9-dkms
-Version:        0.14.1
+Version:        0.14.2
 Release:        1
 Summary:        Creative Sound Blaster AE-9 driver (DKMS)
 License:        GPL-2.0-or-later
@@ -152,6 +152,11 @@ udevadm control --reload >/dev/null 2>&1 || :
 /usr/share/creative-ae9/
 
 %changelog
+* Mon Dec 21 2026 3xHelix <86426476+3xHelix@users.noreply.github.com> - 0.14.2-1
+- Driver 0.14.2: AE-7 native DSD64 in Direct Mode, opt-in (ae7_dsd=1);
+  command-ring memory-error interrupt off; DAC filter and DSD mute under one
+  lock; recordings refused during shutdown; small fixes (see CHANGELOG)
+
 * Wed Dec 09 2026 3xHelix <86426476+3xHelix@users.noreply.github.com> - 0.14.1-1
 - Driver 0.14.1: AE-9 RCA out no longer stays muted after an output switch;
   Direct Mode off at 192/384 kHz stays direct until the next stream; sturdier

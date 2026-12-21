@@ -1305,6 +1305,11 @@ static void fx_notify_others(struct creative_chip *chip, struct snd_kcontrol *se
 				       &chip->fx.kc[i]->id);
 }
 
+/*
+ * An item past an enumerated control's list is refused (-EINVAL), as every
+ * other enumerated put in the driver does; it used to read as "no change"
+ * (0). Integers are clamped, switches taken as on/off.
+ */
 static int fx_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
 {
 	struct creative_chip *chip = snd_kcontrol_chip(kc);
@@ -1422,7 +1427,9 @@ static int fx_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
 			fx_live_one(chip, fx_req_lvl[i], fx_f32(v, 100));
 		return 1;
 	case K_SVMODE:
-		if (e >= ARRAY_SIZE(sv_mode_names) || e == fx->sv_mode)
+		if (e >= ARRAY_SIZE(sv_mode_names))
+			return -EINVAL;
+		if (e == fx->sv_mode)
 			return 0;
 		fx->sv_mode = e;
 		if (fx_live(chip) && fx->on[FX_SMARTVOL])
@@ -1451,7 +1458,7 @@ static int fx_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
 		return 1;
 	case K_PRESET:
 		if (e >= ARRAY_SIZE(eq_preset_names))
-			return 0;
+			return -EINVAL;
 		fx->eq_preset = e;
 		lower = eq_presets[e][0] < fx->eq[0];
 		memcpy(fx->eq, eq_presets[e], sizeof(fx->eq));
@@ -1460,7 +1467,9 @@ static int fx_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
 		fx_notify_others(chip, kc);
 		return 1;
 	case K_SPK:
-		if (e >= spk_count() || e == fx->spk)
+		if (e >= spk_count())
+			return -EINVAL;
+		if (e == fx->spk)
 			return 0;
 		fx->spk = e;
 		if (!fx->direct && !chip->dsp_switch_pending)
@@ -1525,7 +1534,9 @@ static int fx_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
 			WRITE_ONCE(fx->spk_stale, true);
 		return 1;
 	case K_HPPROF:
-		if (e >= ARRAY_SIZE(hp_profiles) || e == fx->hp_profile)
+		if (e >= ARRAY_SIZE(hp_profiles))
+			return -EINVAL;
+		if (e == fx->hp_profile)
 			return 0;
 		fx->hp_profile = e;
 		{

@@ -56,7 +56,10 @@ card's PCIe bridge, and debugging. (Sound Blaster Command reads `pcm_rates`,
   DSD stream (the player restarts it, or gets an error in DSP mode). PCM
   playback is the same either way. 0 = off: `DSD_U32_BE` isn't offered.
   `tools/dsd/dsf2raw.py` turns a `.dsf` file into raw data for `aplay`. How
-  to use it: [USING.md](USING.md#native-dsd64).
+  to use it: [USING.md](USING.md#native-dsd64). The AE-7 (since 0.14.2)
+  offers it the same way, with its "Direct Mode Switch" on, on its
+  headphones (tested; the Front jack takes the same path, not tested yet)
+  (`hw:AE7,0`), but only with its own opt-in `ae7_dsd=1` as well (below).
 
 ### Direct Mode, SBX and headphone profiles
 
@@ -101,6 +104,15 @@ head-unit poll, volume display and knob.
   to this driver); setting the option alone doesn't hand the card over. The
   test kits' values 2 to 5 are treated as 1 in 0.13.0, with one line in the
   kernel log. The AE-9 ignores it. Since 0.13.0.
+- `ae7_dsd` (0, writable at runtime, applied at the next stream open;
+  since 0.14.2): native DSD64 on the AE-7 (`pcm_dsd` above, on the AE-7's
+  `hw:AE7,0` with "Direct Mode Switch" on). 1 = offered (with `pcm_dsd`
+  on, its default), 0 = not offered. Tested on a Tsi381 AE-7's headphones;
+  opt-in until an ASMedia AE-7 has played it too. The AE-9 ignores it
+  (`pcm_dsd` alone). SbAe9-SBC v0.30.0 and later set it from Settings >
+  Device (live, and in `/etc/modprobe.d/ae9-ae7-dsd.conf`; it turns
+  `pcm_dsd` on too if it's off). By hand:
+  `echo "options snd-hda-codec-creative-ae9 ae7_dsd=1" | sudo tee /etc/modprobe.d/ae9-ae7-dsd.conf`.
 
 ## For the card's PCIe bridge
 

@@ -22,10 +22,24 @@
 // rate, stereo (creative_ae7_play_start(), core.c). 176.4 and 352.8 kHz are
 // never offered: ALSA's constraints refuse them (an app asking "near" gets
 // 192 or 384 kHz), and hw_params checks the rate against the board's table
-// again (creative_ae7_rate_row(): -EINVAL, logged).
+// again (creative_ae7_rate_row(): -EINVAL, logged). Native DSD64 (pcm_dsd
+// and the AE-7's own opt-in ae7_dsd, below; as the AE-9's: DSD_U32_BE, 2
+// channels at 88200, Direct Mode only): the AE-9's packing, rules and
+// I2S-wrapper steps (creative_ae9_pcm.c), with the AE-7's path around them
+// (creative_ae7_dsd_start(), core.c).
 //
 
 #include "creative_ae7.h"
+
+/*
+ * Native DSD64 on the AE-7: opt-in on top of pcm_dsd (the AE-9's, on by
+ * default) until an AE-7 has played it on a card (built from the
+ * decompile: the K2M's DSD pins behind the switch chip's 0x2b, and whether
+ * its volume acts on DSD, are unseen). Read at stream open, as pcm_dsd.
+ */
+static bool ae7_dsd;
+module_param(ae7_dsd, bool, 0644);
+MODULE_PARM_DESC(ae7_dsd, "Sound Blaster AE-7, untested: native DSD64 on its playback device 0 in Direct Mode (DSD_U32_BE, 2 ch, rate 88200; needs pcm_dsd on too); 0 = off (default), 1 = on. Read at stream open. The AE-9 ignores it (pcm_dsd alone)");
 
 /*
  * The rates an open offers: DSP mode's (creative_ae7_dsp_rate(): 44.1-96
@@ -106,14 +120,26 @@ static int ae7_pcm_fence(struct creative_chip *chip, const char *why)
 	return -EIO;
 }
 
+static const struct snd_pcm_ops creative_ae7_pcm_ops, creative_ae7_pcm_dsd_ops;
+
+/*
+ * The open: the rates and channels of the path the switch picks (above).
+ * Native DSD64 (pcm_dsd and ae7_dsd, read here; the AE-9's rule: Direct
+ * Mode, level 4, the board's AE9_CAP_DSD): DSD_U32_BE too, with the AE-9's
+ * DSD rules and the ops with its copy and silence ops (DSD read/write
+ * only; mmap stays offered for PCM).
+ */
 static int creative_ae7_pcm_open(struct snd_pcm_substream *substream)
 {
 	struct snd_pcm_runtime *runtime = substream->runtime;
 	struct creative_chip *chip = snd_pcm_substream_chip(substream);
+	bool dsd = pcm_dsd && ae7_dsd && ae9_has(chip, AE9_CAP_DSD) &&
+		   ae9_ae7_mode >= AE7_MODE_DIRECT && READ_ONCE(chip->ae7.direct_want);
 	int err = ae7_pcm_ready(chip);
 
 	if (err < 0)
 		return err;
+	substream->ops = dsd ? &creative_ae7_pcm_dsd_ops : &creative_ae7_pcm_ops;
 	runtime->hw.info = SNDRV_PCM_INFO_MMAP | SNDRV_PCM_INFO_MMAP_VALID |
 			   SNDRV_PCM_INFO_INTERLEAVED;
 	runtime->hw.formats = SNDRV_PCM_FMTBIT_S32_LE;
@@ -146,6 +172,17 @@ static int creative_ae7_pcm_open(struct snd_pcm_substream *substream)
 		return err;
 	chip->pcm_bits = 24;
 	snd_pcm_hw_constraint_msbits(runtime, 0, 32, 24);
+	if (dsd) {
+		runtime->hw.formats |= SNDRV_PCM_FMTBIT_DSD_U32_BE;
+		err = ae9_dsd_rules(runtime);
+		if (!err)
+			err = snd_pcm_hw_rule_add(runtime, 0, -1, ae9_rule_dsd_msbits, NULL,
+						  SNDRV_PCM_HW_PARAM_FORMAT,
+						  SNDRV_PCM_HW_PARAM_SAMPLE_BITS, -1);
+		if (err < 0)
+			return err;
+		ae9_dbg(chip, "AE-7: DSD64: playback open offers DSD_U32_BE (pcm_dsd and ae7_dsd on, Direct Mode)\n");
+	}
 	chip->pcm_start_sent = 0;
 	chip->substream = substream;
 	chip->playback_substream = substream;
@@ -197,6 +234,9 @@ static int creative_ae7_pcm_hw_free(struct snd_pcm_substream *substream)
 
 	chip->pb_format = 0;
 	ae9_spdif_out_apply(chip);	/* optical again (the mirror is the DSP's: a failed send retried) */
+	/* native DSD64: its own stop (as the AE-9's: always through dsd_mutex,
+	 * also with DSD off: an abort in progress uses this stream's runtime) */
+	ae9_dsd_leave(chip, "stream released");
 	if (!err && !ae7_pcm_ready(chip))
 		creative_ae7_play_stop(chip);
 	chip->pcm_start_sent = 0;
@@ -210,6 +250,175 @@ static int creative_ae7_pcm_hw_free(struct snd_pcm_substream *substream)
 	}
 	snd_pcm_lib_free_pages(substream);
 	return err;
+}
+
+/* ------------------------------------------------------------------ */
+/* Native DSD64 (pcm_dsd; Direct Mode)					  */
+/* ------------------------------------------------------------------ */
+/*
+ * The AE-9's DSD64 path (creative_ae9_pcm.c: the packing into 6 x 16 bit
+ * at 88.2 kHz, the rules, the copy and silence ops, BAR2's I2S wrapper)
+ * with the AE-7's card side (creative_ae7_dsd_start() and
+ * creative_ae7_dsd_stop(), core.c: the K2M's DSD input 48/01 = 0x83 and the
+ * switch chip's 0x2b = 0x3f where the AE-9 has the ES9038's 0xc3 and GPIO
+ * pin 1; report P8). The I2S wrapper's steps, the AE-9's (CtxHdb's "HdIs"
+ * and "HdGp", the same CA0113 on both boards):
+ */
+
+/* ours (the AE-9's ae9_dsd_enter()): BAR2 0x100/0x104 saved, the I2S output off until the stream runs */
+void creative_ae7_dsd_i2s_save(struct creative_chip *chip)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&chip->lock, flags);
+	chip->dsd_bar2_100 = creative_ext_readl(chip, AE9_I2S_CTL);
+	chip->dsd_bar2_104 = creative_ext_readl(chip, AE9_I2S_MAP);
+	spin_unlock_irqrestore(&chip->lock, flags);
+	ae9_i2s_rmw(chip, AE9_I2S_CTL, AE9_I2S_CTL_OUT, 0);
+}
+
+/*
+ * stage 3's (FUN_0003c8cc -> the wrapper's slots 0x38, 0x40: CtxHdb
+ * FUN_0001506c, FUN_000150b8): 16-bit words, rate code 88.2 kHz
+ */
+void creative_ae7_dsd_i2s_words(struct creative_chip *chip)
+{
+	ae9_i2s_rmw(chip, AE9_I2S_CTL, AE9_I2S_CTL_24BIT, 0);
+	ae9_i2s_rmw(chip, AE9_I2S_CTL, AE9_I2S_CTL_RATE,
+		    FIELD_PREP(AE9_I2S_CTL_RATE, AE9_I2S_RATE_88K2));
+}
+
+/*
+ * The I2S output (BAR2 0x100 bit 8; board slot 0xd8, FUN_00035680): on right
+ * after the stream's RUN (FUN_0002d878), off before its DMA stops (Windows'
+ * DSD STOP: first). From the trigger (atomic) and the stop.
+ */
+void creative_ae7_dsd_i2s_out(struct creative_chip *chip, bool on)
+{
+	ae9_i2s_rmw(chip, AE9_I2S_CTL, on ? 0 : AE9_I2S_CTL_OUT, on ? AE9_I2S_CTL_OUT : 0);
+}
+
+/*
+ * on: "enter DSD routing"'s BAR2 part (FUN_0003c71c; its 48/01 = 0x83 is
+ * the caller's): pins 6/7 to their I2S function (CtxHdb FUN_000138c0),
+ * channels 2/3's FIFOs flushed, 0x104: channel 2 <- the stream's slots 0-1,
+ * channel 3 <- 2-3, the channels on (0x100 bits 6/7, then 14/15). Off:
+ * "leave DSD routing" (FUN_0003c62c: both FIFOs flushed, the channels off,
+ * pins 6/7 back to GPIO and low, CtxHdb FUN_000138c0, FUN_00013d10), then
+ * ours: BAR2's output bit, word size, rate and 0x104's channel 2/3 bytes
+ * as they were before DSD (the AE-9's ae9_dsd_exit()). The AE-9's order,
+ * which is these functions' on both boards.
+ */
+void creative_ae7_dsd_i2s_route(struct creative_chip *chip, bool on)
+{
+	const u32 keep = AE9_I2S_CTL_OUT | AE9_I2S_CTL_24BIT | AE9_I2S_CTL_RATE;
+	u8 tag = chip->playback_stream_tag;
+
+	if (on) {
+		ae9_i2s_rmw(chip, AE9_I2S_CTL, 0, AE9_I2S_CTL_PINFN(AE9_DSD_PIN(AE9_DSD_CH_L)));
+		ae9_i2s_rmw(chip, AE9_I2S_CTL, 0, AE9_I2S_CTL_PINFN(AE9_DSD_PIN(AE9_DSD_CH_R)));
+		ae9_i2s_flush(chip, AE9_DSD_CH_L);
+		ae9_i2s_flush(chip, AE9_DSD_CH_R);
+		ae9_i2s_map(chip, AE9_DSD_CH_L, tag, 0);
+		ae9_i2s_map(chip, AE9_DSD_CH_R, tag, 2);
+		ae9_i2s_rmw(chip, AE9_I2S_CTL, 0, AE9_I2S_CTL_CH_A(AE9_DSD_CH_L));
+		ae9_i2s_rmw(chip, AE9_I2S_CTL, 0, AE9_I2S_CTL_CH_A(AE9_DSD_CH_R));
+		ae9_i2s_rmw(chip, AE9_I2S_CTL, 0, AE9_I2S_CTL_CH_B(AE9_DSD_CH_L));
+		ae9_i2s_rmw(chip, AE9_I2S_CTL, 0, AE9_I2S_CTL_CH_B(AE9_DSD_CH_R));
+		return;
+	}
+	ae9_i2s_flush(chip, AE9_DSD_CH_L);
+	ae9_i2s_flush(chip, AE9_DSD_CH_R);
+	ae9_i2s_rmw(chip, AE9_I2S_CTL, AE9_I2S_CTL_CH_A(AE9_DSD_CH_L), 0);
+	ae9_i2s_rmw(chip, AE9_I2S_CTL, AE9_I2S_CTL_CH_A(AE9_DSD_CH_R), 0);
+	ae9_i2s_rmw(chip, AE9_I2S_CTL, AE9_I2S_CTL_CH_B(AE9_DSD_CH_L), 0);
+	ae9_i2s_rmw(chip, AE9_I2S_CTL, AE9_I2S_CTL_CH_B(AE9_DSD_CH_R), 0);
+	ae9_i2s_rmw(chip, AE9_I2S_CTL, AE9_I2S_CTL_PINFN(AE9_DSD_PIN(AE9_DSD_CH_L)), 0);
+	ae9_i2s_rmw(chip, AE9_I2S_CTL, AE9_I2S_CTL_PINFN(AE9_DSD_PIN(AE9_DSD_CH_R)), 0);
+	creative_ae9_gpio_set(chip, AE9_DSD_PIN(AE9_DSD_CH_L), false);
+	creative_ae9_gpio_set(chip, AE9_DSD_PIN(AE9_DSD_CH_R), false);
+	ae9_i2s_rmw(chip, AE9_I2S_CTL, keep, chip->dsd_bar2_100 & keep);
+	ae9_i2s_rmw(chip, AE9_I2S_MAP, 0xffff0000, chip->dsd_bar2_104 & 0xffff0000);
+}
+
+/*
+ * The trigger's part (atomic): the I2S output with the stream, and the
+ * heartbeat kicked: AE9_DSD_UNMUTE_MS after RUN its gate unmutes the DAC
+ * (creative_ae7_unmute(): the DAC locked to the DSD clock, counted from
+ * this RUN), at a stop it mutes it at once (creative_ae7_tick())
+ */
+static void ae7_dsd_run(struct creative_chip *chip, bool on)
+{
+	WRITE_ONCE(chip->dsd_running, on);
+	if (on)
+		WRITE_ONCE(chip->ae7.dsd_run_at, jiffies);
+	creative_ae7_dsd_i2s_out(chip, on);
+	if (!READ_ONCE(chip->unloading))
+		mod_delayed_work(chip->wq, &chip->hb_work,
+				 on ? msecs_to_jiffies(AE9_DSD_UNMUTE_MS) : 0);
+}
+
+/*
+ * The dsd_exit op (pcm.c's ae9_dsd_exit(), under dsd_mutex; the stream
+ * stopped): DSD off for the trigger and the prepare, then the card's side
+ * (creative_ae7_dsd_stop(), core.c), unless the card can't be reached
+ */
+void creative_ae7_dsd_exit(struct creative_chip *chip, const char *why)
+{
+	bool reachable = !creative_ae9_dead(chip) && !chip->suspended && chip->corb_buf &&
+			 chip->dsp_done;
+
+	WRITE_ONCE(chip->dsd_active, false);
+	WRITE_ONCE(chip->dsd_running, false);
+	chip->pcm_start_sent = 0;
+	chip->pcm_start_dsd = false;
+	creative_ae7_dsd_stop(chip, reachable);
+	if (!reachable) {
+		dev_info(chip->dev, "AE-7: DSD64: native DSD off (%s; card not reachable, nothing sent)\n", why);
+		return;
+	}
+	dev_info(chip->dev, "AE-7: DSD64: native DSD off (%s); BAR2 0x100=0x%08x 0x104=0x%08x\n",
+		 why, creative_ext_readl(chip, AE9_I2S_CTL), creative_ext_readl(chip, AE9_I2S_MAP));
+}
+
+/*
+ * DSD prepare, after the stream descriptor (the AE-9's ae9_dsd_prepare()
+ * without its wait for an output switch: the AE-7's switch keeps DSD
+ * playing, muted across as a PCM stream's, ae7_tick()): the buffer DSD
+ * silence, Direct Mode checked under dsd_mutex (Direct Mode off sets its
+ * switch, then aborts under it), DSD on once per open
+ */
+static int ae7_dsd_prepare(struct creative_chip *chip, struct snd_pcm_runtime *runtime)
+{
+	int err = 0;
+
+	ae9_dsd_silence(runtime->dma_area, runtime->buffer_size);
+	wmb();
+	mutex_lock(&chip->dsd_mutex);
+	if (!READ_ONCE(chip->ae7.direct_want) || READ_ONCE(chip->unloading)) {
+		mutex_unlock(&chip->dsd_mutex);
+		return -EBUSY;
+	}
+	/* on, but the start marked unsent since (a bring-up): off first, so
+	 * the start saves the state from before DSD again */
+	if (chip->dsd_active && !(chip->pcm_start_sent && chip->pcm_start_dsd))
+		ae9_dsd_exit(chip, "start again");
+	if (!chip->dsd_active) {
+		chip->pcm_start_sent = 0;
+		err = creative_ae7_dsd_start(chip);
+		if (!err) {
+			chip->pcm_start_sent = 1;
+			chip->pcm_start_dsd = true;
+			chip->pcm_start_rate = AE9_DSD_RATE;
+			chip->pcm_start_fmt = AE9_DSD_FMT;
+		}
+	}
+	mutex_unlock(&chip->dsd_mutex);
+	if (err)
+		return err;
+	chip->pb_format = 0;		/* no optical mirror of DSD (as the AE-9's) */
+	ae9_spdif_out_apply(chip);
+	return 0;
 }
 
 /*
@@ -226,7 +435,10 @@ static int creative_ae7_pcm_hw_free(struct snd_pcm_substream *substream)
  * noted here, SDnFIFOS read at the trigger's START, as the AE-9's main
  * playback, so debugfs state's "DMA FIFO" line and "readahead" show the
  * AE-7's playback too. The pointer is the AE-9's (creative_ae9_pcm_pointer():
- * LPIB).
+ * LPIB). Native DSD64: the link carries 12-byte frames (6 x 16 bit, format
+ * 0x4815), refused once Direct Mode went off since the open (-EBUSY, as the
+ * AE-9's), its start ae7_dsd_prepare(); a PCM stream after DSD on the same
+ * open takes DSD down first.
  */
 static int creative_ae7_pcm_prepare(struct snd_pcm_substream *substream)
 {
@@ -235,20 +447,30 @@ static int creative_ae7_pcm_prepare(struct snd_pcm_substream *substream)
 	unsigned int base = chip->playback_stream_base;
 	unsigned int buf_size = snd_pcm_lib_buffer_bytes(substream);
 	unsigned int period_size = snd_pcm_lib_period_bytes(substream);
-	u16 format = creative_ae9_stream_format(runtime->channels, 24, runtime->rate);
+	bool dsd = ae9_pcm_is_dsd(runtime);
+	u16 format = dsd ? AE9_DSD_FMT : creative_ae9_stream_format(runtime->channels, 24, runtime->rate);
 	dma_addr_t addr;
 	u32 ctl;
 	int i, err;
 
+	BUILD_BUG_ON(AE7_DSD_FMT != AE9_DSD_FMT || AE7_DSD_RATE != AE9_DSD_RATE);
 	err = ae7_pcm_ready(chip);
 	if (err < 0)
 		return err;
+	if (dsd && !READ_ONCE(chip->ae7.direct_want)) {
+		dev_info_ratelimited(chip->dev, "AE-7: DSD64: refused, Direct Mode is off (native DSD plays in Direct Mode only)\n");
+		return -EBUSY;
+	}
 	err = ae7_pcm_fence(chip, "AE-7 playback prepare");
 	if (err < 0)
 		return err;
 	err = creative_ae9_stream_reset(chip, base);
 	if (err)
 		return err;
+	if (dsd) {
+		buf_size = runtime->buffer_size * AE9_DSD_HW_FRAME;
+		period_size = runtime->period_size * AE9_DSD_HW_FRAME;
+	}
 
 	memset(chip->playback_bdl, 0, CREATIVE_PCM_BDL_SIZE);
 	addr = runtime->dma_addr;
@@ -272,11 +494,17 @@ static int creative_ae7_pcm_prepare(struct snd_pcm_substream *substream)
 	creative_hda_writel(chip, base + AZX_REG_SD_CBL, buf_size);
 	creative_hda_writew(chip, base + AZX_REG_SD_LVI, runtime->periods - 1);
 	creative_hda_writew(chip, base + AZX_REG_SD_FORMAT, format);
-	ae9_fifo_prepare(&chip->pb_fifo, format, frames_to_bytes(runtime, 1), runtime->rate);
+	ae9_fifo_prepare(&chip->pb_fifo, format,
+			 dsd ? AE9_DSD_HW_FRAME : frames_to_bytes(runtime, 1), runtime->rate);
 	creative_hda_writel(chip, base + AZX_REG_SD_BDLPL, lower_32_bits(chip->playback_bdl_dma));
 	creative_hda_writel(chip, base + AZX_REG_SD_BDLPU, upper_32_bits(chip->playback_bdl_dma));
 	ae9_dma_trace_prep(chip, "AE-7 playback", base, substream, chip->playback_bdl_dma);
 
+	if (dsd)
+		return ae7_dsd_prepare(chip, runtime);
+	/* native DSD64 on from this open's last stream: off before any PCM start */
+	if (chip->dsd_active)
+		ae9_dsd_leave(chip, "PCM stream");
 	if (!chip->pcm_start_sent || chip->pcm_start_fmt != format ||
 	    chip->pcm_start_rate != runtime->rate) {
 		err = creative_ae7_play_start(chip, runtime->rate, format);
@@ -291,25 +519,40 @@ static int creative_ae7_pcm_prepare(struct snd_pcm_substream *substream)
 	return 0;
 }
 
+/*
+ * The trigger: the stream's RUN. Native DSD64 (as the AE-9's): the I2S
+ * wrapper's output follows the stream (ae7_dsd_run()); a DSD stream whose
+ * DSD went off after its prepare (an abort raced it) gets -EPIPE (an
+ * xrun: the player prepares again) instead of silence.
+ */
 static int creative_ae7_pcm_trigger(struct snd_pcm_substream *substream, int cmd)
 {
 	struct creative_chip *chip = snd_pcm_substream_chip(substream);
 	unsigned int base = chip->playback_stream_base;
+	bool dsd = ae9_pcm_is_dsd(substream->runtime) && READ_ONCE(chip->dsd_active);
+
+	if ((cmd == SNDRV_PCM_TRIGGER_START || cmd == SNDRV_PCM_TRIGGER_PAUSE_RELEASE ||
+	     cmd == SNDRV_PCM_TRIGGER_RESUME) && ae9_pcm_is_dsd(substream->runtime) && !dsd)
+		return -EPIPE;
 
 	switch (cmd) {
 	case SNDRV_PCM_TRIGGER_START:
 	case SNDRV_PCM_TRIGGER_PAUSE_RELEASE:
 	case SNDRV_PCM_TRIGGER_RESUME:
-		if (creative_ae9_dead(chip) || !READ_ONCE(chip->pb_format))
+		if (creative_ae9_dead(chip) || (!READ_ONCE(chip->pb_format) && !dsd))
 			return -ENODEV;
 		if (creative_ae9_stream_start(chip, base))
 			return -ENODEV;
 		if (cmd == SNDRV_PCM_TRIGGER_START)
 			ae9_fifo_start(chip, &chip->pb_fifo, base);
+		if (dsd)
+			ae7_dsd_run(chip, true);
 		break;
 	case SNDRV_PCM_TRIGGER_STOP:
 	case SNDRV_PCM_TRIGGER_PAUSE_PUSH:
 	case SNDRV_PCM_TRIGGER_SUSPEND:
+		if (dsd)
+			ae7_dsd_run(chip, false);
 		creative_ae9_stream_stop(chip, base);
 		break;
 	default:
@@ -326,6 +569,19 @@ static const struct snd_pcm_ops creative_ae7_pcm_ops = {
 	.prepare	= creative_ae7_pcm_prepare,
 	.trigger	= creative_ae7_pcm_trigger,
 	.pointer	= creative_ae9_pcm_pointer,
+};
+
+/* the same with the AE-9's DSD copy and silence ops: streams opened with native DSD64 offered */
+static const struct snd_pcm_ops creative_ae7_pcm_dsd_ops = {
+	.open		= creative_ae7_pcm_open,
+	.close		= creative_ae7_pcm_close,
+	.hw_params	= creative_ae7_pcm_hw_params,
+	.hw_free	= creative_ae7_pcm_hw_free,
+	.prepare	= creative_ae7_pcm_prepare,
+	.trigger	= creative_ae7_pcm_trigger,
+	.pointer	= creative_ae9_pcm_pointer,
+	.copy		= creative_ae9_pcm_copy,
+	.fill_silence	= creative_ae9_pcm_fill_silence,
 };
 
 /*
@@ -610,9 +866,9 @@ static void creative_ae7_wuh_new(struct creative_chip *chip)
 /*
  * The AE-7's PCM devices (creative_ae9_pcm_init()'s, the board's pcm_init
  * op): device 0, playback and (kit 10) recording, with the AE-9's
- * "Capture Bit Depth"; device 2, What U Hear (kit 10). Optical out, DSD
- * and 5.1 on the Rear and Center / Subwoofer jacks are later phases
- * (docs/dev/AE7.md).
+ * "Capture Bit Depth", native DSD64 in Direct Mode (pcm_dsd and ae7_dsd); device 2,
+ * What U Hear (kit 10); device 4, optical out (kit 12). 5.1 on the Rear
+ * and Center / Subwoofer jacks is a later phase (docs/dev/AE7.md).
  */
 int creative_ae7_pcm_init(struct creative_chip *chip)
 {
@@ -657,12 +913,14 @@ int creative_ae7_pcm_init(struct creative_chip *chip)
 	ae9_spdif_out_apply(chip);	/* optical_mirror=1: the mirror on now */
 	creative_ae9_opt_new(chip);
 	dev_info(chip->dev, "AE-7: PCM device 0: recording from Line-in / Mic-in (Microphone: ADC 0x07, Line-In: ADC 0x08) at 44.1/48/96 kHz (16 and 88.2 kHz: test)\n");
-	dev_info(chip->dev, "AE-7: PCM device 0: playback, %s, DSP mode at %s%s\n",
+	dev_info(chip->dev, "AE-7: PCM device 0: playback, %s, DSP mode at %s%s%s\n",
 		 ae9_ae7_mode >= AE7_MODE_DIRECT ? "2 or 6 channels (6: DSP mode)" :
 		 chip->ae7.ch == 6 ? "6 channels" : "2 channels",
 		 ae9_ae7_mode >= AE7_MODE_DIRECT ? "44.1/48/88.2/96 kHz" : "48 kHz",
 		 ae9_ae7_mode >= AE7_MODE_DIRECT ?
-		 "; Direct Mode at 44.1/48/88.2/96/192/384 kHz" : "");
+		 "; Direct Mode at 44.1/48/88.2/96/192/384 kHz" : "",
+		 ae9_ae7_mode >= AE7_MODE_DIRECT && ae9_has(chip, AE9_CAP_DSD) ?
+		 "; native DSD64 in Direct Mode (untested: ae7_dsd=1 with pcm_dsd; DSD_U32_BE, 2 ch, rate 88200)" : "");
 	creative_ae7_wuh_new(chip);
 	dev_info(chip->dev, "AE-7: PCM device 4: optical out (converter 0x05, codec 1) at 44.1-96 kHz, 16/24-bit, IEC958 non-audio; mirror of the DSP's mix (ChipIO SPDIF1_SOURCE) %s\n",
 		 chip->spdif_mirror ? "on" : "off");
