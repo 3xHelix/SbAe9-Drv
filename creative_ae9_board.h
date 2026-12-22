@@ -2,8 +2,10 @@
 /* Copyright (c) 2026 3xHelix */
 /*
  * Creative Sound Blaster AE-9 driver: the board layer (since 0.13.0 in
- * every build). chip->board is the card's board: the AE-9, or the AE-7
- * (experimental, only with the option ae7=1; creative_ae7_core.c).
+ * every build). chip->board is the card's board: the AE-9, the AE-7
+ * (experimental, only with the option ae7=1; creative_ae7_core.c), or the
+ * AE-5 / AE-5 Plus (experimental, only with the option ae5=1: the AE-7's
+ * code with the AE-5's constants, board->ae5; creative_ae7_core.c).
  *
  * The AE-7's sequences are in creative_ae7_*.c, #included at the end of
  * the AE-9 file whose senders they use (seq.c, seq_run.c, pcm.c, fx.c,
@@ -30,8 +32,11 @@
 /* kit 10: AE9_CAP_SBX alone no longer brings CrystalVoice */
 #define AE9_CAP_CV		BIT(10)	/* CrystalVoice (Voice Clarity, Voice Morphing, Mic EQ), its controls */
 #define AE9_CAP_SPK_SETUP	BIT(11)	/* Bass Redirect and the speakers' levels / distances */
-#define AE9_CAP_AE9_MIC		BIT(12)	/* the AE-9's mic amp: Mic Gain's +30 dB step (mic_boost_30) */
-/* kit 11: CrystalVoice on the AE-7 without the AE-9's DSP mic monitor (0x80/0x0d, uncaptured there) */
+/* the AE-9's mic amp (the AE-5's too: pin 0x12's input amp caps 0x00270300) */
+#define AE9_CAP_AE9_MIC		BIT(12)	/* Mic Gain's +30 dB step (mic_boost_30) */
+/* kit 11: CrystalVoice on the AE-7 without the AE-9's DSP mic monitor (0x80/0x0d, uncaptured there);
+ * the AE-5's since 2026-12-20 (the same DSP image and mic ADC 0x07; creative_ae9_mic_monitor_apply()),
+ * the AE-7's since 0.15 (card-tested on the AE-5 Plus, 2026-12-20) */
 #define AE9_CAP_MIC_MON		BIT(13)	/* the mic monitor (DSP 0x80/0x0d), its controls */
 /* 0.13.0: Headphone Virtualization off on the headphones (the AE-9's speaker
  * block there); without it the switch stays on (the AE-7: Windows' headphone
@@ -53,17 +58,45 @@
  * setup and optical out (kit 12, W7: the AE-9's messages; optical on codec
  * 1), the EQ with SBX off (s3boun3t, 2026-12-02), native DSD64 in Direct
  * Mode (the AE-9's I2S-wrapper path with the AE-7's DAC and switch chip:
- * creative_ae7_dsd_start()); not the AE-9's mic monitor (AE9_CAP_MIC_MON)
- * or the rest
+ * creative_ae7_dsd_start()); the DSP's mic monitor (AE9_CAP_MIC_MON, 0.15:
+ * the AE-5's, the same DSP image and mic ADC 0x07; Windows' AE-7 start-up
+ * sends 0x80/0x0d = 0 as the AE-9's and AE-5's, W3 seq 5094 / W5 seq 4914,
+ * and Sound Blaster Command has no switch for it, W5 §3); not the rest
  */
 #define AE7_BOARD_CAPS		(AE9_CAP_SBX | AE9_CAP_INPUTS | AE9_CAP_CV | AE9_CAP_SPK_SETUP | \
-				 AE9_CAP_OPTICAL | AE9_CAP_EQ_ALONE | AE9_CAP_DSD)
+				 AE9_CAP_OPTICAL | AE9_CAP_EQ_ALONE | AE9_CAP_DSD | AE9_CAP_MIC_MON)
+/*
+ * The AE-5's (ae9_board_ae5, ae9_board_ae5_plus; the AE-5
+ * Windows capture 2026-12-16): what the AE-7's code gives it as it is on
+ * the output side (SBX and the DSP's output block, which DSP mode's gate
+ * waits for; the speaker setup; the EQ with SBX off) and recording from
+ * the rear Mic In / Line In jack (pin 0x12 -> ADC 0x07 with 30/28 = 0, the
+ * AE-7's microphone path, captured the same), What U Hear and
+ * CrystalVoice; optical out (the AE-7's device 4 and mirror on converter
+ * 0x05 -> pin 0x0c, codec 1: Windows' AE-5 start-up sets it up the same,
+ * the S/PDIF words and SPDIF1_SOURCE 0, and the in-tree driver played
+ * Dolby Digital on it, 2026-12-13). Direct Mode is the board ops' (the
+ * AE-7's six rates: 48-384 kHz on I2S, 44.1 / 88.2 kHz through the S/PDIF
+ * transmitter, all captured on Windows' AE-5). Mic Gain's +30 dB step with mic_boost_30=1,
+ * as the AE-9's (AE9_CAP_AE9_MIC: the AE-5 Plus's pin 0x12 reads the AE-9's
+ * amp caps 0x00270300, 0-30 dB; the AE-7's stop at +20). The DSP's mic
+ * monitor (AE9_CAP_MIC_MON: 0x80/0x0d, which Windows' AE-5 start-up sends
+ * = 0 as the AE-9's; ADC 0x07 is the AE-5's mic too). Not yet: native
+ * DSD64 (Windows offers none on the AE-5), the front-panel header, the
+ * LEDs (docs/dev/AE5.md)
+ */
+#define AE5_BOARD_CAPS		(AE9_CAP_SBX | AE9_CAP_INPUTS | AE9_CAP_CV | AE9_CAP_SPK_SETUP | \
+				 AE9_CAP_EQ_ALONE | AE9_CAP_OPTICAL | AE9_CAP_AE9_MIC | AE9_CAP_MIC_MON)
 
 struct creative_chip;
 struct seq_file;
 struct snd_kcontrol;
 
 #define CREATIVE_SUBSYS_AE7	0x0081
+/* the AE-5 and AE-5 Plus: PCI 1102:0012 (shared with the Recon3D, Z, ZxR),
+ * these subsystems their own (no other card has them) */
+#define CREATIVE_SUBSYS_AE5	0x0051
+#define CREATIVE_SUBSYS_AE5_PLUS	0x0191
 #define AE7_PLUGS		4	/* the AE-7's jacks that sense a plug (struct ae7_state) */
 
 /*
@@ -128,11 +161,17 @@ struct ae9_board {
 	const char *name;		/* card shortname; ALSA makes the id from its last word */
 	u32 caps;			/* AE9_CAP_* */
 	u16 bar2_id;			/* BAR2+0x4's high half (core.c ae9_bar2_alive(),
-					 * the AE-7's bringup_check): 0x7172 AE-9, 0x0081 AE-7 */
+					 * the AE-7's bringup_check): 0x7172 AE-9, 0x0081 AE-7,
+					 * 0x0191 AE-5 Plus (captured: 0x01910002), 0x0051
+					 * AE-5 (ASSUMED from its PCI subsystem, as the Plus's
+					 * matches its own; no original AE-5 seen yet: either
+					 * AE-5 ID is taken on either AE-5 board) */
 	const struct ae9_board_ops *ops;
+	bool ae5;			/* the AE-5 / AE-5 Plus: the AE-7's ops and code with
+					 * the AE-5's constants (ae9_is_ae5()) */
 };
 
-extern const struct ae9_board ae9_board_ae9, ae9_board_ae7;
+extern const struct ae9_board ae9_board_ae9, ae9_board_ae7, ae9_board_ae5, ae9_board_ae5_plus;
 /*
  * creative_ae7_core.c: the option ae7= (0 leave an AE-7 alone, the
  * default; 1 run it; 2-5, the test kits' values, run it as 1) and the
@@ -140,6 +179,9 @@ extern const struct ae9_board ae9_board_ae9, ae9_board_ae7;
  */
 extern int ae9_ae7_opt;
 extern int ae9_ae7_mode;
+/* creative_ae7_core.c: the option ae5= (0 leave an AE-5 alone, the
+ * default; 1 run it) */
+extern int ae9_ae5_opt;
 
 /*
  * The AE-7's own state (creative_ae7_*.c). The volume and output live in
@@ -158,6 +200,9 @@ struct ae7_state {
 	u8 conv_amp, conv_fine;	/* the Rear/C-Sub converters' level (0x03/0x04, the last
 				 * volume's; unmuted form) */
 	bool conv_mute;		/* that level is muted (master switch, -90 dB) */
+	s16 conv02_amp;		/* the AE-5 in DSP mode: converter 0x02's amp byte, the
+				 * last volume's (the level; creative_ae7_unmute() reads
+				 * it back); -1: that volume wasn't DSP mode's on an AE-5 */
 	bool conv_on;		/* the converters unmuted now (the gate opened them, speakers) */
 	bool unmuted;		/* the DAC unmuted after the gate (48/07 bits 1:0 clear) */
 	bool amp_hold;		/* the headphone amp held off: the DAC's mute not confirmed
@@ -171,6 +216,8 @@ struct ae7_state {
 	int pins_state;		/* pins 0x0b/0x0f/0x10 as Windows tracks them: 0 speaker set,
 				 * 1 headphone set, -1 unknown (written at the next select) */
 	int out_sent;		/* output last selected: 0 speakers, 1 headphones, -1 none */
+	bool lov_sent;		/* those headphones play on the Front jack (Line Out
+				 * Virtualization, chip->lo_virt; creative_ae7_lov_want()) */
 	int gain_sent;		/* gain whose trim the DAC holds (headphones), -1 none */
 	int filter_sent;	/* filter last written, -1 none */
 	u8 input;		/* "Multipurpose Input Select": AE7_IN_MIC, AE7_IN_LINE (W5/W6) */
@@ -205,11 +252,15 @@ struct ae7_state {
 	bool bound;		/* converter 0x02 bound to the playback stream */
 	bool s14;		/* stream 0x14 started (Windows' stage 3; its stage 0 stops it) */
 	bool stay_logged;	/* "stays in Direct Mode" said for this stream */
+	bool leaving;		/* the AE-5: Direct Mode off's first bracket (its Direct block
+				 * sends 80/04 = 1.0, Windows' AE-5) */
 	u8 asi_class;		/* ChipIO 0x725 as last written (0x81 from the start-up) */
 	u8 walked, walk_want;	/* stream 0x05's slots set at the last Direct start, of walk_want */
 	u32 path_rate;		/* the rate the card's clocks hold: 96000 (DSP path) or Direct's */
 	bool spdif_reclock;	/* the S/PDIF transmitter didn't enable: the next 44.1 kHz-family
 				 * set-up re-clocks the I2S to 48 kHz first (the AE-9's fix) */
+	bool tx_used;		/* the S/PDIF transmitter's words (0x18a020/24/28) written since
+				 * the bring-up: the AE-7 / AE-5 put the cold values back at power-down */
 	bool spdif_hold;	/* Direct Mode at 44.1/88.2 kHz: the S/PDIF transmitter feeds the
 				 * DAC, optical out's converter 0x05 stays unbound (pcm.c) */
 	/* "Optical Out Mirror Switch" (W7): ChipIO SPDIF1_SOURCE, 1 = the DSP's
@@ -285,5 +336,40 @@ struct ae7_state {
 			(chip)->board->ops->op(__VA_ARGS__);			\
 	} while (0)
 #define ae9_has(chip, cap)	(!(chip)->board || ((chip)->board->caps & (cap)) != 0)
+/* an AE-5 / AE-5 Plus (its board runs the AE-7's code with its own constants) */
+#define ae9_is_ae5(chip)	((chip)->board && (chip)->board->ae5)
+/*
+ * A block / router-wait text the AE-7's code passes on ("AE-7: volume")
+ * as two "%s%s" arguments: on an AE-5 (which runs that code) it prints
+ * "AE-5: volume"; any other text, and every other board, unchanged.
+ */
+#define AE9_LBL(chip, s)						\
+	(ae9_is_ae5(chip) && !strncmp((s), "AE-7: ", 6) ? "AE-5: " : ""),	\
+	(ae9_is_ae5(chip) && !strncmp((s), "AE-7: ", 6) ? (s) + 6 : (s))
+/*
+ * The AE-7 code's log lines, each starting with the card it runs on
+ * ("AE-7: ..." or "AE-5: ..."; ae7_short() in creative_ae7.h). Here, not
+ * there: the desk tests build some of those functions without it.
+ */
+#define AE7_LBL(chip)	(ae9_is_ae5(chip) ? "AE-5" : "AE-7")
+#define ae7_info(chip, fmt, ...) \
+	dev_info((chip)->dev, "%s: " fmt, AE7_LBL(chip), ##__VA_ARGS__)
+#define ae7_info_ratelimited(chip, fmt, ...) \
+	dev_info_ratelimited((chip)->dev, "%s: " fmt, AE7_LBL(chip), ##__VA_ARGS__)
+#define ae7_warn(chip, fmt, ...) \
+	dev_warn((chip)->dev, "%s: " fmt, AE7_LBL(chip), ##__VA_ARGS__)
+#define ae7_err(chip, fmt, ...) \
+	dev_err((chip)->dev, "%s: " fmt, AE7_LBL(chip), ##__VA_ARGS__)
+#define ae7_dbg(chip, fmt, ...) \
+	dev_dbg((chip)->dev, "%s: " fmt, AE7_LBL(chip), ##__VA_ARGS__)
+#define ae7_vdbg(chip, fmt, ...) \
+	ae9_dbg(chip, "%s: " fmt, AE7_LBL(chip), ##__VA_ARGS__)
+/*
+ * the boards with the K2M DAC, the switch chip and codec 1 alone (the
+ * AE-7 and the AE-5): fx.c's speaker setup, dsp.c's Noise Reduction
+ * strength, pcm.c's optical codec
+ */
+#define ae9_k2m_board(chip)	((chip)->board && ((chip)->board->subsys == CREATIVE_SUBSYS_AE7 || \
+						   (chip)->board->ae5))
 
 #endif /* __CREATIVE_AE9_BOARD_H */

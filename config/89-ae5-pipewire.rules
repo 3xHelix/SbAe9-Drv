@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (c) 2026 3xHelix
+# Give the Sound BlasterX AE-5 / AE-5 Plus its own PipeWire profile set
+# (stereo, 5.1, mic, What U Hear, optical out: config/creative-ae5.conf)
+# when snd-hda-codec-creative-ae9 drives it (experimental, opt-in:
+# ae9-ae5-enable). Installed for everyone next to 89-ae9-pipewire.rules and
+# 89-ae7-pipewire.rules (the same form, checked when the files change):
+# DRIVERS== keeps it off an AE-5 that the in-tree driver (snd_hda_intel +
+# ca0132) runs, whose devices differ; the PCI subsystem (0x0051 AE-5,
+# 0x0191 AE-5 Plus) keeps it off the Recon3D, Z and ZxR (the same 1102:0012).
+# ID_MODEL_FROM_DATABASE (78-sound-card.rules imports it from the hwdb)
+# names the card on the desktop as Creative names it. Only descriptions
+# change; PipeWire node names stay the same.
+SUBSYSTEM=="sound", ACTION=="change", KERNEL=="card*", ATTRS{vendor}=="0x1102", ATTRS{device}=="0x0012", ATTRS{subsystem_device}=="0x0051", DRIVERS=="snd-hda-codec-creative-ae9", ENV{ACP_PROFILE_SET}="creative-ae5.conf", ENV{ID_MODEL_FROM_DATABASE}="Sound BlasterX AE-5"
+SUBSYSTEM=="sound", ACTION=="change", KERNEL=="card*", ATTRS{vendor}=="0x1102", ATTRS{device}=="0x0012", ATTRS{subsystem_device}=="0x0191", DRIVERS=="snd-hda-codec-creative-ae9", ENV{ACP_PROFILE_SET}="creative-ae5.conf", ENV{ID_MODEL_FROM_DATABASE}="Sound BlasterX AE-5 Plus"

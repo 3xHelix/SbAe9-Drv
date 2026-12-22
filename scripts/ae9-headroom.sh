@@ -81,9 +81,9 @@ force_rate() {
 }
 
 say "table: $TABLE"
-# the AE-9 only (HW and node_info): with only an AE-7 it idles, as with no card
-[ -e /proc/asound/AE9 ] || [ ! -e /proc/asound/AE7 ] ||
-	say "this PC's card is a Sound Blaster AE-7: nothing to do (the AE-9 only)"
+# the AE-9 only (HW and node_info): with only an AE-7 or AE-5 it idles, as with no card
+[ -e /proc/asound/AE9 ] || { [ ! -e /proc/asound/AE7 ] && [ ! -e /proc/asound/AE5 ]; } ||
+	say "this PC's card is a Sound Blaster AE-7 or AE-5: nothing to do (the AE-9 only)"
 preset=""	# "node-id value" we preset for the forced rate while idle
 seen=""		# rate of the open we last checked
 tick=0

@@ -24,6 +24,10 @@ fi
 SRC=$(cd "$SRC" && pwd)
 VER=$(sed -n 's/^#define CREATIVE_AE9_DRV_VERSION[[:space:]]*"\(.*\)"/\1/p' "$SRC/creative_ae9.h")
 [ -n "$VER" ] || { echo "no version in $SRC/creative_ae9.h" >&2; exit 1; }
+# the package's version: a development build's "0.15.0-dev" as "0.15.0~dev"
+# (dpkg sorts it before the release's 0.15.0; a "-" would be a revision
+# and sort after it); DKMS keeps the module's own string
+DEBVER=${VER//-/\~}
 MOD=snd-hda-codec-creative-ae9
 PKG=creative-ae9-dkms
 R=$T/root
@@ -47,8 +51,15 @@ install -Dm644 "$SRC/config/creative-ae9.conf" "$R/usr/share/alsa-card-profile/m
 # this driver runs; the opt-in pair inactive until ae9-ae7-enable
 install -Dm644 "$SRC/config/89-ae7-pipewire.rules" "$R/usr/lib/udev/rules.d/89-ae7-pipewire.rules"
 install -Dm644 "$SRC/config/creative-ae7.conf" "$R/usr/share/alsa-card-profile/mixer/profile-sets/creative-ae7.conf"
+# the Sound BlasterX AE-5 / AE-5 Plus (experimental, 0.15): its profile set,
+# active for an AE-5 this driver runs
+install -Dm644 "$SRC/config/89-ae5-pipewire.rules" "$R/usr/lib/udev/rules.d/89-ae5-pipewire.rules"
+install -Dm644 "$SRC/config/creative-ae5.conf" "$R/usr/share/alsa-card-profile/mixer/profile-sets/creative-ae5.conf"
 install -Dm644 "$SRC/config/ae7/00-ae7-override.rules" "$R/usr/share/creative-ae9/ae7/00-ae7-override.rules"
 install -Dm644 "$SRC/config/ae7/ae7-override.conf" "$R/usr/share/creative-ae9/ae7/ae7-override.conf"
+# the AE-5's opt-in pair (experimental, 0.15), inactive until ae9-ae5-enable
+install -Dm644 "$SRC/config/ae5/00-ae5-override.rules" "$R/usr/share/creative-ae9/ae5/00-ae5-override.rules"
+install -Dm644 "$SRC/config/ae5/ae5-override.conf" "$R/usr/share/creative-ae9/ae5/ae5-override.conf"
 install -Dm644 "$SRC/config/50-ae9-safe-volume.conf" "$R/usr/share/wireplumber/wireplumber.conf.d/50-ae9-safe-volume.conf"
 # WirePlumber 0.4 (Ubuntu 24.04, Debian 12) reads Lua, not the .conf; 0.5
 # warns about a .lua: the postinst links it into main.lua.d for 0.4 only
@@ -62,6 +73,7 @@ install -Dm755 "$SRC/scripts/ae9-optical-passthrough" "$R/usr/bin/ae9-optical-pa
 install -Dm755 "$SRC/scripts/ae9-reload.sh" "$R/usr/bin/ae9-reload"
 install -Dm755 "$SRC/scripts/ae9-hp-profile" "$R/usr/bin/ae9-hp-profile"
 install -Dm755 "$SRC/scripts/ae9-ae7-enable" "$R/usr/bin/ae9-ae7-enable"
+install -Dm755 "$SRC/scripts/ae9-ae5-enable" "$R/usr/bin/ae9-ae5-enable"
 install -d "$R/usr/share/creative-ae9/examples"
 install -m 644 "$SRC"/extract_firmware.py "$SRC"/extract_overlay.py "$SRC"/extract_hpeq.py "$R/usr/share/creative-ae9/"
 for f in ae9-options.conf 60-ae9-headroom.conf 61-ae9-names.conf ae9-optical-in.conf ae9-what-u-hear.conf ae9-rear-rca-in.conf ae9-clean-mic.conf; do
@@ -74,10 +86,13 @@ install -m 644 "$SRC/CHANGELOG.md" "$R/usr/share/doc/$PKG/changelog"
 gzip -9n "$R/usr/share/doc/$PKG/changelog"
 # Debian's own changelog for the package (one entry per build)
 {
-	echo "$PKG ($VER-1) unstable; urgency=medium"
+	echo "$PKG ($DEBVER-1) unstable; urgency=medium"
 	echo
 	echo "  * Driver $VER; upstream changes in changelog.gz."
-	case $VER in 0.13.0) echo "  * Sound Blaster AE-7 support (experimental, opt-in: ae9-ae7-enable)." ;; esac
+	case $VER in
+	0.13.0) echo "  * Sound Blaster AE-7 support (experimental, opt-in: ae9-ae7-enable)." ;;
+	0.15.0) echo "  * Sound BlasterX AE-5 / AE-5 Plus support (experimental, opt-in: ae9-ae5-enable)." ;;
+	esac
 	echo
 	echo " -- 3xHelix <86426476+3xHelix@users.noreply.github.com>  $(LC_ALL=C date -R)"
 } | gzip -9n > "$R/usr/share/doc/$PKG/changelog.Debian.gz"
@@ -103,7 +118,7 @@ install -d "$R/DEBIAN"
 SIZE=$(du -sk --exclude=DEBIAN "$R" | cut -f1)
 cat > "$R/DEBIAN/control" <<EOF
 Package: $PKG
-Version: $VER-1
+Version: $DEBVER-1
 Architecture: all
 Maintainer: 3xHelix <86426476+3xHelix@users.noreply.github.com>
 Installed-Size: $SIZE
@@ -117,7 +132,8 @@ Description: Creative Sound Blaster AE-9 driver (DKMS)
  to 384 kHz, 5.1, SBX/DSP effects and EQ, speaker setup, headphone profiles,
  recording, optical in and out, What U Hear and the ACM head unit. Both card
  versions (IDT and ASMedia bridge). Sound Blaster AE-7 support
- (experimental, opt-in: ae9-ae7-enable).
+ (experimental, opt-in: ae9-ae7-enable) and Sound BlasterX AE-5 / AE-5 Plus
+ support (experimental, opt-in: ae9-ae5-enable).
  .
  DKMS builds the module for every installed kernel with headers. The DSP
  firmware is Creative's and not included: run ae9-get-firmware with
@@ -180,6 +196,10 @@ esac
 if [ "\$1" = remove ] && { [ -e /etc/modprobe.d/ae7-override.conf ] || [ -e /etc/udev/rules.d/00-ae7-override.rules ]; }; then
 	/usr/bin/ae9-ae7-enable --disable || true
 fi
+# the AE-5's opt-in pair: the in-tree driver takes the AE-5 again (nothing parked)
+if [ "\$1" = remove ] && { [ -e /etc/modprobe.d/ae5-override.conf ] || [ -e /etc/udev/rules.d/00-ae5-override.rules ]; }; then
+	/usr/bin/ae9-ae5-enable --disable || true
+fi
 exit 0
 EOF
 cat > "$R/DEBIAN/postrm" <<'EOF'
@@ -200,5 +220,5 @@ EOF
 echo "interest-noawait /usr/share/wireplumber" > "$R/DEBIAN/triggers"
 chmod 755 "$R/DEBIAN/postinst" "$R/DEBIAN/prerm" "$R/DEBIAN/postrm"
 
-dpkg-deb --root-owner-group -Zxz --build "$R" "$OUT/${PKG}_${VER}-1_all.deb" >/dev/null
-echo "$OUT/${PKG}_${VER}-1_all.deb"
+dpkg-deb --root-owner-group -Zxz --build "$R" "$OUT/${PKG}_${DEBVER}-1_all.deb" >/dev/null
+echo "$OUT/${PKG}_${DEBVER}-1_all.deb"

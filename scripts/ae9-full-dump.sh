@@ -2,10 +2,11 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (c) 2026 3xHelix
 # Everything we can read about the AE-9's state without changing anything
-# (a Sound Blaster AE-7 on this driver too: the card is found by its driver):
-# ALSA stream and controls, PipeWire, driver parameters, HDA stream
+# (a Sound Blaster AE-7 or AE-5 on this driver too: the card is found by its
+# driver): ALSA stream and controls, PipeWire, driver parameters, HDA stream
 # registers, card (BAR2) registers, codec converter state, ChipIO (router,
-# I2S clocks, DSP DMA, DBGCNTL) and the driver's recent log.
+# I2S clocks, DSP DMA, DBGCNTL), the driver's own router dump (0.15+) and
+# the driver's recent log.
 #
 #   ae9-full-dump              -> ~/ae9-dumps/ae9-dump-<time>.txt (asks for sudo)
 #   AE9_DUMP_DIR=dir ae9-full-dump   -> dir/ae9-dump-<time>.txt
@@ -168,12 +169,17 @@ fi
 DEV=""
 [ -n "$PCI" ] && DEV=$(readlink -f "/sys/bus/pci/devices/$PCI" 2>/dev/null)
 # the model, from the PCI subsystem: an ALSA id is only a name (a second
-# AE-7 is AE7_1, and a user can set any)
+# AE-7 is AE7_1, and a user can set any). The AE-5 / AE-5 Plus (0.15,
+# 1102:0012 with these subsystems only): codec 1 alone, as the AE-7: a
+# command to a codec 2 it doesn't have goes unanswered, and eight of them
+# in a row stop the driver ("card stopped answering")
 case $(cat "/sys/bus/pci/devices/$PCI/subsystem_device" 2>/dev/null) in
 0x0081) BOARD=AE-7 ;;
+0x0051|0x0191) BOARD=AE-5 ;;
 *) BOARD=AE-9 ;;
 esac
 [ -z "$SCARD" ] && [ $BOARD = AE-7 ] && ID=AE7
+[ -z "$SCARD" ] && [ $BOARD = AE-5 ] && ID=AE5
 # NODBG: with two cards, the debugfs sections would read the other one, or
 # nobody knows which: skip them. DBGWHY says it.
 NODBG=0 DBGWHY=""
@@ -211,7 +217,9 @@ sec "ALSA capture streams and optical out"
 # every recording device and the optical out (the driver's device numbers),
 # "closed" when nothing has it open
 if [ $BOARD = AE-7 ]; then
-	DEVS=("0c card Line-in / Mic-in jack" "2c What U Hear")
+	DEVS=("0c card Line-in / Mic-in jack" "2c What U Hear" "4p optical out")
+elif [ $BOARD = AE-5 ]; then
+	DEVS=("0c card Mic In / Line In jack" "2c What U Hear" "4p optical out")
 else
 	DEVS=("0c head unit mic (XLR/TRS jack + 3.5 mm mic jack)" "1c optical in" "2c What U Hear"
 	      "3c head unit rear RCA in" "4p optical out")
@@ -329,14 +337,15 @@ echo "--- SD4 position x3 (should change while playing)"
 for i in 1 2 3; do reg r0 0x104 | sed 's/^= //'; sleep 0.2; done | tr '\n' ' '; echo
 if [ $BOARD = AE-7 ]; then
 	echo "--- capture streams: SD0 (hw:$ID,0 card Line-in / Mic-in jack), SD2 (hw:$ID,2 What U Hear); SD1 and SD3 have no AE-7 device"
+elif [ $BOARD = AE-5 ]; then
+	echo "--- capture streams: SD0 (hw:$ID,0 card Mic In / Line In jack), SD2 (hw:$ID,2 What U Hear); SD1 and SD3 have no AE-5 device"
 else
 	echo "--- capture streams: SD0 (hw:$ID,0 head unit mic: XLR/TRS + 3.5 mm mic jack), SD1 (hw:$ID,1 optical in), SD2 (hw:$ID,2 What U Hear), SD3 (hw:$ID,3 head unit rear RCA in)"
 fi
 for o in 0x80 0x84 0x88 0x90 0xa0 0xa4 0xb0 0xc0 0xc4 0xd0 0xe0 0xe4 0xe8 0xf0; do printf '%-6s %s\n' "$o" "$(reg r0 "$o")"; done
-if [ $BOARD != AE-7 ]; then	# the AE-7 has no optical out on this driver
+# every board's optical out (the AE-7's since 0.14): device 4 on SD6
 echo "--- optical out stream SD6 (hw:$ID,4)"
 for o in 0x140 0x144 0x148 0x14c 0x150; do printf '%-6s %s\n' "$o" "$(reg r0 "$o")"; done
-fi
 
 sec "Card registers (BAR2, the ones the driver logs at bring-up)"
 for o in 0x4 0x1c 0x20c 0x304 0x320 0xc0c 0xc14; do printf '%-6s %s\n' "$o" "$(reg r2 "$o")"; done
@@ -393,7 +402,7 @@ for a in 0x189030 0x18902c 0x18b030 0x18b0a4 0x18b008; do
 	note=""
 	case $BOARD:$v:$a in
 	*:read\ failed:*) ;;	# no value: nothing to compare
-	AE-7:*) ;;	# the notes are the AE-9's values
+	AE-7:*|AE-5:*) ;;	# the notes are the AE-9's values
 	*:*:0x189030) [ "$v" = "=0x81" ] && note="as usual (AE-9 0x81)" || note="<-- differs from the AE-9's usual 0x81" ;;
 	*:*:0x18902c) [ "$v" = "=0xf" ] && note="as usual (AE-9 0xf)" || note="<-- differs from the AE-9's usual 0xf" ;;
 	esac
@@ -439,14 +448,26 @@ for i in $(seq 0 127); do
 done
 [ $rt_none = 0 ] || echo "$rt_none of 128 entries gave no value"
 
+# 0.15+: the driver's own read-only dump (debugfs router): every router
+# entry, the router chip's stream lists and registers, three reads per word
+# (flagged when they disagree); with no stream open also its XRAM tables.
+# It refuses on its own (one "# refused:" line with the reason) while a
+# stream starts or stops, the card comes back from a suspend, the AE-9's
+# switch to DSP mode is due, the router chip is busy, or a stream runs on
+# a DSP that refused a message; while streams run it reads paced (~1 s).
+# Rows: kind, address, value, flag, reads.
+sec "Router dump by the driver (debugfs router: router, router chip lists, XRAM)"
+if [ -r "${CMD%/cmd}/router" ]; then cat "${CMD%/cmd}/router" 2>&1
+else echo "(no router file: driver older than 0.15)"; fi
+
 fi
 
 sec "Codec converter state (GET verbs; replies in the log section below)"
 # codec 1: DACs 0x02-0x04, 0x05, mic ADC 0x07, What U Hear ADC 0x0a;
 # codec 2: optical out 0x05, head unit rear RCA in ADC 0x08, optical in 0x09
 CNODES="1:0x02 1:0x03 1:0x04 1:0x05 1:0x07 1:0x0a 2:0x05 2:0x08 2:0x09"
-# the AE-7: codec 1 only (no codec 2 on this driver), mic ADC 0x07, What U Hear 0x0a
-[ $BOARD = AE-7 ] && CNODES="1:0x02 1:0x03 1:0x04 1:0x05 1:0x07 1:0x0a"
+# the AE-7 and AE-5: codec 1 only (no codec 2 on this driver), mic ADC 0x07, What U Hear 0x0a
+[ $BOARD = AE-7 ] || [ $BOARD = AE-5 ] && CNODES="1:0x02 1:0x03 1:0x04 1:0x05 1:0x07 1:0x0a"
 # only replies after this mark are ours (an older dump's are in the log too)
 mark="ae9-full-dump: codec queries ($$, $(date +%s%N))"
 echo "<6>$mark" > /dev/kmsg 2>/dev/null

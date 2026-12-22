@@ -1,15 +1,15 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-2.0-or-later
-# Play a file's audio to the AE-9's (or AE-7's) optical output as a Dolby
-# Digital or DTS bitstream (IEC61937), straight to the hardware PCM
-# (hw:AE9,4; hw:AE7,4 on a PC with only an AE-7).
+# Play a file's audio to the AE-9's (or AE-7's, AE-5's) optical output as a
+# Dolby Digital or DTS bitstream (IEC61937), straight to the hardware PCM
+# (hw:AE9,4; hw:AE7,4 or hw:AE5,4 on a PC without an AE-9).
 # (DarkNikGr; non-audio bit and sink hand-back by 3xHelix; per-card sink,
 # card number, lock and restore fixes: ideas from s3boun3t's ZxR fork)
 #
 #   ae9-optical-passthrough FILE [hw:AE9,4]
 #
 # The device is the card's optical PCM, device 4, by id or number:
-# hw:AE9,4, hw:AE7,4, hw:2,4 or hw:CARD=AE9,DEV=4.
+# hw:AE9,4, hw:AE7,4, hw:AE5,4, hw:2,4 or hw:CARD=AE9,DEV=4.
 #
 # AC-3 and DTS are passed through; anything else (AAC, FLAC, PCM...) is
 # encoded to Dolby Digital 5.1 640 kbps / 48 kHz. Sets the S/PDIF
@@ -25,10 +25,12 @@ set -u
 prog=${0##*/}
 die() { echo "$prog: $*" >&2; exit 1; }
 
-# the AE-7 (experimental) has optical out on PCM device 4 too
+# the AE-7 and the AE-5 (experimental) have optical out on PCM device 4 too
 defdev=hw:AE9,4
 if [ ! -e /proc/asound/AE9 ] && [ -e /proc/asound/AE7 ]; then
 	defdev=hw:AE7,4
+elif [ ! -e /proc/asound/AE9 ] && [ -e /proc/asound/AE5 ]; then
+	defdev=hw:AE5,4
 fi
 if [ $# -lt 1 ] || [ $# -gt 2 ] || [ -z "$1" ]; then
 	echo "usage: $prog FILE [$defdev]" >&2
@@ -78,7 +80,7 @@ else
 fi
 pcm=hw:$cardid,4
 [ -d "/proc/asound/card$cardno/pcm4p" ] ||
-	die "card $cardid ($cardno) has no optical playback PCM (device 4: the AE-9/AE-7 on snd-hda-codec-creative-ae9 0.12+)"
+	die "card $cardid ($cardno) has no optical playback PCM (device 4: the AE-9/AE-7/AE-5 on snd-hda-codec-creative-ae9 0.12+)"
 
 missing=
 for t in ffmpeg ffprobe aplay iecset flock; do

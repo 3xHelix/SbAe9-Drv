@@ -1,8 +1,8 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (c) 2026 3xHelix
-# Reload the AE-9 driver in one go (a Sound Blaster AE-7 on it too: the
-# card is found by its driver, ALSA id AE9 or AE7): stop what holds the card
+# Reload the AE-9 driver in one go (a Sound Blaster AE-7 or AE-5 on it too:
+# the card is found by its driver, ALSA id AE9, AE7 or AE5): stop what holds the card
 # (PipeWire, WirePlumber, the AE-9 helper services, alsa-state), unload and
 # load the driver, wait for the card, start everything again. For a card that
 # "stopped answering", or to pick up new driver options. Packaged as
@@ -103,7 +103,7 @@ card_sys() {	# the sound card our driver registered (/sys/class/sound/cardN)
 	done
 	return 1
 }
-card_id() {	# its ALSA id: AE9, or AE7 for a Sound Blaster AE-7
+card_id() {	# its ALSA id: AE9, or AE7 / AE5 for a Sound Blaster AE-7 / AE-5
 	local c; c=$(card_sys) || return 1
 	cat "$c/id"
 }
@@ -214,6 +214,36 @@ The driver is loaded, but its AE-7 support is off, so it leaves the AE-7
 alone (no card). That's on purpose, not a fault: see
   ae9-ae7-enable --status
 and docs/AE7.md to turn the support on (sudo ae9-ae7-enable, then reboot).
+MSG
+	exit 1
+fi
+
+# The same for an AE-5 (experimental) handed to this driver while the
+# option ae5 isn't 1 (ae9-ae5-enable's option file gone, its udev rule
+# left): the driver leaves it alone.
+ae5_off=0
+if [ -e "$SYSMOD/parameters/ae5" ] && [ "$(cat "$SYSMOD/parameters/ae5" 2>/dev/null)" != 1 ]; then
+	n9=0; n7=0; n5=0
+	for d in /sys/bus/pci/devices/*; do
+		[ "$(cat "$d/vendor" 2>/dev/null)" = 0x1102 ] || continue
+		case $(cat "$d/device" 2>/dev/null):$(cat "$d/subsystem_device" 2>/dev/null) in
+		0x0010:0x0071) n9=$((n9 + 1)) ;;
+		0x0010:0x0081) n7=$((n7 + 1)) ;;
+		0x0012:0x0051 | 0x0012:0x0191)
+			[ "$(cat "$d/driver_override" 2>/dev/null)" = "$MOD" ] && n5=$((n5 + 1)) ;;
+		esac
+	done
+	[ $n9 = 0 ] && [ $n7 = 0 ] && [ $n5 -gt 0 ] && ae5_off=1
+fi
+if [ $ae5_off = 1 ]; then
+	restart
+	cat >&2 <<'MSG'
+The driver is loaded, but its AE-5 support is off (the option ae5 isn't
+1), so it leaves the AE-5 alone (no card). That's on purpose, not a fault:
+see
+  ae9-ae5-enable --status
+and docs/AE5.md (sudo ae9-ae5-enable turns it on, --disable gives the
+card back to the kernel's driver; reboot after either).
 MSG
 	exit 1
 fi

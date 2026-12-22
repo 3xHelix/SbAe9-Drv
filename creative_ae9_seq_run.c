@@ -85,11 +85,11 @@ static void blk_end(struct ae9_blk *b, const char *what)
 	creative_dsp_chipio_addr_invalidate();
 	mutex_unlock(&chip->replay_mutex);
 	if (b->errs || b->msg_err || !chip->dsp_done)
-		dev_info(chip->dev, "%s, %u verbs (%u errors), %u SCP msgs (%u failed)\n",
-			 what, b->verbs, b->errs, b->msgs, b->msg_err);
+		dev_info(chip->dev, "%s%s, %u verbs (%u errors), %u SCP msgs (%u failed)\n",
+			 AE9_LBL(chip, what), b->verbs, b->errs, b->msgs, b->msg_err);
 	else
-		ae9_dbg(chip, "%s, %u verbs (%u errors), %u SCP msgs (%u failed)\n",
-			what, b->verbs, b->errs, b->msgs, b->msg_err);
+		ae9_dbg(chip, "%s%s, %u verbs (%u errors), %u SCP msgs (%u failed)\n",
+			AE9_LBL(chip, what), b->verbs, b->errs, b->msgs, b->msg_err);
 }
 
 /* ------------------------------------------------------------------ */
@@ -287,6 +287,13 @@ void creative_ae9_capture_seq(struct creative_chip *chip, bool start)
 #define AE9_SRC_CTL		0x18a020	/* (rate multiple k << 6) | 2, then | 3 */
 #define AE9_SRC_CFG		0x18a024
 #define AE9_SRC_DIV		0x18a028
+/* its words after a power-on (the codec chip's reset values: the AE-9's own
+ * reads, ae9-dump 2026-11-08 17:01 and 2026-11-17 11:39; the AE-5 Plus's
+ * the same; creative_ae7.h's AE7_SRC_*_COLD), put back at power-down
+ * (pd_src_cold()) */
+#define AE9_SRC_CTL_COLD	0x02
+#define AE9_SRC_CFG_COLD	0x02100000
+#define AE9_SRC_DIV_COLD	0xdb
 
 /*
  * Per-rate playback start, as Windows does it (capture 2026-11-03,
@@ -502,10 +509,12 @@ static void pb_i2s_clocks(struct ae9_blk *b, u32 clk, u32 rate)
  * its converter table, FUN_00039868, for 176.4): enabled at the stream's
  * rate multiple, the converter clock (PLL/PMU 0x01 = 0x17, 0x40 = 0x06,
  * 0x04 = 0x80: bit 7 = the 44.1 kHz family; Windows, at both 44.1 and
- * 88.2), its configuration and divider, then running.
+ * 88.2), its configuration and divider, then running. Marks the words
+ * used (spdif_tx_used: the power-down puts the cold values back).
  */
 static void pb_src_setup(struct ae9_blk *b, const struct ae9_pcm_rate *row)
 {
+	b->chip->spdif_tx_used = true;
 	blk_chipio_write(b, AE9_SRC_CTL, row->src[0]);
 	blk_pll_pmu_write(b, 0x01, 0x17);
 	blk_pll_pmu_write(b, 0x40, 0x06);
@@ -1454,6 +1463,34 @@ static void pd_power_down(struct creative_chip *chip)
 }
 
 /*
+ * Ours, not Windows': after a session that set the S/PDIF transmitter up
+ * (pb_src_setup(): a 44.1 / 88.2 / 176.4 kHz start or DSD64), its three
+ * words back to their power-on values (one block), with the DACs muted and
+ * in reset. Windows' AE-9 never does: its 44.1 / 88.2 kHz start blocks are
+ * its only writes to them (captures 192357 seq 5524-5590 / 8782-8848 and
+ * 214731 seq 13718-14004: no write at 48 kHz or higher, in DSP mode or at
+ * its shutdown), and a power-off resets them. Read on the card after a
+ * 44.1 kHz session they stay at that rate's (ae9-dump 2026-11-17 15:24:
+ * 0x3 / 0x101204 / 0xfb), so the next driver (Windows after a warm
+ * restart) found them as we left them. The AE-7 and AE-5 restore the same
+ * words (creative_ae7_power_down(), 0.15; card-verified on the AE-5: back
+ * to cold after its run).
+ */
+static void pd_src_cold(struct creative_chip *chip)
+{
+	struct ae9_blk b;
+
+	if (!chip->spdif_tx_used)
+		return;
+	blk_begin(&b, chip);
+	blk_chipio_write(&b, AE9_SRC_CTL, AE9_SRC_CTL_COLD);
+	blk_chipio_write(&b, AE9_SRC_CFG, AE9_SRC_CFG_COLD);
+	blk_chipio_write(&b, AE9_SRC_DIV, AE9_SRC_DIV_COLD);
+	blk_end(&b, "shutdown: S/PDIF transmitter back to its cold values");
+	chip->spdif_tx_used = false;
+}
+
+/*
  * The codecs to D3 (XLR capture, 23:53:44.330-44.407): codec 2's function
  * group (d3), codec 1's mic pins 0x11/0x12 off, codec 2's S/PDIF out
  * (converter 0x05: its keep-alive off, D3), pin 0x13 off, codec 2's pins
@@ -1514,6 +1551,8 @@ static void pd_codecs_d3(struct creative_chip *chip, bool cold)
  *   the counts, Windows' blind stream 0x0c stop (the old way);
  * - the power-down (GPIO, PMU, the DACs muted and at -127.5 dB, the head
  *   unit's power off);
+ * - ours: the S/PDIF transmitter's cold words, after a session that used
+ *   it (pd_src_cold());
  * - >= 1.08 s, as Windows between the two halves;
  * - the codecs to D3 (cold: D3cold, power-off; else D3hot).
  * From creative_ae9_win_shutdown() (core.c: unload, reboot/power-off, a
@@ -1527,6 +1566,7 @@ void creative_ae9_power_down(struct creative_chip *chip, bool cold)
 	if (creative_ae9_streams_drain(chip, "shutdown") < 0)
 		pd_stream_0c_off(chip);
 	pd_power_down(chip);
+	pd_src_cold(chip);
 	msleep(1100);	/* Windows: >= 1.08 s between the two halves */
 	pd_codecs_d3(chip, cold);
 }

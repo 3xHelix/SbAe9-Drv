@@ -6,7 +6,7 @@
 %global srcname SbAe9-Drv
 
 Name:           creative-ae9
-Version:        0.14.2
+Version:        0.15.0
 Release:        1%{?dist}
 Summary:        Creative Sound Blaster AE-9 driver: boot setup, firmware helper, tools
 License:        GPL-2.0-or-later
@@ -38,6 +38,9 @@ Everything around the AE-9 kernel module except the module itself:
 - Sound Blaster AE-7 support (experimental, opt-in: ae9-ae7-enable): the
   AE-7's PipeWire profile set (only for an AE-7 this driver runs) and the
   opt-in files ae9-ae7-enable copies to /etc
+- Sound BlasterX AE-5 / AE-5 Plus support (experimental, opt-in:
+  ae9-ae5-enable): the AE-5's PipeWire profile set (only for an AE-5 this
+  driver runs) and the opt-in files ae9-ae5-enable copies to /etc
 
 The firmware itself is Creative's and not included.
 
@@ -57,8 +60,15 @@ install -D -m 644 config/creative-ae9.conf %{buildroot}%{_datadir}/alsa-card-pro
 # this driver runs; the opt-in pair inactive until ae9-ae7-enable
 install -D -m 644 config/89-ae7-pipewire.rules %{buildroot}%{_udevrulesdir}/89-ae7-pipewire.rules
 install -D -m 644 config/creative-ae7.conf %{buildroot}%{_datadir}/alsa-card-profile/mixer/profile-sets/creative-ae7.conf
+# the Sound BlasterX AE-5 / AE-5 Plus (experimental, 0.15): its profile set,
+# active for an AE-5 this driver runs
+install -D -m 644 config/89-ae5-pipewire.rules %{buildroot}%{_udevrulesdir}/89-ae5-pipewire.rules
+install -D -m 644 config/creative-ae5.conf %{buildroot}%{_datadir}/alsa-card-profile/mixer/profile-sets/creative-ae5.conf
 install -D -m 644 config/ae7/00-ae7-override.rules %{buildroot}%{_datadir}/%{name}/ae7/00-ae7-override.rules
 install -D -m 644 config/ae7/ae7-override.conf %{buildroot}%{_datadir}/%{name}/ae7/ae7-override.conf
+# the AE-5's opt-in pair (experimental, 0.15), inactive until ae9-ae5-enable
+install -D -m 644 config/ae5/00-ae5-override.rules %{buildroot}%{_datadir}/%{name}/ae5/00-ae5-override.rules
+install -D -m 644 config/ae5/ae5-override.conf %{buildroot}%{_datadir}/%{name}/ae5/ae5-override.conf
 install -D -m 644 config/50-ae9-safe-volume.conf %{buildroot}%{_datadir}/wireplumber/wireplumber.conf.d/50-ae9-safe-volume.conf
 # no 51-ae9-safe-volume.lua: Fedora's WirePlumber 0.5 reads the .conf and
 # only warns about a .lua ("Old configuration file detected")
@@ -70,6 +80,7 @@ install -D -m 755 scripts/ae9-optical-passthrough %{buildroot}%{_bindir}/ae9-opt
 install -D -m 755 scripts/ae9-reload.sh %{buildroot}%{_bindir}/ae9-reload
 install -D -m 755 scripts/ae9-hp-profile %{buildroot}%{_bindir}/ae9-hp-profile
 install -D -m 755 scripts/ae9-ae7-enable %{buildroot}%{_bindir}/ae9-ae7-enable
+install -D -m 755 scripts/ae9-ae5-enable %{buildroot}%{_bindir}/ae9-ae5-enable
 install -D -m 644 extract_firmware.py %{buildroot}%{_datadir}/%{name}/extract_firmware.py
 install -D -m 644 extract_overlay.py %{buildroot}%{_datadir}/%{name}/extract_overlay.py
 install -D -m 644 extract_hpeq.py %{buildroot}%{_datadir}/%{name}/extract_hpeq.py
@@ -95,6 +106,10 @@ fi
 if [ "$1" -eq 0 ] && { [ -e /etc/modprobe.d/ae7-override.conf ] || [ -e /etc/udev/rules.d/00-ae7-override.rules ]; }; then
 	%{_bindir}/ae9-ae7-enable --disable || :
 fi
+# the AE-5's opt-in pair: the in-tree driver takes the AE-5 again (nothing parked)
+if [ "$1" -eq 0 ] && { [ -e /etc/modprobe.d/ae5-override.conf ] || [ -e /etc/udev/rules.d/00-ae5-override.rules ]; }; then
+	%{_bindir}/ae9-ae5-enable --disable || :
+fi
 
 %postun
 udevadm control --reload >/dev/null 2>&1 || :
@@ -105,11 +120,13 @@ udevadm control --reload >/dev/null 2>&1 || :
 %{_udevrulesdir}/00-ae9-override.rules
 %{_udevrulesdir}/89-ae9-pipewire.rules
 %{_udevrulesdir}/89-ae7-pipewire.rules
+%{_udevrulesdir}/89-ae5-pipewire.rules
 %{_modprobedir}/ae9-override.conf
 %{_prefix}/lib/dracut/dracut.conf.d/ae9-omit.conf
 %{_prefix}/lib/modules-load.d/creative-ae9.conf
 %{_datadir}/alsa-card-profile/mixer/profile-sets/creative-ae9.conf
 %{_datadir}/alsa-card-profile/mixer/profile-sets/creative-ae7.conf
+%{_datadir}/alsa-card-profile/mixer/profile-sets/creative-ae5.conf
 %dir %{_datadir}/wireplumber
 %dir %{_datadir}/wireplumber/wireplumber.conf.d
 %{_datadir}/wireplumber/wireplumber.conf.d/50-ae9-safe-volume.conf
@@ -121,9 +138,16 @@ udevadm control --reload >/dev/null 2>&1 || :
 %{_bindir}/ae9-reload
 %{_bindir}/ae9-hp-profile
 %{_bindir}/ae9-ae7-enable
+%{_bindir}/ae9-ae5-enable
 %{_datadir}/%{name}/
 
 %changelog
+* Tue Dec 22 2026 3xHelix <86426476+3xHelix@users.noreply.github.com> - 0.15.0-1
+- Driver 0.15.0: Sound BlasterX AE-5 / AE-5 Plus support (experimental,
+  opt-in: ae9-ae5-enable); AE-7 Mic Monitor and Line Out Virtualization;
+  no DMA descriptor across 4 KiB; no clicks in 96/192 kHz recordings; mic
+  recordings start clean; debugfs router dump (see CHANGELOG)
+
 * Mon Dec 21 2026 3xHelix <86426476+3xHelix@users.noreply.github.com> - 0.14.2-1
 - Driver 0.14.2: AE-7 native DSD64 in Direct Mode, opt-in (ae7_dsd=1);
   command-ring memory-error interrupt off; DAC filter and DSD mute under one

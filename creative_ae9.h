@@ -61,8 +61,8 @@ static inline void ae9_writel(u32 v, volatile void __iomem *a)
 #define writel(v, a)	ae9_writel((v), (a))
 
 #define CREATIVE_AE9_DRV_NAME		"snd-hda-codec-creative-ae9"
-#define CREATIVE_AE9_DRV_VERSION	"0.14.2"
-#define CREATIVE_AE9_DRV_DESC		"Creative Sound Blaster AE-9 (and AE-7, experimental) HDA controller"
+#define CREATIVE_AE9_DRV_VERSION	"0.15.0"
+#define CREATIVE_AE9_DRV_DESC		"Creative Sound Blaster AE-9 (and AE-7 and AE-5, experimental) HDA controller"
 
 /* ------------------------------------------------------------------ */
 /* PCI BAR assignment (varies by device variant)			  */
@@ -149,6 +149,33 @@ struct creative_ae9_bar_layout {
 /* ------------------------------------------------------------------ */
 /* Main driver data structure					  */
 /* ------------------------------------------------------------------ */
+/*
+ * A capture stream's reported position (creative_ae9_pcm.c, ae9_cap_pos()):
+ * kept a few frames behind LPIB, never below the boundary of the last
+ * period interrupt, never moving back. Reset at each trigger start (the
+ * prepare before it reset the stream: LPIB 0).
+ */
+struct ae9_cap_pos {
+	u32	last;	/* frames last reported, 0 .. buffer_size - 1 */
+	u32	ioc;	/* LPIB (bytes) at the last period interrupt,
+			 * | AE9_CAP_IOC_SET until the guarded LPIB reaches
+			 * the boundary it passed (the IRQ handler sets it,
+			 * the pointer clears it); | AE9_CAP_IOC_FLOOR once
+			 * the pointer made it that boundary (frames) */
+	u32	next;	/* the boundary (frames) the next period interrupt
+			 * is for (the pointer's, under the stream lock);
+			 * AE9_CAP_NEXT_FIRST after the reset: the first
+			 * period's end */
+	u32	blank;	/* the mic only (input stream 0, ae9_cap_blank()):
+			 * frames of this start cleared so far |
+			 * AE9_CAP_BLANK_ON while some are left; 0 = done
+			 * (the trigger start sets it, the pointer clears) */
+};
+#define AE9_CAP_IOC_SET		BIT(31)
+#define AE9_CAP_IOC_FLOOR	BIT(30)
+#define AE9_CAP_NEXT_FIRST	(~0U)
+#define AE9_CAP_BLANK_ON	BIT(31)
+
 struct creative_chip {
 	struct pci_dev		*pci;
 	struct device		*dev;
@@ -240,6 +267,7 @@ struct creative_chip {
 	u16			cap_format;	/* capture stream format for the start block */
 	u8			cap_adc;	/* the converter recording now: 0 = ADC 0x07 (the
 						 * mic, always on the AE-9); the AE-7's Line-In 0x08 */
+	struct ae9_cap_pos	cap_pos;	/* its reported position (ae9_cap_pos()) */
 	/* optical (codec 2's S/PDIF converters, creative_ae9_pcm.c) */
 	bool			spdif_out;	/* "Optical Out Playback Switch" */
 	bool			spdif_mirror;	/* "Optical Out Mirror Switch" */
@@ -273,6 +301,7 @@ struct creative_chip {
 		ktime_t		sil_t0;
 		ktime_t		sil_period;
 		struct delayed_work sense_work;
+		struct ae9_cap_pos pos;	/* reported position (ae9_cap_pos()) */
 		u32		last_lpib;
 		unsigned int	irqs;		/* period interrupts (IRQ handler) */
 		unsigned int	last_irqs;
@@ -464,6 +493,11 @@ struct creative_chip {
 	u32			dac_start_key;	/* rate row + output the DAC start commands
 						 * were last sent for; 0 = unknown (any DAC
 						 * command or a resume clears it) */
+	bool			spdif_tx_used;	/* the AE-9: the S/PDIF transmitter's words
+						 * (0x18a020/24/28) written since the bring-up
+						 * (44.1 kHz family, DSD64): the cold values back
+						 * at power-down (seq_run.c; the AE-7 / AE-5:
+						 * ae7.tx_used) */
 	unsigned int		in05_ch;	/* DSP input stream 0x05 channels (DSP-mode bind), 0 = off */
 	bool			dsp_primed;
 	bool			dsp_active;	/* DSP mode routing is up */	/* a full start block ran since bring-up */

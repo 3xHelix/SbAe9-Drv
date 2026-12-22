@@ -97,6 +97,31 @@
 #define AE7_DAC2PORT		0x58
 
 /*
+ * The AE-5 and AE-5 Plus (ae9_is_ae5(); option ae5=1): the AE-7's code with
+ * these, from the AE-5 Plus's Windows capture (2026-12-16, CtxHda
+ * 6.0.105.65: its cold start is the AE-7's C2B1 with AE-5 constants, 760
+ * of 853 events the same). BAR2+0x4's high half and codec 1's subsystem
+ * ID are the card's PCI subsystem (the AE-5 Plus: 0x01910002, 0x11020191);
+ * the AE-5's (0x0051) by analogy, unseen: either AE-5 ID is taken on
+ * either AE-5 board (creative_ae5_bringup_check()). No BAR2+0x8 row: the
+ * THD block is fixed (Windows never reads BAR2+0x8 on the AE-5).
+ */
+#define AE5_CODEC_SSID(sub)	(0x11020000 | (sub))
+#define AE5_DAC2PORT_SPK	0xa4	/* the port map on the speakers (the AE-9's too) */
+#define AE5_DAC2PORT_HP		0xa1	/* and on the headphones */
+#define AE5_THD_SPK		0x40	/* 48/0d on the speakers: THD compensation off */
+#define AE5_THD_C3_HP		0x02	/* 48/19 on the headphones (the speakers 0x00) */
+#define AE5_PIN11_CFG		0x01a170ff	/* pin 0x11's default: mic in (the AE-7's 0x018170ff, line in) */
+#define SW_2D			0x2d	/* AE-5: 0x3f with 0x2b from the board power-up to the stop
+					 * (meaning open; the in-tree driver writes them too) */
+#define SW_STATUS		0xf0	/* AE-5: read once before the input select (Windows: 0) */
+/* the mic block 0x18b098 / 0x18b09c: low five bits = the INF's PcHMicGain
+ * for a microphone input (0x0c on the AE-5 / AE-5 Plus, AE-3, AE-9 PE; 0 on
+ * the AE-9 and AE-7: Windows writes these only on those cards) */
+#define AE5_MIC_GAIN_MASK	0x1f
+#define AE5_PCH_MIC_GAIN	0x0c
+
+/*
  * Phase 2: Direct Mode (level 4, ae7=1). Windows' AE-7 board
  * stages, captured on the AE-7 at all six rates (capture B at 48 kHz,
  * capture Bw at 44.1/48/88.2/96/192/384 kHz: docs/dev/AE7.md): stream 0x05
@@ -113,10 +138,27 @@
 #define AE7_PLL_DAC_PIN		0x43	/* PLL/PMU: the DAC's data pin (I2S 0xc7, S/PDIF out 0x06) */
 #define AE7_PIN_I2S		0xc7
 #define AE7_PIN_SPDIF		0x06
+/* the S/PDIF transmitter at a cold boot (the AE-5's own card, 2026-12-19;
+ * the AE-9's the same, ae9-dump 2026-11-17 11:39: the codec chip's reset
+ * values): put back at power-down after a 44.1/88.2 kHz Direct start
+ * (ae7.tx_used), the AE-5 and, since 0.15, the AE-7 */
+#define AE7_SRC_CTL_COLD	0x02
+#define AE7_SRC_CFG_COLD	0x02100000
+#define AE7_SRC_DIV_COLD	0xdb
 #define AE7_DSP_RATE		96000	/* the DSP path's I2S rate (Windows' SetDirect(0)) */
 #define AE7_I2S_CLK		0x189000	/* the I2S clock descriptors (0x189000, 0x189004) */
 #define AE7_I2S_RATE		0x189024	/* the rate descriptor */
 #define AE7_I2S_28		0x189028	/* 0x2000f at every rate */
+
+/*
+ * The AE-5's Direct Mode rates are the AE-7's six (Windows' AE-5 board,
+ * FUN_000396d4 / FUN_000395dc, the AE-7's rows; every one captured on
+ * Windows' AE-5): 48 kHz cruise A A12/A17 and cruise D, 96 kHz cruise D
+ * D08/D15, 192 / 384 kHz cruise B B06/B07 on I2S; 44.1 / 88.2 kHz through
+ * the S/PDIF transmitter into the DAC's S/PDIF input (48/01 = 0x81, 48/0b
+ * = 0x12), own card 2026-12-20 (6 starts, 16/24/32-bit). The AE-7's rows
+ * but 48/0a, which stays 0x05 at 384 kHz (ae7_row_dac0a()).
+ */
 
 struct ae7_rate {
 	unsigned int rate;
@@ -149,6 +191,18 @@ struct ae7_rate {
 #define AE7_DSD_RATE		88200
 #define AE7_DSD_FMT		0x4815
 
+/*
+ * The name the AE-7 code's log lines and debugfs give the card ("AE-7" or
+ * "AE-5"; the AE-5 runs this code): every line of it starts with the card
+ * it runs on. ae7_info() and the others (creative_ae9_board.h) put it in
+ * front of the format; a block / router-wait text ("AE-7: volume") is relabelled where it's
+ * printed (AE9_LBL(), creative_ae9_board.h). An AE-7 logs exactly as before.
+ */
+static inline const char *ae7_short(const struct creative_chip *chip)
+{
+	return ae9_is_ae5(chip) ? "AE-5" : "AE-7";
+}
+
 /* DSP floats */
 #define AE7_F_ONE		0x3f800000
 #define AE7_F_TWO		0x40000000
@@ -157,6 +211,27 @@ struct ae7_rate {
 /* volume range: 0 to -90 dB in 0.5 dB steps (Windows' board range) */
 #define AE7_ATT_MAX		180
 #define AE7_ATT_DEFAULT		0x48	/* -36 dB at load: the safe default */
+
+/*
+ * The DAC's 48/0f / 48/10 for a level (creative_ae7_want_att(): the
+ * attenuation in 0.5 dB steps, 0xff muted). The AE-7: the level itself.
+ * The AE-5 in DSP mode: 0 dB (Windows' AE-5 board SetVolume,
+ * FUN_00038d98: the DAC byte only in Direct Mode, 0 in DSP mode; cruise A:
+ * 48/0f = 48/10 = 0x00 at -6.07 and -31.93 dB), the level on converter
+ * 0x02 and DSP 0x32 instead (creative_ae7_volume()); muted: 0xff, ours
+ * (Windows keeps 0 and mutes the converter and the DSP only).
+ */
+static inline bool ae7_level_on_conv(const struct creative_chip *chip)
+{
+	return ae9_is_ae5(chip) && !chip->ae7.direct;
+}
+
+static inline u8 ae7_dac_vol(const struct creative_chip *chip, u8 level)
+{
+	if (ae7_level_on_conv(chip))
+		return level == 0xff ? 0xff : 0x00;
+	return level;
+}
 
 /*
  * The DAC's lock in Direct Mode (creative_ae7_unmute()): a wait, not a
@@ -217,6 +292,7 @@ int creative_ae7_dsd_asi(struct creative_chip *chip);
 int creative_ae7_dsd_check(struct creative_chip *chip, const struct ae7_rate *row);
 void creative_ae7_bar2_init(struct creative_chip *chip);
 int creative_ae7_select(struct creative_chip *chip, bool hp, bool runtime);
+bool creative_ae7_lov_want(struct creative_chip *chip);
 int creative_ae7_preset_held(struct creative_chip *chip, bool hp);
 u8 creative_ae7_want_att(struct creative_chip *chip, int out, unsigned int *att, bool *stale);
 int creative_ae7_volume(struct creative_chip *chip, int out);

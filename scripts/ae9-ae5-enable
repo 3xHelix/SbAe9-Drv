@@ -1,0 +1,228 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (c) 2026 3xHelix
+# ae9-ae5-enable: turn the driver's Sound BlasterX AE-5 / AE-5 Plus support
+# (experimental) on or off. Packaged as /usr/bin/ae9-ae5-enable.
+#
+#   sudo ae9-ae5-enable              on: hand the AE-5 to this driver from
+#                                    the next boot
+#   sudo ae9-ae5-enable --disable    off: from the next boot the kernel's own
+#                                    driver (snd_hda_intel + ca0132) runs the
+#                                    AE-5 again
+#   ae9-ae5-enable --status          what is installed, which AE-5s are
+#                                    there, which driver runs them
+#   --force                          with on: also with no AE-5 in the PC
+#                                    (for a card you are about to fit)
+#   -h, --help                       this text
+#
+# "On" copies two files from /usr/share/creative-ae9/ae5/ (a source install:
+# /usr/local/share/creative-ae9/ae5/, or config/ae5/ next to this script):
+#   /etc/udev/rules.d/00-ae5-override.rules  hands the AE-5 (PCI 1102:0012,
+#                                            subsystem 1102:0051 or 0191) to
+#                                            the driver
+#   /etc/modprobe.d/ae5-override.conf        ae5=1, and a fallback for when
+#                                            snd_hda_intel loads first
+# and reloads udev's rules. "Off" removes them. Either takes effect at the
+# next boot. An AE-9 or AE-7 needs neither, and nothing here changes how
+# they run. Running it again is harmless (each step checks first).
+#
+# Why the IDs and not a PCI address: the AE-5's PCI subsystems are its
+# own. The Recon3D, Z and ZxR share its PCI device (1102:0012), never these
+# subsystems, and the driver checks the card's own IDs (BAR2+0x4, codec 1's
+# subsystem) again before it runs it. Unlike the AE-7's, "off" parks
+# nothing: the in-tree driver runs the AE-5.
+set -euo pipefail
+
+# For tests only: AE5_ENABLE_ROOT=<dir> works on a fake root (<dir>/etc,
+# <dir>/sys/bus/pci/devices, ...), needs no root and runs no udevadm.
+ROOT=${AE5_ENABLE_ROOT:-}
+if [ -n "$ROOT" ]; then
+	case $ROOT in /*) ;; *) echo "AE5_ENABLE_ROOT must be an absolute path" >&2; exit 2 ;; esac
+	if [ "$ROOT" = / ] || [ ! -d "$ROOT" ]; then
+		echo "AE5_ENABLE_ROOT: not a test directory: $ROOT" >&2; exit 2
+	fi
+fi
+
+ME=ae9-ae5-enable
+MOD=snd-hda-codec-creative-ae9
+SYSMOD=$ROOT/sys/module/snd_hda_codec_creative_ae9
+RULES=/etc/udev/rules.d/00-ae5-override.rules
+CONF=/etc/modprobe.d/ae5-override.conf
+
+# the header above, from its 4th line to the first line that isn't a comment
+usage() { awk 'NR < 4 { next } /^#/ { sub(/^# ?/, ""); print; next } { exit }' "$0"; }
+
+ACTION=enable FORCE=0
+for a in "$@"; do
+	case $a in
+	--disable) ACTION=disable ;;
+	--status) ACTION=status ;;
+	--force) FORCE=1 ;;
+	-h|--help) usage; exit 0 ;;
+	*) echo "$ME: unknown option: $a (see --help)" >&2; exit 2 ;;
+	esac
+done
+
+need_root() {
+	[ -n "$ROOT" ] && return 0
+	[ "$(id -u)" = 0 ] || { echo "$ME: needs root: sudo $ME $*" >&2; exit 1; }
+}
+
+# where the packaged opt-in files are
+src_dir() {
+	local d here
+	here=$(cd "$(dirname "$0")" && pwd)
+	for d in "$ROOT/usr/share/creative-ae9/ae5" "$ROOT/usr/local/share/creative-ae9/ae5" "$here/../config/ae5"; do
+		if [ -f "$d/00-ae5-override.rules" ] && [ -f "$d/ae5-override.conf" ]; then
+			(cd "$d" && pwd)
+			return 0
+		fi
+	done
+	return 1
+}
+
+# the AE-5s in the PC, one per line: "<pci address> <AE-5|AE-5_Plus> <driver or -> <driver_override>"
+ae5_cards() {
+	local d drv ovr sub name
+	for d in "$ROOT"/sys/bus/pci/devices/*; do
+		[ -r "$d/subsystem_device" ] || continue
+		[ "$(cat "$d/vendor")" = 0x1102 ] && [ "$(cat "$d/device")" = 0x0012 ] &&
+			[ "$(cat "$d/subsystem_vendor" 2>/dev/null)" = 0x1102 ] || continue
+		sub=$(cat "$d/subsystem_device")
+		case $sub in
+		0x0051) name=AE-5 ;;
+		0x0191) name=AE-5_Plus ;;
+		*) continue ;;
+		esac
+		drv=-
+		[ -L "$d/driver" ] && drv=$(basename "$(readlink "$d/driver")")
+		ovr=$(cat "$d/driver_override" 2>/dev/null || echo "(null)")
+		[ -n "$ovr" ] || ovr="(null)"
+		echo "${d##*/} $name $drv $ovr"
+	done
+	return 0
+}
+
+# does the installed driver know ae5=? (0.14.2 and older don't)
+driver_has_ae5() {
+	local m
+	[ -e "$SYSMOD/parameters/ae5" ] && return 0
+	[ -n "$ROOT" ] && return 1
+	m=$(PATH=$PATH:/usr/sbin:/sbin modinfo -F parm "$MOD" 2>/dev/null) || return 1
+	grep -q '^ae5:' <<< "$m"
+}
+
+udev_reload() {
+	if [ -n "$ROOT" ]; then echo "(test root: udevadm control --reload skipped)"; return 0; fi
+	if ! udevadm control --reload 2>/dev/null; then
+		echo "$ME: couldn't reload udev's rules (udevadm control --reload); they apply after a reboot anyway" >&2
+	fi
+}
+
+state_of() {	# installed / not installed / differs from the packaged copy
+	local dst=$1 src=$2
+	if [ ! -e "$dst" ]; then echo "not installed"
+	elif [ -n "$src" ] && ! cmp -s "$src" "$dst"; then echo "installed (differs from $src)"
+	else echo "installed"; fi
+}
+
+status() {
+	local src cards n=0 l
+	src=$(src_dir) || src=""
+	echo "Sound BlasterX AE-5 / AE-5 Plus support (experimental):"
+	echo "  $RULES: $(state_of "$ROOT$RULES" "${src:+$src/00-ae5-override.rules}")"
+	echo "  $CONF: $(state_of "$ROOT$CONF" "${src:+$src/ae5-override.conf}")"
+	if [ -e "$ROOT$RULES" ] && [ -e "$ROOT$CONF" ]; then echo "  state: on (from the next boot, if just switched)"
+	elif [ -e "$ROOT$RULES" ] || [ -e "$ROOT$CONF" ]; then echo "  state: half installed: sudo $ME, or sudo $ME --disable"
+	else echo "  state: off (the in-tree driver runs the AE-5)"; fi
+	driver_has_ae5 || echo "  driver: the installed one has no AE-5 support (no ae5= option)"
+	[ -n "$src" ] || echo "  packaged copies: not found (/usr/share/creative-ae9/ae5/, config/ae5/)"
+	user_rules_warn "  "
+	cards=$(ae5_cards)
+	if [ -z "$cards" ]; then
+		echo "  cards: no AE-5 or AE-5 Plus in this PC (PCI 1102:0012, subsystem 1102:0051 / 0191)"
+		return 0
+	fi
+	while read -r l; do
+		set -- $l
+		n=$((n + 1))
+		echo "  card $n: $1, Sound BlasterX ${2//_/ }, driver: $3, driver_override: $4"
+	done <<< "$cards"
+	# the PipeWire pair (the packages': config/creative-ae5.conf, 89-ae5-pipewire.rules)
+	local pset=/usr/share/alsa-card-profile/mixer/profile-sets/creative-ae5.conf prule="" f
+	for f in /etc/udev/rules.d/89-ae5-pipewire.rules /usr/lib/udev/rules.d/89-ae5-pipewire.rules; do
+		if [ -e "$ROOT$f" ]; then prule=$f; break; fi
+	done
+	if [ -e "$ROOT$pset" ] && [ -n "$prule" ]; then echo "  PipeWire profile set: $pset ($prule)"
+	else echo "  PipeWire profile set: missing ($pset and 89-ae5-pipewire.rules): stereo fallback only (no optical out, no What U Hear)"; fi
+}
+
+# A user's own WirePlumber rule that picks a profile set for the card (for
+# example ae5-surround, the 5.1 channel-order fix made for the in-tree driver)
+# wins over this driver's creative-ae5.conf: PipeWire then has stereo fallback
+# only. Seen on a tester's PC (0.15.0-rc1). Only warns; nothing is changed.
+user_rules_warn() {	# user_rules_warn INDENT
+	local home user f hits=""
+	user=${SUDO_USER:-$(id -un)}
+	home=$(getent passwd "$user" | cut -d: -f6)
+	[ -n "$home" ] || return 0
+	for f in "$ROOT$home"/.config/wireplumber/wireplumber.conf.d/*.conf; do
+		[ -f "$f" ] || continue
+		grep -q 'device\.profile-set' "$f" 2>/dev/null || continue
+		grep -q 'creative-ae5\.conf' "$f" 2>/dev/null && continue
+		hits="$hits $f"
+	done
+	[ -n "$hits" ] || return 0
+	for f in $hits; do
+		echo "${1}warning: $f picks its own PipeWire profile set; with this driver PipeWire then offers stereo only."
+	done
+	echo "${1}  If it is ae5-surround (made for the in-tree driver): ./ae5-surround.py --undo while this driver runs the card."
+}
+
+put() {	# copy a packaged file into place (atomic, 0644)
+	local src=$1 dst=$2
+	if [ -e "$ROOT$dst" ] && cmp -s "$src" "$ROOT$dst"; then
+		echo "already installed: $dst"
+		return 0
+	fi
+	mkdir -p "$(dirname "$ROOT$dst")"
+	install -m 0644 "$src" "$ROOT$dst.new"
+	mv -f "$ROOT$dst.new" "$ROOT$dst"
+	echo "installed: $dst"
+}
+
+rm_one() {
+	if [ -e "$ROOT$1" ]; then
+		rm -f -- "$ROOT$1"
+		echo "removed: $1"
+	else
+		echo "not installed: $1"
+	fi
+}
+
+case $ACTION in
+status)
+	status
+	;;
+enable)
+	need_root "$@"
+	src=$(src_dir) || { echo "$ME: the packaged files aren't there (/usr/share/creative-ae9/ae5/ or config/ae5/): reinstall the package" >&2; exit 1; }
+	if [ -z "$(ae5_cards)" ] && [ "$FORCE" != 1 ]; then
+		echo "$ME: no Sound BlasterX AE-5 or AE-5 Plus in this PC (PCI 1102:0012, subsystem 1102:0051 or 0191). Nothing installed. For a card you are about to fit: sudo $ME --force" >&2
+		exit 1
+	fi
+	put "$src/00-ae5-override.rules" "$RULES"
+	put "$src/ae5-override.conf" "$CONF"
+	udev_reload
+	driver_has_ae5 || echo "warning: the installed driver has no AE-5 support (no ae5= option): update it before rebooting" >&2
+	echo "AE-5 support on: reboot to hand the card to $MOD (sudo $ME --disable gives it back to the in-tree driver)."
+	user_rules_warn ""
+	;;
+disable)
+	need_root "$@"
+	rm_one "$RULES"
+	rm_one "$CONF"
+	udev_reload
+	echo "AE-5 support off: from the next boot the in-tree driver (snd_hda_intel + ca0132) runs the card."
+	;;
+esac

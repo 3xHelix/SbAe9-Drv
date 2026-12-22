@@ -4,6 +4,180 @@ Driver for the Creative Sound Blaster AE-9 (out of tree). Pre-releases,
 tested on two cards (IDT bridge `10e3:8111`; ASMedia bridge `1b21:1080` since 0.9.8).
 Since 0.13.0 also the Sound Blaster AE-7, experimental and opt-in (tested on
 three cards: two with an ASMedia bridge, one with a Tsi381).
+Since 0.15.0 also the Sound BlasterX AE-5 and AE-5 Plus, experimental and
+opt-in (tested on two AE-5 Plus cards).
+
+## 0.15.0 (2026-12-22)
+The Sound BlasterX AE-5 and AE-5 Plus (experimental, opt-in), Mic Monitor
+and Line Out Virtualization on the AE-7, and fixes for every card: no DMA
+descriptor across a 4 KiB boundary, no clicks in 96/192 kHz recordings, no
+tail of the last recording at the start of a mic recording, and a router
+dump in debugfs.
+
+Works with **SbAe9-SBC v0.31.0** and **SbAe9-AudioMon v0.5.5** (the AE-5
+needs SbAe9-SBC v0.31.0 or later).
+
+### Sound BlasterX AE-5 / AE-5 Plus (new, experimental, opt-in)
+- **The AE-5 and AE-5 Plus run on this driver** (PCI `1102:0012`,
+  subsystem `0x0051` / `0x0191`), off by default: `sudo ae9-ae5-enable`
+  turns it on from the next boot (option `ae5=1`), `--disable` gives the
+  card back to the kernel's driver, `--status` says what runs it. The
+  Recon3D, Z and ZxR, which share the PCI ID, are never taken: the driver
+  checks the AE-5's subsystem, its board ID and its codec's ID first.
+  See [docs/AE5.md](docs/AE5.md).
+- Tested on one AE-5 Plus: playback in DSP mode (stereo, 5.1) and Direct
+  Mode at all six rates (44.1, 48, 88.2, 96, 192, 384 kHz), volume,
+  Headphone Gain, the speakers/headphones switch, SBX and the EQ, What U
+  Hear, optical out and its mirror, the mic with Voice Clarity and Noise
+  Reduction, Mic Monitor, Line Out Virtualization (the Front jack side),
+  its own PipeWire profile set, suspend/resume and a driver reload
+  (ae9-reload). A second AE-5 Plus passed playback in DSP mode, Direct
+  Mode at all six rates and optical out.
+- The kernel log names the card on every line: the lines the AE-5 shares
+  with the AE-7's code now say "AE-5:" there too (the first test builds
+  said "AE-7:"); an AE-7's log is unchanged.
+- **Not tested yet:** the original AE-5 (`0x0051`), the
+  headphone jack's muting under Line Out Virtualization. **Not done:**
+  the LEDs, the Line In mode and the front-panel header (the kernel's
+  driver keeps doing those).
+- **Restarting into Windows:** after the kernel's driver (ca0132), a
+  warm restart into Windows leaves Windows' DSP mode slow and gritty
+  until the power supply is switched off (Direct Mode is clean). After
+  this driver the same restart was clean on the developer's AE-5 Plus,
+  both ways. After the kernel's driver, switch the power supply off and
+  on once, or boot once on this driver (it clears what the kernel's
+  driver left), before starting Windows (docs/AE5.md).
+- PipeWire: its own profile set (`creative-ae5.conf`) and udev rule
+  (`89-ae5-pipewire.rules`), and AE-5 names in the shared WirePlumber
+  files ("AE-5 Analog Out", "AE-5 Mic In", ...).
+
+### AE-7 (from the AE-5 work; not yet tested on an AE-7)
+- **Mic Monitor Playback Switch** on the AE-7: the DSP plays the Line-in /
+  Mic-in jack on the output with no delay, the AE-9's and AE-5's monitor
+  (Windows' AE-7 software has only a host loop for it).
+- **Line Out Virtualization Switch** on the AE-7 (Sound Blaster Command's
+  "Apply Headphone Virtualization to Line Out"): with Headphones selected
+  and Direct Mode off, the headphone mix plays on the Front jack and the
+  headphone jack is muted. Turn the volume down before switching it on.
+- Speaker Config 2.0 with SBX on now sends what Windows sends there
+  (1.0; 8.0 with SBX off, unchanged), from the AE-7's Windows captures.
+- After 44.1 / 88.2 kHz Direct Mode, the card's S/PDIF transmitter is
+  put back to its power-on state at shutdown, so the next driver (or
+  Windows after a restart) doesn't find it left at that rate.
+- Direct Mode switched on from the headphones now sends the speakers'
+  levels and delays (0, and 0 / 100 µs) to the DSP before its output
+  block, as Windows does on the AE-7 (its captures) and the AE-5; the
+  next DSP-mode speaker block sends your speaker setup again. Parity only:
+  the DSP isn't in Direct Mode's path, so nothing changes audibly.
+
+### AE-9
+- **Speaker Config 2.0 with SBX off now sends what Windows sends there**
+  (8.0; it sent 1.0, Windows' value with SBX on, which stays), from the
+  AE-9's own Windows captures (SBX on / off / on with Stereo: 1.0 / 8.0 /
+  1.0). 2.1, 4.0, 4.1 and 5.1 keep their codes either way. The AE-9, AE-7
+  and AE-5 now share this one rule. Card-checked on the AE-9: 8.0 with
+  SBX off, 1.0 with SBX on, left and right the right way round by ear.
+- After a 44.1, 88.2 or 176.4 kHz stream (or native DSD) the card's S/PDIF
+  transmitter is put back to its power-on state at shutdown, as on the
+  AE-7 and AE-5 since 0.15 (Windows leaves it at the last such rate until
+  a power-off).
+
+### All cards
+- **No DMA descriptor crosses a 4 KiB boundary any more**, on every card
+  and every stream (playback, native DSD, optical out, the mic, What U
+  Hear, optical in, the rear RCA input). Creative's sound chip can't
+  fetch a descriptor across one: the kernel's own driver and Windows both
+  cut there, and the AE-5 stalled on it (short tones, then silence). The
+  AE-9 and AE-7 played fine without the cut, but the AE-7's recording
+  freeze on an ASMedia bridge (see AE-7 known limits) may be this. (The
+  AE-5, new in 0.15, has had the cut from the start.) Card-tested on the
+  AE-9: every rate in DSP mode and Direct Mode, native DSD64, optical out,
+  a 2-minute mic recording, What U Hear, optical in and the rear RCA input.
+  Not tested on an AE-7 yet, so whether it ends the ASMedia AE-7's
+  recording freeze is still open.
+- **No more single-sample clicks in 96 and 192 kHz recordings** (the mic
+  on the AE-9, AE-7 and AE-5, the AE-9's rear RCA input and optical
+  in). The card's position counter for a recording can run a frame
+  ahead of what has reached memory, so a program reading right up to it
+  now and then got one frame from one buffer lap earlier: about 3 clicks
+  a second on the AE-5's mic at 96 kHz, under one a second on the AE-9's,
+  never seen at 44.1/48 kHz. There since 96 kHz recording came in
+  (0.9.1). The driver now reports the position a few frames behind the
+  counter (4 at 96 kHz, 8 at 192 kHz, 2 at 48 kHz; at most 42 µs, given
+  to programs as delay), never behind the last period, and never moving
+  back. Card-tested on the AE-9: 30 s recordings of the mic at 48 and
+  96 kHz and of the rear RCA input at 48, 96 and 192 kHz had no stale
+  frame, where 0.14.2 had 32 (mic, 96 kHz), 13 (RCA, 96 kHz) and 3 (RCA,
+  192 kHz). This fix was not tested on its own on an AE-5 or an AE-7.
+- **Mic recordings no longer start with a fraction of a second of the
+  previous recording** (the mic on the AE-9, AE-7 and AE-5). The card's
+  DSP sends the last ~1.5 ms of the previous recording again at the start
+  of every new one: a click when that one ended loud, and a bit of
+  whatever was recorded last. The driver now silences the first 3 ms of
+  each mic recording (the live sound only starts at 2.9 ms). Older
+  versions had it too. The rear RCA input, What U Hear and optical in
+  never had it and are unchanged. Card-tested on the AE-9 (96 kHz twice,
+  48 kHz) and an AE-5 Plus (96 and 48 kHz, twice each): the first 3 ms
+  are exact zeros, and nothing of the previous recording comes through.
+- The mic's period sizes are whole 16-frame (128-byte) steps, as every
+  other stream's already were: a program asking for another size gets
+  the nearest one (PipeWire's 1024 frames are unchanged).
+- The IEC958 (S/PDIF) controls' reads fill the whole value (no stale
+  bytes from an earlier read).
+- **A router dump by the driver itself** (debugfs `router`, read-only, on
+  every card): the router table, the router chip's stream lists and a list
+  of chip registers, each read three times and flagged when the reads
+  disagree; with no stream open also the router chip's tables. It refuses
+  while a stream starts or stops, the card comes back from a suspend or
+  switches to DSP mode, the router chip is busy, or music plays on a DSP
+  that refused a command, and only reads (no setting is written); while
+  music plays it reads at a gentle pace (~1 s). `ae9-full-dump` includes it. For
+  debugging (the warm-restart problems) and bug reports; before, this
+  needed the kernel's own driver and a separate tool.
+- `ae9-full-dump` on an AE-5: it no longer sends its codec queries to a
+  second codec the AE-5 doesn't have (unanswered, they could stop the
+  driver: "card stopped answering"). On an AE-7 it lists and reads the
+  optical out too (there since 0.14).
+- `restore-stock-audio.sh` also removes the native DSD option files,
+  `/etc/modprobe.d/ae9-dsd.conf` (`pcm_dsd`) and `/etc/modprobe.d/ae9-ae7-dsd.conf`
+  (`ae7_dsd`, written by SbAe9-SBC v0.30.0's AE-7 switch), so going back
+  to the stock driver leaves no option for a module that is gone.
+- debugfs `cmd`'s commands that talk to the card (verb, scp, scpprobe,
+  dacr, dacw, chipior, chipiow, xram, corbs, rawverb, icwverb, hutx) and
+  `state`'s card reads are refused while the card comes back from a
+  suspend (the write to `cmd` fails with "Device or resource busy" and
+  `cat cmd` says why; try again in a few seconds; `state` shows "codec
+  reads: not now"): before, a command sent then could split one of the
+  start-up's own chip writes (an old gap, found in the 0.15 review). The
+  register tools (r0, w0, r2, w2) and the commands that only set
+  something (vlogreset, dacabrt, huframe, hutext, hupause) still run.
+- The AE-9 sends exactly the same commands as 0.14.2 (desk-checked, and
+  compared on the card: see Tested) but for Speaker Config 2.0 with SBX
+  off and the S/PDIF transmitter's words at shutdown after a 44.1
+  kHz-family stream (above); its DMA descriptor lists differ too (above), and a recording's
+  interrupt reads the position counter once more (the click fix above).
+
+### Tested
+On the AE-9 (Tsi381 bridge), with the second release candidate (the same
+machine code as 0.15.0 but for the version string): compared against
+0.14.2 command for command on the card, with and without `ae5=1 ae7=1`
+(the same commands and register writes in every step); then by ear every
+rate in DSP mode (44.1-96 kHz) and Direct Mode (44.1-384 kHz), native
+DSD64, optical out, a 2-minute mic recording, What U Hear, optical in, the
+rear RCA input at 48 and 96 kHz, small PipeWire quanta, Speaker Config 2.0
+with SBX on and off, the headphones, the S/PDIF transmitter's power-on
+values after an unload, and the blank start of a mic recording: all
+passed. On the AE-5 Plus: the developer's card ran the full test kit (first
+candidate) and a check of the second (the blank mic start, DSP mode at 48
+and 96 kHz and Direct Mode at 192 kHz by ear), all passed; guberis's AE-5
+Plus (Ubuntu 26.04) passed the first candidate's kit, which also found a
+clash with a user's own PipeWire rule (`ae9-ae5-enable` now warns about
+it). The AE-7's new features haven't run on an AE-7 yet. Every change also
+passed the desk tests: every command the card gets is compared against the
+last release, and every deliberately broken version of the code was
+caught.
+
+Thanks to guberis for the AE-5 Plus tests, and to everyone who ran a kit.
 
 ## 0.14.2 (2026-12-21)
 Native DSD64 on the AE-7 (opt-in), and small fixes for both cards found by

@@ -295,9 +295,10 @@ DEFINE_SEQ_ATTRIBUTE(vlog_seq);
  * and opt-in (a driver_override and ae7=1), so nothing loads or binds this
  * driver on an AE-7 by itself. The AE-5 and AE-5 Plus are 1102:0012
  * (subsystems 0x0051, 0x0191), as are the Recon3D, Z and ZxR (in-tree
- * snd_hda_intel + ca0132). None of them may get the AE-9 bus reset, BAR2
- * set-up and Windows replay: ae9_board_lookup() refuses them if a
- * driver_override or new_id sends one here anyway.
+ * snd_hda_intel + ca0132); the AE-5s are opt-in the AE-7's way (a
+ * driver_override and ae5=1, ae9-ae5-enable). None of the others may get
+ * the AE-9 bus reset, BAR2 set-up and Windows replay: ae9_board_lookup()
+ * refuses them if a driver_override or new_id sends one here anyway.
  *
  * Creative's CtxHda.inf also lists 1102:0012 with the AE-9 and AE-7
  * subsystems, but every AE-9 and AE-7 seen is 1102:0010. The INF's
@@ -322,7 +323,11 @@ MODULE_DEVICE_TABLE(pci, creative_ae9_pci_tbl);
  * config read, no MMIO, nothing enabled or mapped yet), and takes the BAR
  * layout from here. Anything but the AE-9 gets one log line saying what it
  * is, and -ENODEV; the AE-7 (on 0x0010) is let through with ae7=1 (its
- * board, creative_ae7_core.c), else it gets one notice naming the opt-in.
+ * board, creative_ae7_core.c), else it gets one notice naming the opt-in;
+ * the AE-5 and AE-5 Plus (on 0x0012, by their PCI subsystems alone: never
+ * by 1102:0012, which the Recon3D, Z and ZxR share) the same way with
+ * ae5=1. The AE-5's bring-up then checks the card's own IDs before it
+ * writes anything (BAR2+0x4, codec 1's subsystem: creative_ae7_core.c).
  *
  * Names: Creative's CtxHda.inf (AE series) and the in-tree ca0132 quirk
  * table (Z, ZxR, Recon3D): subsystem vendor 0x1102, PCI device 0x0010 or
@@ -335,8 +340,6 @@ static const struct {
 	const char *name, *why;
 } ae9_other_boards[] = {
 	{ 0x0073, "Sound Blaster AE-9PE", "not tested with this driver; please report it" },
-	{ 0x0051, "Sound BlasterX AE-5", AE9_IN_TREE },
-	{ 0x0191, "Sound BlasterX AE-5 Plus", AE9_IN_TREE },
 	{ 0x0061, "Sound BlasterX AE-3", "not an AE-9" },
 	{ 0x0010, "Sound Blaster Z", AE9_IN_TREE },
 	{ 0x0023, "Sound Blaster Z", AE9_IN_TREE },
@@ -368,6 +371,22 @@ static const struct creative_ae9_bar_layout *ae9_board_lookup(struct pci_dev *pd
 			/* in Creative's INF, but no such card seen: not claimed untested */
 			name = "Sound Blaster AE-9";
 			why = "never seen on PCI device 0x0012, so not claimed; please report it";
+		} else if (pdev->subsystem_device == CREATIVE_SUBSYS_AE5 ||
+			   pdev->subsystem_device == CREATIVE_SUBSYS_AE5_PLUS) {
+			name = pdev->subsystem_device == CREATIVE_SUBSYS_AE5 ? "Sound BlasterX AE-5" :
+			       "Sound BlasterX AE-5 Plus";
+			if (pdev->device != DEVICE_Z_AE5) {
+				why = "never seen on PCI device 0x0010, so not claimed; please report it";
+				known = true;
+				goto refuse;
+			}
+			/* experimental, opt-in: ae5=1 only, any other value is
+			 * off, as the bring-up's check (creative_ae7_core.c) */
+			if (ae9_ae5_opt == 1)
+				return &ae9_layout;
+			dev_notice(&pdev->dev, "%s found: experimental support is off; see docs/AE5.md (run ae9-ae5-enable)\n",
+				   name);
+			return NULL;
 		} else if (pdev->subsystem_device == CREATIVE_SUBSYS_AE7) {
 			if (pdev->device != DEVICE_AE7_AE9) {
 				name = "Sound Blaster AE-7";
@@ -392,6 +411,7 @@ static const struct creative_ae9_bar_layout *ae9_board_lookup(struct pci_dev *pd
 			break;
 		}
 	}
+refuse:
 	if (known)
 		dev_info(&pdev->dev, AE9_REFUSED, name, pdev->vendor, pdev->device,
 			 pdev->subsystem_vendor, pdev->subsystem_device, why);
@@ -1667,8 +1687,8 @@ static void ae9_8051_wait_idle_q(struct creative_chip *chip, const char *why, bo
 		if (d < 0) {
 			chip->r51_q_unread++;
 			if (!chip->r51_q_failing)
-				dev_warn_ratelimited(chip->dev, "router chip: queue depth unreadable (%d, %s): went on as if idle\n",
-						     d, why);
+				dev_warn_ratelimited(chip->dev, "router chip: queue depth unreadable (%d, %s%s): went on as if idle\n",
+						     d, AE9_LBL(chip, why));
 			chip->r51_q_failing = true;
 			break;
 		}
@@ -1683,9 +1703,9 @@ static void ae9_8051_wait_idle_q(struct creative_chip *chip, const char *why, bo
 	if (d < 0)	/* not seen idle: counted (and logged) above */
 		return;
 	if (i && quiet && !d)
-		ae9_dbg(chip, "router chip: queue idle after %d ms (%s)\n", i, why);
+		ae9_dbg(chip, "router chip: queue idle after %d ms (%s%s)\n", i, AE9_LBL(chip, why));
 	else if (i)
-		dev_info(chip->dev, "router chip: queue idle after %d ms (%s)%s\n", i, why,
+		dev_info(chip->dev, "router chip: queue idle after %d ms (%s%s)%s\n", i, AE9_LBL(chip, why),
 			d > 0 ? ", gave up" : "");
 }
 
@@ -2352,6 +2372,49 @@ static void creative_ae9_post_fw(struct creative_chip *chip)
 /* BAR2 init: VFIO-capture-based (Phase 1-5)			  */
 /* This is the sequence that previously produced ACM display output. */
 
+/*
+ * The card coming back up from a suspend: resume_work runs the bring-up
+ * (and, between its attempts, Windows' shutdown). The firmware download,
+ * the cold sequences and post_fw send their ChipIO and 8051 address and
+ * data verbs one at a time without replay_mutex (seq.c), so a debugfs
+ * read's own address verbs could land between one of their addresses and
+ * its data, and the bring-up's word would go to the read's address. The
+ * debugfs reads through ChipIO or XRAM (cmd verb, chipior, chipiow, xram;
+ * state's codec part; router) refuse then, and every other cmd that sends
+ * codec, DSP, DAC or head-unit traffic (scp, scpprobe, dacr, dacw, corbs,
+ * rawverb, icwverb, hutx; whole-0.15 review N3: the DAC's and the head
+ * unit's too, the bring-up programs the DAC, expecting its NACKs while
+ * unclocked, and talks to the head unit, each a multi-register
+ * transaction). Not refused: the cmds that only set state (vlogreset,
+ * dacabrt: a flag; huframe, hutext, hupause: queued for the heartbeat's
+ * head-unit poll, which runs once the card is up) and r0, w0, r2, w2 (one
+ * BAR register: no address + data pair to split; racy against the driver
+ * at any time, as their comment says). The
+ * probe's bring-up runs before the debugfs files exist. Returns why, or
+ * NULL.
+ */
+static const char *ae9_dbg_starting(struct creative_chip *chip)
+{
+	const char *why = NULL;
+
+	if (READ_ONCE(chip->resuming) || work_busy(&chip->resume_work))
+		why = "the card is coming back up from a suspend (its bring-up writes the firmware and the router chip without a lock); try again in a few seconds";
+	return why;
+}
+
+/* a cmd that sends codec verbs, refused while the card comes back up
+ * (ae9_dbg_starting(); the reason in the result, cat cmd): true = refused */
+static bool ae9_dbg_cmd_starting(struct creative_chip *chip, const char *cmd)
+{
+	const char *why = ae9_dbg_starting(chip);
+
+	if (!why)
+		return false;
+	scnprintf(chip->dbg_result, sizeof(chip->dbg_result), "%s refused: %s\n", cmd, why);
+	dev_info(chip->dev, "debugfs cmd: %s refused: %s\n", cmd, why);
+	return true;
+}
+
 /* ------------------------------------------------------------------ */
 /* debugfs register-poke interface					  */
 /* Commands written to /sys/kernel/debug/creative_ae9/cmd (a second */
@@ -2395,6 +2458,8 @@ static ssize_t creative_dbg_write(struct file *f, const char __user *ubuf,
 
 		if (kstrtou32(strim(buf + 5), 16, &v))
 			return -EINVAL;
+		if (ae9_dbg_cmd_starting(chip, "verb"))
+			return -EBUSY;
 		mutex_lock(&chip->replay_mutex);
 		ret = creative_ae9_corb_send_verb_dbg(chip, v, &resp);
 		creative_dsp_chipio_addr_invalidate();
@@ -2416,6 +2481,8 @@ static ssize_t creative_dbg_write(struct file *f, const char __user *ubuf,
 		if (sscanf(buf + 9, "%x %x %u %u", &mid, &req, &cnt, &wus) != 4 ||
 		    cnt > 500 || wus > 20000)
 			return -EINVAL;
+		if (ae9_dbg_cmd_starting(chip, "scpprobe"))
+			return -EBUSY;
 		mutex_lock(&chip->replay_mutex);
 		ret = creative_dsp_scp_probe(chip, mid, req & 0x7f, cnt, wus);
 		creative_dsp_chipio_addr_invalidate();
@@ -2431,6 +2498,8 @@ static ssize_t creative_dbg_write(struct file *f, const char __user *ubuf,
 
 		if (sscanf(buf + 4, "%x %x %x", &mid, &req, &v) != 3)
 			return -EINVAL;
+		if (ae9_dbg_cmd_starting(chip, "scp"))
+			return -EBUSY;
 		mutex_lock(&chip->replay_mutex);
 		ret = creative_dsp_scp_send(chip, ((req & 0x7f) << 17) |
 					    (0x20 << 8) | (mid & 0xff), &v, 1);
@@ -2462,6 +2531,8 @@ static ssize_t creative_dbg_write(struct file *f, const char __user *ubuf,
 #endif
 		if (n != (wr ? 3 : 2) || !ok || reg > 0xff || v > 0xff)
 			return -EINVAL;
+		if (ae9_dbg_cmd_starting(chip, wr ? "dacw" : "dacr"))
+			return -EBUSY;
 		if (wr) {
 			const u8 cmd[1][3] = { { grp, reg, v } };
 
@@ -2589,6 +2660,8 @@ static ssize_t creative_dbg_write(struct file *f, const char __user *ubuf,
 			   &d[7]);
 		if (n < 2)
 			return -EINVAL;
+		if (ae9_dbg_cmd_starting(chip, "hutx"))
+			return -EBUSY;
 		for (i = 0; i < n - 2; i++)
 			data[i] = d[i] & 0xff;
 		/* a jack frame by hand: see huframe */
@@ -2612,6 +2685,8 @@ static ssize_t creative_dbg_write(struct file *f, const char __user *ubuf,
 			return -EINVAL;
 		if (!chip->corb_buf)
 			return -ENODEV;
+		if (ae9_dbg_cmd_starting(chip, "xram"))
+			return -EBUSY;
 		v = ae9_8051_xram_byte(chip, a);
 		scnprintf(chip->dbg_result, sizeof(chip->dbg_result),
 			  v < 0 ? "xram[0x%04x] read failed (%d)\n" : "xram[0x%04x]=0x%02x\n",
@@ -2624,6 +2699,8 @@ static ssize_t creative_dbg_write(struct file *f, const char __user *ubuf,
 
 		if (sscanf(buf, "%7s %x", op, &a) != 2)
 			return -EINVAL;
+		if (ae9_dbg_cmd_starting(chip, "chipior"))
+			return -EBUSY;
 		/* serialized with the driver's own ChipIO use: unlocked reads
 		 * raced it and returned 0 or another address's value */
 		mutex_lock(&chip->replay_mutex);
@@ -2642,6 +2719,8 @@ static ssize_t creative_dbg_write(struct file *f, const char __user *ubuf,
 
 		if (sscanf(buf, "%7s %x %x", op, &a, &v) != 3)
 			return -EINVAL;
+		if (ae9_dbg_cmd_starting(chip, "chipiow"))
+			return -EBUSY;
 		/* serialized with the driver's own ChipIO use, as chipior */
 		mutex_lock(&chip->replay_mutex);
 		creative_dsp_chipio_addr_invalidate();
@@ -2659,6 +2738,8 @@ static ssize_t creative_dbg_write(struct file *f, const char __user *ubuf,
 		u32 resp = 0;
 		int ret;
 
+		if (ae9_dbg_cmd_starting(chip, "corbs"))
+			return -EBUSY;
 		dev_info(chip->dev, "corbs handler: buf=\"%s\" len=%zu\n", buf, len);
 		if (sscanf(buf, "%7s %x", op, &v) != 2) {
 			dev_info(chip->dev, "corbs sscanf failed (op=\"%s\")\n", op);
@@ -2679,6 +2760,8 @@ static ssize_t creative_dbg_write(struct file *f, const char __user *ubuf,
 
 		if (sscanf(buf, "%7s %x", op, &v) != 2)
 			return -EINVAL;
+		if (ae9_dbg_cmd_starting(chip, "rawverb"))
+			return -EBUSY;
 		ret = creative_ae9_icw_send_verb(chip, v, &resp);
 		scnprintf(chip->dbg_result, sizeof(chip->dbg_result),
 			  "rawverb 0x%08x -> ret=%d resp=0x%08x\n", v, ret, resp);
@@ -2697,6 +2780,8 @@ static ssize_t creative_dbg_write(struct file *f, const char __user *ubuf,
 
 		if (sscanf(buf, "%7s %x %x %x %x", op, &cad, &nid, &vid, &pl) != 5)
 			return -EINVAL;
+		if (ae9_dbg_cmd_starting(chip, "icwverb"))
+			return -EBUSY;
 		ret = creative_ae9_icw_send_verb(chip,
 			creative_ae9_verb(cad, nid, vid, pl), &resp);
 		scnprintf(chip->dbg_result, sizeof(chip->dbg_result),
@@ -2924,6 +3009,7 @@ static int creative_dbg_state_show(struct seq_file *m, void *v)
 	struct creative_chip *chip = m->private;	/* this file's card */
 	static const u32 slots[] = { 0x190060, 0x190064, 0x190068, 0x19006c,
 				     0x190070, 0x190074 };
+	const char *why;
 	u32 flags = 0, val;
 	int i, x;
 
@@ -3057,6 +3143,12 @@ static int creative_dbg_state_show(struct seq_file *m, void *v)
 		   "yes (stream stopped)",
 		   creative_ext_readl(chip, 0x100), creative_ext_readl(chip, 0x104));
 
+	/* the rest goes through codec 1 (ChipIO, the 8051's XRAM) */
+	why = ae9_dbg_starting(chip);
+	if (why) {
+		seq_printf(m, "codec reads: not now: %s\n", why);
+		return 0;
+	}
 	seq_puts(m, "router stream references:");
 	for (i = 0; i < ARRAY_SIZE(ae9_drain_ids); i++) {
 		x = ae9_8051_xram_byte(chip, AE9_XRAM_STREAM_REFS(ae9_drain_ids[i]));
@@ -3213,6 +3305,715 @@ static int creative_dbg_state_show(struct seq_file *m, void *v)
 DEFINE_SHOW_ATTRIBUTE(creative_dbg_state);
 
 /*
+ * debugfs "router" (0.15, root only, read-only): the audio router, the
+ * router chip's (8051) stream lists and tables and a short list of ChipIO
+ * registers, through the driver, on every board (the AE-9, AE-7 and AE-5
+ * share the CA0132, its router and its 8051 program): for the warm-restart
+ * investigation and tester reports. Until 0.15 only a userspace tool over
+ * the in-tree driver's hwdep read them (the AE-5's router1 kit), so a dump
+ * meant a driver swap. The rows are that tool's (tab-separated: kind,
+ * address, value, flag, the reads), so its decoder takes this file as it is:
+ *   R  a router entry, 0x190000 + 4 * slot (src 7:0, dst 15:8, state 17:16)
+ *   A  the router's apply word, 0x19042c
+ *   X  a ChipIO register: ae9-full-dump's, the AE-5's alt-select words
+ *      0x18b03c / 0x18b098 / 0x18b09c
+ *   D  DBGCNTL 0x100e30, four reads 20 ms apart, not voted ("moving": the
+ *      DSP runs)
+ *   M  an 8051 XRAM byte of the stream lists: the heads 0x1578 + stream id,
+ *      each slot's next 0x1478 + slot (0xff ends a list)
+ * then, with no stream open, four XRAM regions as hex rows (the AE-5 XRAM
+ * tool's "## lo-hi" and "addr: bytes"; a byte with "?" had two reads of
+ * three alike, "!" none, "xx" no answer, "--" not read): the board config
+ * 0x0100-0x011f, the link records 0x0973-0x0aff, the slot tables
+ * 0x1478-0x159f, the ramp records 0x18c0-0x195f.
+ *
+ * Each word is read three times back to back under replay_mutex, as every
+ * ChipIO and XRAM access of the driver's (an address and its data are
+ * several verbs no other access may split): "ok" three alike, "glitch" two
+ * (the odd one voted out: a 0 or a neighbour's value, the 2026-11-04 bad
+ * reads while playing), "unstable" none (a counter, or bad reads), "failed"
+ * fewer than two answers (all-ones). Only read verbs go out: the ChipIO
+ * address (low, high), post-read, status and read data; the 8051's address
+ * (0x70d, 0x70e) and read (0xf07); the router chip's queue depth (0xf04)
+ * and busy flag (0xf01). No data verb: nothing is written. The driver
+ * keeps no ChipIO address cache (dsp.c: every access sends its address),
+ * so nothing needs putting back after it; creative_dsp_chipio_addr_invalidate()
+ * marks each section, as everywhere.
+ *
+ * It refuses, with one "# refused:" line and nothing read:
+ * - while the card isn't readable (suspended, gone, stopped answering, the
+ *   rings not up, unloading) or its last command timed out;
+ * - while the card comes back up from a suspend (ae9_dbg_starting(): the
+ *   bring-up sends its firmware and router chip writes without
+ *   replay_mutex, so a read's address verbs could split one), or its
+ *   firmware isn't running (dsp_done and the boot handshake: still
+ *   starting, or its start failed);
+ * - while the AE-9's deferred switch to DSP mode is queued or runs
+ *   (dsp_switch_work, AE9_DSP_SWITCH_MS after the first stream's start
+ *   with Direct Mode off: binds, router walks and the 8051's own DSP-mode
+ *   routing), or a stream's restart for a Direct Mode switch (the AE-9's
+ *   and the AE-7's / AE-5's path switch: pb_restart_work);
+ * - while streams run, when the DSP halted itself or refused a message
+ *   since its start (ae9_rtd_dsp(): no dense read while playing on a DSP
+ *   out of step; the read with every stream closed stays available);
+ * - while a stream of the card starts or stops: open in any state but
+ *   running or paused, or triggered less than AE9_RTD_SETTLE_MS ago (a
+ *   start's binds and route walks run then); ALSA's state and trigger time,
+ *   read under the PCM's open_mutex as dead_work reads them;
+ * - while the router chip has work: something in its queue or its busy
+ *   flag set (which every ChipIO read waits on) for ~100 ms
+ *   (ae9_8051_wait_idle_q()'s limit);
+ * - while another router read runs (one at a time, every card).
+ * The same checks every AE9_RTD_CHECK words (any of the above but another
+ * read) stop it there; a failed read or a verb timeout stops it after the
+ * word it hit (not shown): a ChipIO read retries a timed-out verb inside
+ * for up to 1 s (chipio_send()) before it returns, an XRAM or router chip
+ * read doesn't. "# STOPPED EARLY" then comes after every row read before
+ * the stop (the stream list and hex rows too).
+ *
+ * While streams run steadily, the router table, the apply word, the
+ * registers and the stream lists are read: 463 ChipIO reads (153 words x 3,
+ * DBGCNTL 4) and 495 XRAM reads (165 list bytes x 3), ~3,800 verbs. That
+ * is more than the 0.13.0 card tests read while playing: ae9-full-dump's
+ * ChipIO sections and router scan (each entry read until two agree; 9
+ * dumps on the AE-9, 8 on the AE-7, 2026-11-25/26: no verb timeout, no
+ * unsteady read, nothing heard) were ~283 ChipIO reads (~1,400 verbs) and
+ * no XRAM read, paced by the shell (one debugfs write each). XRAM stream
+ * list reads while playing were only the driver's own walks (the
+ * heartbeat's ~80 every 30 s, the starts' after a wait for the router
+ * chip). The 2026-11-07 codec 1 loss during such a scan was a card whose
+ * DSP already refused commands, before 0.12.10's RIRB fix, and a burst of
+ * hundreds of reads. So while streams run each word waits
+ * AE9_RTD_PACE_US first (~1 s for the whole read, near the script's
+ * pace: about one ChipIO read per ms, never a burst longer than one
+ * word's three reads); the 0.15 card step reads it three times back to
+ * back while playing on the AE-9 and the AE-5. The XRAM regions (~6,500
+ * verbs more, never read while playing on any card) only with every stream
+ * of the card closed (~10,300 verbs in all, back to back: nothing plays).
+ */
+#define AE9_RTD_READS		3	/* reads of each word, voted */
+#define AE9_RTD_SETTLE_MS	1000	/* a stream steady: running or paused, triggered this long ago */
+#define AE9_RTD_CHECK		32	/* words between two checks */
+#define AE9_RTD_PACE_US		2000	/* while streams run: before each word, this to +1 ms */
+#define AE9_RTD_IDLE_POLLS	100	/* router chip state reads, ~1 ms apart */
+#define AE9_RTD_HEADS		0x1578	/* + stream id: its list's first slot */
+#define AE9_RTD_XBYTES		885	/* the XRAM regions' bytes */
+#define AE9_RTD_BUF		(64 * 1024)	/* single_open_size(): the whole dump in one show() */
+
+static DEFINE_MUTEX(ae9_rtd_mutex);	/* one router read at a time */
+
+/* ae9-full-dump's ChipIO reads (the S/PDIF transmitter's words 0x18a020..
+ * among them), the AE-5's alt-select words, the DSP block's */
+static const u32 ae9_rtd_regs[] = {
+	0x003f3b4, 0x0040004, 0x000801c, 0x0110f00, 0x0110f04, 0x0110f08, 0x0110ff0,
+	0x0110ff8, 0x0189000, 0x0189004, 0x0189008, 0x0189024, 0x0189028, 0x018902c,
+	0x0189030, 0x018a020, 0x018a024, 0x018a028, 0x018b008, 0x018b030, 0x018b03c,
+	0x018b098, 0x018b09c, 0x018b0a4,
+};
+
+/* the XRAM regions (lo, hi: hi not included) */
+static const struct {
+	u16 lo, hi;
+} ae9_rtd_regions[] = {
+	{ 0x0100, 0x0120 },	/* board config (0x0111: the AE-5's 05) */
+	{ 0x0973, 0x0b00 },	/* the 34-byte link records */
+	{ 0x1478, 0x15a0 },	/* each slot's next, the stream heads */
+	{ 0x18c0, 0x1960 },	/* the ramp records */
+};
+
+enum { AE9_RTD_OK, AE9_RTD_GLITCH, AE9_RTD_UNSTABLE, AE9_RTD_FAILED };
+
+static const char *const ae9_rtd_flags[] = { "ok", "glitch", "unstable", "failed" };
+
+/* ALSA's stream states, snd_pcm_state_t's order */
+static const char *const ae9_rtd_states[] = {
+	"open", "set up", "prepared", "running", "xrun", "draining", "paused",
+	"suspended", "disconnected",
+};
+
+/* one dump */
+struct ae9_rtd {
+	struct creative_chip *chip;
+	struct seq_file *m;
+	int running;			/* streams running steadily at the start */
+	unsigned int timeouts;		/* chip->corb_timeouts at the start */
+	unsigned int since;		/* words since the last check */
+	unsigned int words, odd;	/* words read; not read alike */
+	unsigned int cio, xr, r51;	/* ChipIO reads, XRAM reads, router chip state reads */
+	unsigned int waited;		/* checks that waited for the router chip */
+	bool stopped;
+	char stop[256];			/* why it stopped (printed after the rows) */
+	unsigned int nx;		/* XRAM bytes in xb[] (address order) */
+	struct {
+		u16 a;
+		u8 f;			/* AE9_RTD_* */
+		u8 v;
+		u32 r[AE9_RTD_READS];
+	} xb[AE9_RTD_XBYTES];
+};
+
+/* three reads of a word: its value and flag (all-ones: no answer) */
+static unsigned int ae9_rtd_vote(const u32 *r, u32 *v)
+{
+	unsigned int i, n = 0;
+
+	for (i = 0; i < AE9_RTD_READS; i++)
+		n += r[i] != ~0U;
+	*v = r[2] != ~0U ? r[2] : r[1] != ~0U ? r[1] : r[0];	/* the last answer */
+	if (n < 2)
+		return AE9_RTD_FAILED;
+	if (r[0] == r[1] && r[1] == r[2])
+		return AE9_RTD_OK;
+	if (r[0] != ~0U && (r[0] == r[1] || r[0] == r[2])) {
+		*v = r[0];
+		return AE9_RTD_GLITCH;
+	}
+	if (r[1] != ~0U && r[1] == r[2]) {
+		*v = r[1];
+		return AE9_RTD_GLITCH;
+	}
+	return AE9_RTD_UNSTABLE;
+}
+
+/* the card readable now; else why not */
+static const char *ae9_rtd_card(const struct ae9_rtd *d)
+{
+	struct creative_chip *chip = d->chip;
+	const char *why;
+
+	if (READ_ONCE(chip->unloading))
+		return "the driver is unloading or the PC shutting down";
+	if (chip->suspended || !chip->corb_buf)
+		return "the card is suspended or not up";
+	why = ae9_dbg_starting(chip);
+	if (why)
+		return why;
+	if (!chip->dsp_done || !chip->hs_ok)
+		return "the card's firmware isn't running (still starting, or its start failed)";
+	if (work_busy(&chip->dsp_switch_work.work))
+		return "the stream's switch to DSP mode is due (3 s after its start) or running; try again in a few seconds";
+	if (work_busy(&chip->pb_restart_work))
+		return "a stream restarts for a Direct Mode switch; try again in a moment";
+	if (creative_ae9_dead(chip))
+		return "the card stopped answering (or left the bus)";
+	if (chip->corb_to_run)
+		return "its last command timed out";
+	return chip->corb_timeouts != d->timeouts ? "a command timed out during the read" : NULL;
+}
+
+/*
+ * Streams run and the DSP halted itself or refused a message since its
+ * start (dsp_halted, scp_fail_logged: dsp.c): the dense read while
+ * playing is what notes 43 forbid on such a card ("no chipio/router scans
+ * while out of sync and playing"; the 2026-11-07 codec 1 loss). With no
+ * stream open the read stays available, for debugging that card. Why,
+ * or NULL.
+ */
+static const char *ae9_rtd_dsp(const struct ae9_rtd *d)
+{
+	const char *why = NULL;
+
+	if (d->running <= 0)
+		return NULL;
+	if (d->chip->dsp_halted)
+		why = "the DSP halted itself since its start and a stream runs: stop playback (or let PipeWire suspend the card) and read again, with no stream open";
+	if (d->chip->scp_fail_logged)
+		why = "the DSP refused a message since its start and a stream runs: stop playback (or let PipeWire suspend the card) and read again, with no stream open";
+	return why;
+}
+
+/*
+ * The card's open streams: ALSA's state and last trigger time, under the
+ * PCM's open_mutex and the stream lock (dead_work's way). Returns the
+ * streams running steadily (running or paused, triggered AE9_RTD_SETTLE_MS
+ * ago or more; listed in desc), or -EBUSY for one that starts or stops
+ * (named in desc). Never with replay_mutex held: a PCM's open and close
+ * hold open_mutex around the driver's callbacks, which take it.
+ */
+static int ae9_rtd_streams(struct creative_chip *chip, char *desc, size_t len)
+{
+	unsigned int i, dir;
+	size_t at = 0;
+	int n = 0;
+
+	desc[0] = '\0';
+	for (i = 0; i < chip->npcms && n >= 0; i++) {
+		struct snd_pcm *pcm = chip->pcms[i];
+		struct snd_pcm_substream *ss;
+
+		mutex_lock(&pcm->open_mutex);
+		for (dir = 0; dir < 2 && n >= 0; dir++)
+			for (ss = pcm->streams[dir].substream; ss && n >= 0; ss = ss->next) {
+				struct snd_pcm_runtime *rt = ss->runtime;
+				struct timespec64 now, trig;
+				snd_pcm_state_t st;
+				unsigned int s;
+				bool on;
+				s64 ms;
+
+				if (!rt)
+					continue;
+				snd_pcm_stream_lock_irq(ss);
+				st = rt->state;
+				trig = rt->trigger_tstamp;
+				snd_pcm_gettime(rt, &now);
+				snd_pcm_stream_unlock_irq(ss);
+				s = (__force unsigned int)st;
+				on = st == SNDRV_PCM_STATE_RUNNING || st == SNDRV_PCM_STATE_PAUSED;
+				ms = div_s64(timespec64_to_ns(&now) - timespec64_to_ns(&trig),
+					     NSEC_PER_MSEC);
+				if (on && ms >= AE9_RTD_SETTLE_MS) {
+					at += scnprintf(desc + at, len - at, "%spcm%d%c %s %lld s",
+							n ? ", " : "", pcm->device, dir ? 'c' : 'p',
+							ae9_rtd_states[s], (long long)ms / 1000);
+					n++;
+					continue;
+				}
+				scnprintf(desc, len, "pcm%d%c %s%s (pid %d)", pcm->device,
+					  dir ? 'c' : 'p',
+					  s < ARRAY_SIZE(ae9_rtd_states) ? ae9_rtd_states[s] : "?",
+					  on ? ", triggered under 1 s ago" : "", pid_vnr(ss->pid));
+				n = -EBUSY;
+			}
+		mutex_unlock(&pcm->open_mutex);
+	}
+	return n;
+}
+
+/*
+ * The router chip idle: nothing in its queue (0xf04) and its busy flag
+ * (0xf01) clear, polled up to ~100 ms. 0 idle (waited counted if not at
+ * once), -EBUSY still busy (q, st: its last answers), -EIO unreadable.
+ */
+static int ae9_rtd_r51(struct ae9_rtd *d, int *q, int *st)
+{
+	struct creative_chip *chip = d->chip;
+	unsigned int i;
+
+	for (i = 0; i < AE9_RTD_IDLE_POLLS; i++) {
+		u32 r = ~0U;
+
+		if (i)
+			usleep_range(1000, 1500);
+		mutex_lock(&chip->replay_mutex);
+		*q = ae9_8051_queue_depth(chip);
+		*st = creative_ae9_corb_send_verb_sync(chip, 0x115f0100, &r) < 0 ? -EIO :
+		      (int)(r & 0xff);
+		mutex_unlock(&chip->replay_mutex);
+		d->r51 += 2;
+		if (*q < 0 || *st < 0)
+			return -EIO;
+		if (!*q && !*st) {
+			if (i)
+				d->waited++;
+			return 0;
+		}
+	}
+	return -EBUSY;
+}
+
+static __printf(3, 4) bool ae9_rtd_stop(struct ae9_rtd *d, const char *at, const char *fmt, ...)
+{
+	struct va_format vaf;
+	va_list args;
+
+	va_start(args, fmt);
+	vaf.fmt = fmt;
+	vaf.va = &args;
+	scnprintf(d->stop, sizeof(d->stop), "at %s: %pV", at, &vaf);
+	dev_info(d->chip->dev, "debugfs router: stopped at %s: %pV\n", at, &vaf);
+	va_end(args);
+	d->stopped = true;
+	return false;
+}
+
+/* the checks again, every AE9_RTD_CHECK words (before a word at "at"):
+ * false = stopped */
+static bool ae9_rtd_check(struct ae9_rtd *d, const char *at)
+{
+	char desc[160];
+	const char *why;
+	int n, q, st, ret;
+
+	d->since = 0;
+	why = ae9_rtd_card(d);
+	if (why)
+		return ae9_rtd_stop(d, at, "%s", why);
+	n = ae9_rtd_streams(d->chip, desc, sizeof(desc));
+	if (n < 0)
+		return ae9_rtd_stop(d, at, "a stream started or stopped: %s", desc);
+	if (n != d->running)
+		return ae9_rtd_stop(d, at, "a stream started or stopped (%d running steadily, %d at the start)",
+				    n, d->running);
+	why = ae9_rtd_dsp(d);
+	if (why)
+		return ae9_rtd_stop(d, at, "%s", why);
+	ret = ae9_rtd_r51(d, &q, &st);
+	if (ret)
+		return ae9_rtd_stop(d, at, "the router chip %s (queue %d, busy %d)",
+				    ret == -EIO ? "didn't answer" : "stayed busy for 100 ms", q, st);
+	return true;
+}
+
+/* where a word is, for a stop line: a ChipIO address or an XRAM one */
+static void ae9_rtd_at(char *at, size_t len, u32 a, bool xram)
+{
+	if (xram)
+		snprintf(at, len, "XRAM 0x%04x", a);
+	else
+		snprintf(at, len, "0x%06x", a);
+}
+
+/* before each word: while streams run a pause, and a check every
+ * AE9_RTD_CHECK words; false = stopped */
+static bool ae9_rtd_next(struct ae9_rtd *d, u32 a, bool xram)
+{
+	char at[16];
+
+	if (d->stopped)
+		return false;
+	if (d->running && d->words)
+		usleep_range(AE9_RTD_PACE_US, AE9_RTD_PACE_US + 1000);
+	if (++d->since <= AE9_RTD_CHECK)
+		return true;
+	ae9_rtd_at(at, sizeof(at), a, xram);
+	return ae9_rtd_check(d, at);
+}
+
+/* a word's read failed, or a verb timed out during it (the read is
+ * retried inside, so it may still have answered): stop there, the word
+ * not shown */
+static bool ae9_rtd_failed(struct ae9_rtd *d, u32 a, bool xram, int ret)
+{
+	char at[16];
+
+	ae9_rtd_at(at, sizeof(at), a, xram);
+	if (d->chip->corb_timeouts != d->timeouts)
+		return ae9_rtd_stop(d, at, "a command timed out during the read");
+	return ae9_rtd_stop(d, at, "the read failed (%d)", ret);
+}
+
+/* one ChipIO word, read AE9_RTD_READS times under one replay_mutex hold */
+static int ae9_rtd_cio(struct ae9_rtd *d, u32 a, u32 *r)
+{
+	struct creative_chip *chip = d->chip;
+	unsigned int i;
+	int ret = 0;
+
+	for (i = 0; i < AE9_RTD_READS; i++)
+		r[i] = ~0U;
+	mutex_lock(&chip->replay_mutex);
+	for (i = 0; i < AE9_RTD_READS && !ret; i++) {
+		ret = creative_dsp_chipio_read(chip, a, &r[i]);
+		d->cio++;
+	}
+	creative_dsp_chipio_addr_invalidate();
+	mutex_unlock(&chip->replay_mutex);
+	return ret ? ret : chip->corb_timeouts != d->timeouts ? -ETIMEDOUT : 0;
+}
+
+/* one 8051 XRAM byte, AE9_RTD_READS times (its address each time, as
+ * ae9_8051_xram_byte_locked()); a read without an answer is all-ones */
+static int ae9_rtd_xram_byte(struct ae9_rtd *d, u16 a, u32 *r)
+{
+	struct creative_chip *chip = d->chip;
+	unsigned int i;
+	int ret = 0;
+
+	for (i = 0; i < AE9_RTD_READS; i++)
+		r[i] = ~0U;
+	mutex_lock(&chip->replay_mutex);
+	for (i = 0; i < AE9_RTD_READS && !ret; i++) {
+		u32 v = ~0U;
+
+		ret = creative_ae9_corb_send_verb_sync(chip, 0x11570d00 | (a & 0xff), &v);
+		if (!ret)
+			ret = creative_ae9_corb_send_verb_sync(chip, 0x11570e00 | (a >> 8), &v);
+		if (!ret) {
+			v = ~0U;
+			ret = creative_ae9_corb_send_verb_sync(chip, 0x115f0700, &v);
+		}
+		r[i] = ret || v == ~0U ? ~0U : v & 0xff;
+		d->xr++;
+	}
+	creative_dsp_chipio_addr_invalidate();
+	mutex_unlock(&chip->replay_mutex);
+	return ret ? ret : chip->corb_timeouts != d->timeouts ? -ETIMEDOUT : 0;
+}
+
+/* one row: kind, address, value, flag, the reads */
+static void ae9_rtd_row(struct ae9_rtd *d, char kind, u32 a, const u32 *r)
+{
+	u32 v;
+	unsigned int f = ae9_rtd_vote(r, &v);
+
+	if (f != AE9_RTD_OK)
+		d->odd++;
+	seq_printf(d->m, "%c\t0x%06x\t0x%08x\t%s\t%x,%x,%x\n", kind, a, v, ae9_rtd_flags[f],
+		   r[0], r[1], r[2]);
+}
+
+/* one ChipIO word's row; false = stopped */
+static bool ae9_rtd_cio_row(struct ae9_rtd *d, char kind, u32 a)
+{
+	u32 r[AE9_RTD_READS];
+	int ret;
+
+	if (!ae9_rtd_next(d, a, false))
+		return false;
+	ret = ae9_rtd_cio(d, a, r);
+	if (ret < 0)
+		return ae9_rtd_failed(d, a, false, ret);
+	d->words++;
+	ae9_rtd_row(d, kind, a, r);
+	return true;
+}
+
+/* DBGCNTL four times, 20 ms apart, not voted: moving = the DSP runs */
+static bool ae9_rtd_dbgcntl(struct ae9_rtd *d)
+{
+	struct creative_chip *chip = d->chip;
+	u32 v[4];
+	unsigned int i;
+	int ret = 0;
+
+	if (!ae9_rtd_next(d, 0x100e30, false))
+		return false;
+	for (i = 0; i < ARRAY_SIZE(v) && !ret; i++) {
+		if (i)
+			msleep(20);
+		v[i] = ~0U;
+		mutex_lock(&chip->replay_mutex);
+		ret = creative_dsp_chipio_read(chip, 0x100e30, &v[i]);
+		creative_dsp_chipio_addr_invalidate();
+		mutex_unlock(&chip->replay_mutex);
+		d->cio++;
+	}
+	if (!ret && chip->corb_timeouts != d->timeouts)
+		ret = -ETIMEDOUT;
+	if (ret < 0)
+		return ae9_rtd_failed(d, 0x100e30, false, ret);
+	d->words++;
+	seq_printf(d->m, "D\t0x100e30\t0x%08x\t%s\t%x,%x,%x,%x\n", v[3],
+		   v[0] != v[1] || v[1] != v[2] || v[2] != v[3] ? "moving" : "still",
+		   v[0], v[1], v[2], v[3]);
+	return true;
+}
+
+/* XRAM lo..hi-1 into xb[]; false = stopped */
+static bool ae9_rtd_xram(struct ae9_rtd *d, u16 lo, u16 hi)
+{
+	u32 a, v;
+	int ret;
+
+	for (a = lo; a < hi && d->nx < AE9_RTD_XBYTES; a++) {
+		typeof(d->xb[0]) *x = &d->xb[d->nx];
+
+		if (!ae9_rtd_next(d, a, true))
+			return false;
+		ret = ae9_rtd_xram_byte(d, a, x->r);
+		if (ret < 0)
+			return ae9_rtd_failed(d, a, true, ret);
+		x->a = a;
+		x->f = ae9_rtd_vote(x->r, &v);
+		x->v = v & 0xff;
+		if (x->f != AE9_RTD_OK)
+			d->odd++;
+		d->words++;
+		d->nx++;
+	}
+	return true;
+}
+
+/* the M rows: the stream lists' bytes in xb[] */
+static void ae9_rtd_lists(struct ae9_rtd *d)
+{
+	unsigned int i;
+
+	for (i = 0; i < d->nx; i++) {
+		u16 a = d->xb[i].a;
+
+		if ((a >= AE9_XRAM_SLOT_NEXT && a < AE9_XRAM_SLOT_NEXT + AE9_RT_ENTRIES) ||
+		    (a >= AE9_RTD_HEADS && a < AE9_RTD_HEADS + AE9_8051_STREAMS))
+			seq_printf(d->m, "M\t0x%06x\t0x%08x\t%s\t%x,%x,%x\n", a, d->xb[i].v,
+				   ae9_rtd_flags[d->xb[i].f], d->xb[i].r[0], d->xb[i].r[1],
+				   d->xb[i].r[2]);
+	}
+}
+
+/* the XRAM regions as hex rows */
+static void ae9_rtd_hex(struct ae9_rtd *d)
+{
+	static const char *const mark[] = { "", "?", "!", "" };
+	unsigned int k, i = 0;
+	u32 row, a;
+
+	for (k = 0; k < ARRAY_SIZE(ae9_rtd_regions); k++) {
+		u16 lo = ae9_rtd_regions[k].lo, hi = ae9_rtd_regions[k].hi;
+
+		while (i < d->nx && d->xb[i].a < lo)
+			i++;
+		if (i >= d->nx || d->xb[i].a >= hi)
+			continue;	/* not read (stopped before it) */
+		seq_printf(d->m, "## %04x-%04x\n", lo, hi - 1);
+		for (row = lo & ~0xfU; row < hi; row += 16) {
+			seq_printf(d->m, "%04x:", row);
+			for (a = row; a < row + 16; a++) {
+				while (i < d->nx && d->xb[i].a < a)
+					i++;
+				if (a < lo || a >= hi)
+					seq_puts(d->m, "   ");
+				else if (i >= d->nx || d->xb[i].a != a)
+					seq_puts(d->m, " --");
+				else if (d->xb[i].f == AE9_RTD_FAILED)
+					seq_puts(d->m, " xx");
+				else
+					seq_printf(d->m, " %02x%s", d->xb[i].v, mark[d->xb[i].f]);
+			}
+			seq_putc(d->m, '\n');
+		}
+	}
+}
+
+static __printf(2, 3) void ae9_rtd_refuse(struct ae9_rtd *d, const char *fmt, ...)
+{
+	struct va_format vaf;
+	va_list args;
+
+	va_start(args, fmt);
+	vaf.fmt = fmt;
+	vaf.va = &args;
+	seq_printf(d->m, "# refused: %pV; nothing read\n", &vaf);
+	ae9_dbg(d->chip, "debugfs router: refused: %pV\n", &vaf);
+	va_end(args);
+}
+
+static void ae9_rtd_dump(struct ae9_rtd *d)
+{
+	struct creative_chip *chip = d->chip;
+	struct seq_file *m = d->m;
+	char desc[160];
+	const char *why;
+	unsigned int i, k;
+	u64 t0 = ktime_get_ns();
+	int q = -1, st = -1, ret;
+
+	why = ae9_rtd_card(d);
+	if (why) {
+		ae9_rtd_refuse(d, "%s", why);
+		return;
+	}
+	d->running = ae9_rtd_streams(chip, desc, sizeof(desc));
+	if (d->running < 0) {
+		ae9_rtd_refuse(d, "a stream is starting or stopping: %s; try again in a moment", desc);
+		return;
+	}
+	why = ae9_rtd_dsp(d);
+	if (why) {
+		ae9_rtd_refuse(d, "%s", why);
+		return;
+	}
+	ret = ae9_rtd_r51(d, &q, &st);
+	if (ret) {
+		ae9_rtd_refuse(d, "the router chip %s (queue %d, busy %d); try again in a moment",
+			       ret == -EIO ? "doesn't answer" : "is busy", q, st);
+		return;
+	}
+	seq_printf(m, "# streams: %s\n", d->running ? desc : "none open");
+	seq_printf(m, "# router chip at the start: queue 0, busy 0%s\n",
+		   d->waited ? " (waited for it)" : "");
+	seq_printf(m, "# kind\taddr\tvalue\tflag\treads (%d, back to back)\n", AE9_RTD_READS);
+
+	for (i = 0; i < AE9_RT_ENTRIES; i++)
+		if (!ae9_rtd_cio_row(d, 'R', 0x190000 + 4 * i))
+			goto out;
+	if (!ae9_rtd_cio_row(d, 'A', AE9_RT_APPLY))
+		goto out;
+	for (i = 0; i < ARRAY_SIZE(ae9_rtd_regs); i++)
+		if (!ae9_rtd_cio_row(d, 'X', ae9_rtd_regs[i]))
+			goto out;
+	if (!ae9_rtd_dbgcntl(d))
+		goto out;
+	if (d->running) {
+		/* the stream lists only (the regions need every stream closed) */
+		if (ae9_rtd_xram(d, AE9_XRAM_SLOT_NEXT, AE9_XRAM_SLOT_NEXT + AE9_RT_ENTRIES))
+			ae9_rtd_xram(d, AE9_RTD_HEADS, AE9_RTD_HEADS + AE9_8051_STREAMS);
+		ae9_rtd_lists(d);
+		seq_printf(m, "# XRAM regions skipped: %d stream(s) running or paused; with every stream of the card closed (PipeWire stopped) they are read too\n",
+			   d->running);
+	} else {
+		for (k = 0; k < ARRAY_SIZE(ae9_rtd_regions); k++)
+			if (!ae9_rtd_xram(d, ae9_rtd_regions[k].lo, ae9_rtd_regions[k].hi))
+				break;
+		ae9_rtd_lists(d);
+		ae9_rtd_hex(d);
+	}
+out:
+	if (d->stopped)
+		seq_printf(m, "# STOPPED EARLY %s; the rows above were read before it\n", d->stop);
+	seq_printf(m, "# verbs: ChipIO reads %u (address low/high, post-read, status, read data each), 8051 XRAM reads %u (address low/high, read each), router chip state reads %u (queue depth, busy flag); no data verb: nothing written\n",
+		   d->cio, d->xr, d->r51);
+	seq_puts(m, "# chip pointer: this driver keeps no ChipIO address cache (every access sends its address): nothing to put back\n");
+	if (d->stopped)
+		return;
+	seq_printf(m, "# done: %u words in %llu ms, %u not read alike%s\n", d->words,
+		   div_u64(ktime_get_ns() - t0, NSEC_PER_MSEC), d->odd,
+		   d->waited ? ", waited for the router chip" : "");
+	dev_info(chip->dev, "debugfs router: %u words read in %llu ms, %u not read alike (streams: %s)\n",
+		 d->words, div_u64(ktime_get_ns() - t0, NSEC_PER_MSEC), d->odd,
+		 d->running ? desc : "none open");
+}
+
+static int creative_dbg_router_show(struct seq_file *m, void *v)
+{
+	struct creative_chip *chip = m->private;	/* this file's card */
+	time64_t now = ktime_get_real_seconds();
+	struct ae9_rtd *d;
+
+	if (!chip)
+		return -ENODEV;
+	seq_printf(m, "# creative_ae9 router dump: %s %s, driver %s, %ptTs UTC\n",
+		   chip->board ? chip->board->name : "Sound Blaster AE-9", pci_name(chip->pci),
+		   CREATIVE_AE9_DRV_VERSION, &now);
+	if (!mutex_trylock(&ae9_rtd_mutex)) {
+		seq_puts(m, "# refused: another router read is running (one at a time); nothing read\n");
+		return 0;
+	}
+	d = kvzalloc(sizeof(*d), GFP_KERNEL);
+	if (d) {
+		d->chip = chip;
+		d->m = m;
+		d->timeouts = chip->corb_timeouts;
+		ae9_rtd_dump(d);
+		kvfree(d);
+	}
+	mutex_unlock(&ae9_rtd_mutex);
+	return d ? 0 : -ENOMEM;
+}
+
+/*
+ * One card read per open: the whole dump in one buffer (a seq_file that
+ * overflows calls show() again), and not seekable: seq_file runs show()
+ * again for a read at offset 0 after another read (pread, lseek back) and
+ * for an lseek elsewhere (traverse()), a second card read, spliced into the
+ * first with a non-zero lseek. Read it again: open it again.
+ */
+static int creative_dbg_router_open(struct inode *inode, struct file *file)
+{
+	int ret = single_open_size(file, creative_dbg_router_show, inode->i_private, AE9_RTD_BUF);
+
+	return ret ? ret : nonseekable_open(inode, file);
+}
+
+static const struct file_operations creative_dbg_router_fops = {
+	.owner = THIS_MODULE,
+	.open = creative_dbg_router_open,
+	.read = seq_read,
+	.llseek = noop_llseek,
+	.release = single_release,
+};
+
+/*
  * debugfs, one directory per card. The first card bound gets creative_ae9/
  * (the tools' path: ae9-full-dump, fw-readback, ae9-read-stress, ...),
  * another card creative_ae9-<PCI address>/ (creative_ae9-0000:07:00.0);
@@ -3239,6 +4040,7 @@ static void ae9_debugfs_add(struct creative_chip *chip)
 	}
 	debugfs_create_file("cmd", 0600, chip->dbg_dir, chip, &creative_dbg_fops);
 	debugfs_create_file("state", 0400, chip->dbg_dir, chip, &creative_dbg_state_fops);
+	debugfs_create_file("router", 0400, chip->dbg_dir, chip, &creative_dbg_router_fops);
 	creative_ae9_pcm_debugfs(chip);	/* "readahead" (pcm.c) */
 	if (vlog_buf && vlog_owner == chip)
 		debugfs_create_file("verblog", 0400, chip->dbg_dir, NULL, &vlog_seq_fops);
@@ -4231,7 +5033,8 @@ static bool mic_boost_30;
 module_param(mic_boost_30, bool, 0444);
 MODULE_PARM_DESC(mic_boost_30, "Mic Gain: also offer +30 dB (the amp's top step; Windows stops at +20 dB; for quiet mics, normal speech clips) (0 = no, default; 1 = yes)");
 
-/* the AE-7's amp stops at step 2 (pin 0x12's input amp caps 0x00270200) */
+/* the AE-7's amp stops at step 2 (pin 0x12's input amp caps 0x00270200);
+ * the AE-5's goes to 3, as the AE-9's (AE9_CAP_AE9_MIC) */
 static unsigned int mic_boost_max(struct creative_chip *chip)
 {
 	return mic_boost_30 && ae9_has(chip, AE9_CAP_AE9_MIC) ? 3 : 2;
@@ -5246,7 +6049,14 @@ static int ae9_bar2_alive(struct creative_chip *chip)
 	 * blocks).
 	 */
 	if (chip->board && chip->board->bar2_id != AE9_BOARD_ID_AE9) {
-		if (id[2] >> 16 != chip->board->bar2_id)
+		u16 bid = id[2] >> 16;
+		/* the AE-5 boards take either AE-5 ID (creative_ae5_bringup_check():
+		 * "run as an AE-5 (both are)"): no contradicting warning then
+		 * (whole-0.15 review N8) */
+		bool ok = bid == chip->board->bar2_id ||
+			  (chip->board->ae5 && (bid == CREATIVE_SUBSYS_AE5 || bid == CREATIVE_SUBSYS_AE5_PLUS));
+
+		if (!ok)
 			dev_warn(chip->dev, "BAR2 ID check: board ID 0x%08x, not the %s's (0x%04x....)\n",
 				 id[2], chip->board->name, chip->board->bar2_id);
 		return 0;
@@ -5677,6 +6487,8 @@ static int creative_ae9_probe(struct pci_dev *pdev,
 	if (!chip)
 		return -ENOMEM;
 	chip->board = pdev->subsystem_device == CREATIVE_SUBSYS_AE7 ? &ae9_board_ae7 :
+		      pdev->subsystem_device == CREATIVE_SUBSYS_AE5 ? &ae9_board_ae5 :
+		      pdev->subsystem_device == CREATIVE_SUBSYS_AE5_PLUS ? &ae9_board_ae5_plus :
 		      &ae9_board_ae9;
 	chip->r51_sel = -1;	/* no router-chip parameter selected yet */
 	chip->rirb_send_wp = -1;
@@ -5779,6 +6591,10 @@ static int creative_ae9_probe(struct pci_dev *pdev,
 		sizeof(chip->card->driver));
 	/* the board ae9_board_lookup() let through (an AE-7 only with ae7=1) */
 	strscpy(chip->card->shortname, chip->board->name, sizeof(chip->card->shortname));
+	/* the AE-5 Plus's name ends in "Plus": ALSA's ID from it would be
+	 * "Plus"; both AE-5 boards are "AE5" */
+	if (ae9_is_ae5(chip))
+		snd_card_set_id(chip->card, "AE5");
 	snprintf(chip->card->longname, sizeof(chip->card->longname),
 		 "Creative Labs %s at 0x%llx irq %d", chip->board->name,
 		 (unsigned long long)pci_resource_start(pdev, 0), pdev->irq);
@@ -6232,6 +7048,7 @@ static void creative_ae9_resume_work(struct work_struct *work)
 	int ret = -EIO;
 
 	chip->dac_start_key = 0;	/* the card lost power */
+	chip->spdif_tx_used = false;	/* so the S/PDIF transmitter is at its cold words */
 	chip->spdif_out_sent = 0;	/* and the boot replay reset 0x05 */
 	chip->cv.route_on = false;	/* the bring-up came back with the plain route */
 	chip->cv.sent_voicefx = chip->cv.sent_miceq = -1;	/* and the DSP's defaults */

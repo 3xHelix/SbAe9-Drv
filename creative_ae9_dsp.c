@@ -2213,8 +2213,14 @@ int creative_dsp_boot_handshake(struct creative_chip *chip)
 			if (i == 0 && dsp_fail_fast(chip) &&
 			    time_after(jiffies, t0 + msecs_to_jiffies(2000)))
 				break;
-			/* Windows: the first GET reads 1, the next ~110 ms
-			 * later reads 3 (15 of 15 captures) */
+			/* Windows polls each state adaptively: a GET that
+			 * disagrees, another 105-113 ms later. On the AE-9 the
+			 * first GET after state 3 reads 1, the next 3 (15 of
+			 * 15 AE-9 captures); on the AE-5 Plus that held in 1 of
+			 * 3 cold / warm starts (the others read 0 first), and
+			 * states 5 and 0 once lagged one poll each (deep dive
+			 * A). Ours: 105 ms after state 3, 20 ms after the
+			 * others, 10 tries: enough on both */
 			msleep(i == 0 ? 105 : 20);
 		}
 		dev_info(chip->dev,
@@ -3970,7 +3976,7 @@ static int cv_set(struct creative_chip *chip, int mid, int req, u32 val)
 #define CV_NR_LEVEL_MAX		100
 static bool cv_nr_level_board(const struct creative_chip *chip)
 {
-	return chip->board && chip->board->subsys == CREATIVE_SUBSYS_AE7;
+	return ae9_k2m_board(chip);	/* the AE-7's (and the AE-5's: the same Windows board class) */
 }
 
 /* v / 100 as IEEE-754 single bits, rounded to nearest (no FPU in the kernel):
@@ -4301,6 +4307,24 @@ static int cv_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
  * 0x23 = 1.0 puts the route back to 1, as a fresh DSP has it; the 0x37
  * mute stays 1.0 (monitor silent). Windows never turns this monitor on, so
  * it has no such message to copy.
+ *
+ * The AE-5 (AE9_CAP_MIC_MON since 2026-12-20): the same message on the same
+ * DSP image (Windows' AE-5 start-up sends 0x80/0x0d = 0, capture 2026-12-16
+ * post_dsp; LineMic1Monitor is CtxHda's generic DriverSettings value,
+ * FUN_00015d64, no card check), its mic on ADC 0x07 too (pin 0x12). Sound
+ * Blaster Command offers the AE-5 only Windows' "Listen to this device" (a
+ * host loop), so this is ours, as on the AE-9. Its callers hold the board's
+ * fx_lock (the AE-7 code's path_mutex: the record start/stop blocks it
+ * sends run under it there): mic_monitor_put(), the AE-7 code's resume and
+ * capture close.
+ *
+ * The AE-7 (since 0.15): the same, from the same evidence: Windows' AE-7
+ * start-up sends 0x80/0x0d = 0 (W3 seq 5094, W5 seq 4914), Sound Blaster
+ * Command has no switch for it (W3.12 and W5.9 were Windows' host loop),
+ * the same DSP image, the mic on ADC 0x07 (pin 0x12). The monitor taps the
+ * mic path: with "Multipurpose Input Select" on Line-In the jack goes to
+ * pin 0x11 / ADC 0x08 and the monitor carries nothing [inf: 30/28 = 0x3f
+ * moves the jack off pin 0x12]; uncaptured on the AE-7's card.
  */
 void creative_ae9_mic_monitor_apply(struct creative_chip *chip)
 {
@@ -4372,7 +4396,9 @@ static int mic_monitor_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value *u
 	if (on == chip->cv.monitor)
 		return 0;
 	chip->cv.monitor = on;
+	AE9_CALL(chip, fx_lock, chip, true);	/* the AE-7 / AE-5: path_mutex (none on the AE-9) */
 	creative_ae9_mic_monitor_apply(chip);
+	AE9_CALL(chip, fx_lock, chip, false);
 	return 1;
 }
 
@@ -4408,7 +4434,7 @@ static const struct snd_kcontrol_new mic_monitor_control = {
 
 int creative_ae9_cv_controls_add(struct creative_chip *chip)
 {
-	if (ae9_has(chip, AE9_CAP_MIC_MON))	/* the DSP's mic monitor: the AE-9's */
+	if (ae9_has(chip, AE9_CAP_MIC_MON))	/* the DSP's mic monitor: the AE-9's, AE-7's, AE-5's */
 		snd_ctl_add(chip->card, snd_ctl_new1(&mic_monitor_control, chip));
 	if (ae9_has(chip, AE9_CAP_MIC_MON)) {
 		struct snd_kcontrol *kc = snd_ctl_new1(&mic_monitor_used_control, chip);

@@ -136,6 +136,10 @@ static void ae7_i2c_master(struct creative_chip *chip)
  * - the switch chip's 0x2e = 0x3f (item 0xc);
  * - first: BAR2 0x1c written again (0x880680).
  * The second run is Windows' start (after the download), before the ASI.
+ * The AE-5 (its Windows capture, board_power and asi_pll): the switch
+ * chip's 0x2b and 0x2d = 0x3f right after the I2C master, before the SFR
+ * 0x90 toggle, in both runs, and no 0x2e = 0x3f here (its post_dsp writes
+ * that).
  */
 static void ae7_board_power(struct ae9_cold *c, bool first)
 {
@@ -154,14 +158,20 @@ static void ae7_board_power(struct ae9_cold *c, bool first)
 				    readb(chip->ext_regs + AE7_BAR2_GPIO_OE) | BIT(pin));
 	}
 	ae7_i2c_master(chip);
+	if (ae9_is_ae5(chip)) {
+		ae7_dac(chip, AE7_SW, SW_DSD, AE7_SW_ON);
+		ae7_dac(chip, AE7_SW, SW_2D, AE7_SW_ON);
+	}
 	if (first) {
 		ae7_sfr_rmw(c, 0x90, 0x10, 0, 0x10);
 		msleep(16);
 		ae7_sfr_rmw(c, 0x90, 0, 0x10, 0x00);
 		if (ae7_dac07(chip, 0, K2M_MUTE))
-			dev_warn(chip->dev, "AE-7: the DAC did not acknowledge its mute before the download (48/07, I2C NACK)\n");
+			dev_warn(chip->dev, "%s: the DAC did not acknowledge its mute before the download (48/07, I2C NACK)\n",
+				 ae7_short(chip));
 	}
-	ae7_dac(chip, AE7_SW, SW_FRONT, AE7_SW_ON);
+	if (!ae9_is_ae5(chip))
+		ae7_dac(chip, AE7_SW, SW_FRONT, AE7_SW_ON);
 	if (first)
 		creative_ext_writel(chip, CREATIVE_REG_1C, AE7_BAR2_CTL_1C);
 }
@@ -170,7 +180,12 @@ static void ae7_board_power(struct ae9_cold *c, bool first)
  * Codec 1's widgets read again and its pins' configuration defaults (C2B1
  * codec1_pins): pre_codec1_pins() with the AE-7's three different bytes
  * (Windows' AE-7 INF and the in-tree driver's ae7_pincfgs): pin 0x0c
- * 0x014510f0 (AE-9 0x414510f0), pin 0x11 0x018170ff (AE-9 0x41a170ff)
+ * 0x014510f0 (AE-9 0x414510f0), pin 0x11 0x018170ff (AE-9 0x41a170ff).
+ * The AE-5's are the AE-7's but for pin 0x11, a mic in (0x01a170ff; its
+ * Windows capture; the in-tree driver's ae5_pincfgs differ in five pins,
+ * Windows' are these). Windows' AE-5 reads every pin's default before it
+ * writes them (after the codec reset): reads, their answers unused, not
+ * sent.
  */
 static void ae7_codec1_pins(struct ae9_cold *c)
 {
@@ -191,7 +206,7 @@ static void ae7_codec1_pins(struct ae9_cold *c)
 	cold_param(c, 0x10, AC_PAR_AUDIO_WIDGET_CAP);
 	cold_pin_cfg(c, 0x10, 0x01017011);	/* jack: line out, 1/8" */
 	cold_param(c, 0x11, AC_PAR_AUDIO_WIDGET_CAP);
-	cold_pin_cfg(c, 0x11, 0x018170ff);	/* jack: line in, 1/8" */
+	cold_pin_cfg(c, 0x11, ae9_is_ae5(c->chip) ? AE5_PIN11_CFG : 0x018170ff);	/* jack: line in (AE-5: mic in), 1/8" */
 	cold_param(c, 0x12, AC_PAR_AUDIO_WIDGET_CAP);
 	cold_pin_cfg(c, 0x12, 0x01a170f0);	/* jack: mic in, 1/8" */
 	cold_param(c, 0x13, AC_PAR_AUDIO_WIDGET_CAP);
@@ -203,6 +218,28 @@ static void ae7_codec1_pins(struct ae9_cold *c)
 	cold_param(c, 0x18, AC_PAR_AUDIO_WIDGET_CAP);
 	cold_send(c, 0x18, AC_VERB_GET_CONFIG_DEFAULT, 0);
 	cold_pin_cfg(c, 0x18, 0x500000f0);	/* no connection: line out */
+}
+
+/*
+ * The AE-5's codec reset (its Windows capture, codec1_reset):
+ * pre_codec1_reset() with Windows' AE-5 read of every node's capabilities
+ * and every pin's configuration default between the two codec resets and
+ * the Creative extensions' enable (reads: their answers unused; sent so
+ * the start keeps Windows' order and timing, 34 reads)
+ */
+static void ae5_codec1_reset(struct ae9_cold *c)
+{
+	u8 nid;
+
+	cold_send(c, AE9_NID_AFG, AC_VERB_SET_CODEC_RESET, 0);
+	cold_send(c, AE9_NID_AFG, AC_VERB_SET_CODEC_RESET, 0);
+	cold_param(c, AE9_NID_AFG, AC_PAR_NODE_COUNT);
+	for (nid = 0x02; nid <= 0x18; nid++) {
+		cold_param(c, nid, AC_PAR_AUDIO_WIDGET_CAP);
+		if ((nid >= 0x0b && nid <= 0x13) || nid == 0x18)
+			cold_send(c, nid, AC_VERB_GET_CONFIG_DEFAULT, 0);
+	}
+	cold_send(c, WIDGET_CHIP_CTRL, VENDOR_CHIPIO_CT_EXTENSIONS_ENABLE, 1);
 }
 
 /* a ChipIO register's value, for a read-modify-write (unread: what Windows read in C2B1) */
@@ -547,8 +584,10 @@ static void ae7_codec1_jacks(struct ae9_cold *c)
 	cold_send(c, 0x12, AC_VERB_GET_PIN_WIDGET_CONTROL, 0);
 	cold_send(c, 0x11, AC_VERB_SET_PIN_WIDGET_CONTROL, AC_PINCTL_VREF_80);
 	cold_send(c, 0x11, AC_VERB_GET_PIN_WIDGET_CONTROL, 0);
-	cold_send(c, 0x11, AC_VERB_SET_AMP_GAIN_MUTE, AC_AMP_SET_INPUT | AC_AMP_SET_LEFT | 0x00);
-	cold_send(c, 0x11, AC_VERB_SET_AMP_GAIN_MUTE, AC_AMP_SET_INPUT | AC_AMP_SET_RIGHT | 0x00);
+	if (!ae9_is_ae5(c->chip)) {	/* the AE-5 (a mic pin there) leaves 0x11's input amp */
+		cold_send(c, 0x11, AC_VERB_SET_AMP_GAIN_MUTE, AC_AMP_SET_INPUT | AC_AMP_SET_LEFT | 0x00);
+		cold_send(c, 0x11, AC_VERB_SET_AMP_GAIN_MUTE, AC_AMP_SET_INPUT | AC_AMP_SET_RIGHT | 0x00);
+	}
 	cold_send(c, 0x12, AC_VERB_GET_PIN_WIDGET_CONTROL, 0);
 	cold_send(c, 0x11, AC_VERB_SET_PIN_WIDGET_CONTROL, AC_PINCTL_IN_EN | AC_PINCTL_VREF_80);
 	cold_send(c, 0x13, AC_VERB_SET_UNSOLICITED_ENABLE, AC_USRSP_EN | 3);
@@ -609,7 +648,10 @@ void creative_ae7_predownload(struct creative_chip *chip)
 	ae7_board_power(&c, true);
 	f05 = pre_codec1_start(&c);
 	ae9_codec1_wake(chip, f05);
-	pre_codec1_reset(&c);
+	if (ae9_is_ae5(chip))
+		ae5_codec1_reset(&c);
+	else
+		pre_codec1_reset(&c);
 	ae7_codec1_pins(&c);
 	pre_8051_setup(&c);
 	pre_codec1_chip(&c);
@@ -632,19 +674,24 @@ void creative_ae7_predownload(struct creative_chip *chip)
 
 	pre_dl_prefix(&c);
 	creative_dsp_chipio_addr_invalidate();
-	dev_info(chip->dev, "AE-7: replayed %u pre-download verbs (%u errors)\n", c.verbs, c.errs);
+	dev_info(chip->dev, "%s: replayed %u pre-download verbs (%u errors)\n", ae7_short(chip),
+		 c.verbs, c.errs);
 }
 
 /* ------------------------------------------------------------------ */
 /* After the DSP's boot handshake					  */
 /* ------------------------------------------------------------------ */
 
-/* mic 2's configuration (LineMic2Config): connection points 0x05 and 0x0e at 96 kHz, MASTERCONTROL req 1 = 0 */
+/*
+ * mic 2's configuration (LineMic2Config): connection points 0x05 and 0x0e
+ * at 96 kHz, MASTERCONTROL req 1 = 0 (the AE-5's Windows capture, CrystalVoice
+ * off: 3.0, as mic 1's req 0)
+ */
 static void ae7_mic2_config(struct ae9_tl *tl)
 {
 	tl_conn_rate(&tl->c, 0x05, AE9_SR_96000);
 	tl_conn_rate(&tl->c, 0x0e, AE9_SR_96000);
-	tl_set(tl, AE9_MID_MASTER, 0x01, 0);
+	tl_set(tl, AE9_MID_MASTER, 0x01, ae9_is_ae5(tl->c.chip) ? AE9_F_THREE : 0);
 }
 
 /*
@@ -752,11 +799,11 @@ static unsigned int ae7_remap(struct ae9_cold *c, bool wait)
 	chip->ae7.remap_ms = wait ? AE7_REMAP_WAIT_MS + polls * (AE7_REMAP_POLL_US / 1000) : 0;
 	chip->ae7.remap_walks++;
 	if (done == AE7_REMAP_SLOTS)
-		dev_info(chip->dev, "AE-7: router remap, %u of %u slots (stream 0x0c's list from slot 0x%02x, %u ms after its start%s)\n",
+		ae7_info(chip, "router remap, %u of %u slots (stream 0x0c's list from slot 0x%02x, %u ms after its start%s)\n",
 			 done, AE7_REMAP_SLOTS, head, chip->ae7.remap_ms,
 			 wait ? "" : ", the heartbeat's retry");
 	else if (wait || done != prev)	/* a retry that got no further: quiet */
-		dev_warn(chip->dev, "AE-7: router remap, %u of %u slots (Windows: %u): %s at lane %u (slot 0x%02x, word 0x%x, head 0x%02x after %u ms); the DAC stays muted until all are done\n",
+		ae7_warn(chip, "router remap, %u of %u slots (Windows: %u): %s at lane %u (slot 0x%02x, word 0x%x, head 0x%02x after %u ms); the DAC stays muted until all are done\n",
 			 done, AE7_REMAP_SLOTS, AE7_REMAP_SLOTS, why, i, slot & 0xff, w, head,
 			 chip->ae7.remap_ms);
 	return done;
@@ -832,10 +879,10 @@ unsigned int creative_ae7_direct_walk(struct creative_chip *chip, unsigned int n
 	cold_chipio_write(&c, AE9_RT_APPLY, 1);
 	creative_dsp_chipio_addr_invalidate();
 	if (done == nslots)
-		dev_info(chip->dev, "AE-7: Direct Mode router walk, %u of %u slots (stream 0x05's list from slot 0x%02x)\n",
+		ae7_info(chip, "Direct Mode router walk, %u of %u slots (stream 0x05's list from slot 0x%02x)\n",
 			 done, nslots, head);
 	else
-		dev_warn(chip->dev, "AE-7: Direct Mode router walk, %u of %u slots: %s at lane %u (slot 0x%02x, word 0x%x, head 0x%02x); the DAC stays muted\n",
+		ae7_warn(chip, "Direct Mode router walk, %u of %u slots: %s at lane %u (slot 0x%02x, word 0x%x, head 0x%02x); the DAC stays muted\n",
 			 done, nslots, why, i, slot & 0xff, w, head);
 	return done;
 }
@@ -897,18 +944,33 @@ unsigned int creative_ae7_ports_off(struct creative_chip *chip, u8 src_lo, u8 sr
  * headroom 0, What U Hear's and the speakers' source 2.0; the input select
  * (0x28 = 0: mic); mics 1 and 2 again; item 4 (0x32) 0x3f, then the
  * output's value (ae7_mux_out()).
+ * The AE-5 (its Windows capture, post_dsp): no stream 0x0c start and no
+ * remap walk here (stream 0x0c's slots stay the 8051's own: nothing for the
+ * gate to wait for, remapped counts as done); the switch chip's status
+ * (0xf0) read before the input select; after mic 1's configuration (no
+ * mic 2 there), the mic block's 0x18b098 / 0x18b09c read, their low five
+ * bits set to the INF's PcHMicGain 0x0c (Windows' generic input select,
+ * FUN_00018398, for a microphone input: the field replaced, the rest
+ * kept; 0x00 -> 0x0c, 0x40 -> 0x4c as captured) and written back.
  */
 static void ae7_dsp_loaded(struct ae9_tl *tl)
 {
 	struct ae9_cold *c = &tl->c;
 	struct creative_chip *chip = c->chip;
+	bool ae5 = ae9_is_ae5(chip);
+	u32 raw[2];
 
 	cold_chipio_write(c, 0x100e34, 0xf1000000);
 	tail_mic1_config(tl);
 	ae7_mic2_config(tl);
-	tl_stream_channels(c, AE9_STREAM_DSP_PROC, 6);
-	tl_stream_on(c, AE9_STREAM_DSP_PROC);
-	ae7_remap(c, true);
+	if (ae5) {
+		chip->ae7.remapped = AE7_REMAP_SLOTS;
+		chip->ae7.remap_head = 0xff;
+	} else {
+		tl_stream_channels(c, AE9_STREAM_DSP_PROC, 6);
+		tl_stream_on(c, AE9_STREAM_DSP_PROC);
+		ae7_remap(c, true);
+	}
 	ae7_dac(chip, AE7_SW, SW_HP, 0);
 	tl_set(tl, AE9_MID_FX_OUT, 0x29, 0);
 	tl_set(tl, AE9_MID_FX_OUT, 0x2a, 0);
@@ -916,14 +978,25 @@ static void ae7_dsp_loaded(struct ae9_tl *tl)
 	creative_ae9_gpio_set(chip, AE7_GPIO_AMP, false);
 	tl_set(tl, AE9_MID_MASTER, 0x0d, 0);
 	tl_set(tl, AE9_MID_MASTER, 0x0e, 0);
-	tl_ctl_param(c, CONTROL_PARAM_CONN_POINT_ID, 0x03);
-	cold_send(c, WIDGET_CHIP_CTRL, VENDOR_CHIPIO_PARAM_GET, CONTROL_PARAM_CONN_POINT_SR);
+	if (!ae5) {	/* the AE-5's Windows start (CrystalVoice off) has no selection here */
+		tl_ctl_param(c, CONTROL_PARAM_CONN_POINT_ID, 0x03);
+		cold_send(c, WIDGET_CHIP_CTRL, VENDOR_CHIPIO_PARAM_GET, CONTROL_PARAM_CONN_POINT_SR);
+	}
 	tl_set(tl, AE9_MID_FX_OUT, 0x3c, 0);
 	tl_set(tl, 0x31, 0x00, AE9_F_TWO);
 	tl_set(tl, AE9_MID_SPK_VOL, 0x00, AE9_F_TWO);
+	if (ae5 && creative_dsp_ca0113_read_checked(chip, AE7_SW, SW_STATUS, raw) < 0)
+		c->errs++;
 	ae7_dac(chip, AE7_SW, SW_INPUT, 0);
 	tail_mic1_config(tl);
-	ae7_mic2_config(tl);
+	if (ae5) {
+		cold_chipio_write(c, 0x18b098, (ae7_chipio_value(c, 0x18b098, 0x00) & ~AE5_MIC_GAIN_MASK) |
+				  AE5_PCH_MIC_GAIN);
+		cold_chipio_write(c, 0x18b09c, (ae7_chipio_value(c, 0x18b09c, 0x40) & ~AE5_MIC_GAIN_MASK) |
+				  AE5_PCH_MIC_GAIN);
+	} else {
+		ae7_mic2_config(tl);
+	}
 	ae7_dac(chip, AE7_SW, SW_MUX_OUT, AE7_SW_ON);
 	ae7_dac(chip, AE7_SW, SW_MUX_OUT, ae7_mux_out(chip));
 }
@@ -955,7 +1028,7 @@ static void ae7_asi_rate_wait(struct ae9_cold *c)
 			return;
 		usleep_range(1000, 1500);
 	}
-	dev_warn(c->chip->dev, "AE-7: ASI rate class reads 0x%02x, not 0x81\n", r & 0xff);
+	ae7_warn(c->chip, "ASI rate class reads 0x%02x, not 0x81\n", r & 0xff);
 }
 
 /*
@@ -965,6 +1038,8 @@ static void ae7_asi_rate_wait(struct ae9_cold *c)
  * tail_engine_start() but with the AE-7's pin group; the ASI rate class 1
  * (0x81) and its read-back; the switch chip's 0x2b = 0 (DSD route off).
  * The DAC answers from the pin group on: the expected-NACK window ends.
+ * The AE-5 keeps 0x2b at 0x3f (its board power-up's: Windows' AE-5 writes
+ * no 0x2b = 0 until its stop).
  */
 static void ae7_asi_pll(struct ae9_tl *tl)
 {
@@ -983,7 +1058,8 @@ static void ae7_asi_pll(struct ae9_tl *tl)
 	cold_send(c, WIDGET_CHIP_CTRL, AE9_VERB_CHIPIO_ASI_RATE, 0x81);
 	ae7_asi_rate_wait(c);
 	chip->ae7.asi_class = 0x81;	/* phase 2's rate switches write it only when it changes */
-	ae7_dac(chip, AE7_SW, SW_DSD, 0);
+	if (!ae9_is_ae5(chip))
+		ae7_dac(chip, AE7_SW, SW_DSD, 0);
 }
 
 /*
@@ -1010,14 +1086,29 @@ static void ae7_routes(struct ae9_cold *c)
  * 4, PLL/PMU 0x43 = 0xc7, the clock descriptors 0x1f101 (0x189000/04; the
  * AE-7 has no 0x189008), the rate descriptor 0x14004, 0x189028; the DAC's
  * input (48/01 = 0x80: 32-bit I2S) and clock (48/0a = 0x05); the pin
- * group; ASI 7
+ * group; ASI 7. The AE-5 (its Windows capture, routing): 48/01 = 0x80
+ * first, before ASI 4; 48/0a after the descriptors; no pin group (Windows'
+ * AE-5 writes it once, in its asi_pll).
  */
 static void ae7_i2s_96k(struct ae9_cold *c)
 {
 	static const u8 dac_in[][3] = {
 		{ AE7_DAC, K2M_INPUT, 0x80 }, { AE7_DAC, K2M_CLOCK, 0x05 },
 	};
+	bool ae5 = ae9_is_ae5(c->chip);
 
+	if (ae5) {
+		creative_dsp_ca0113_list_quiet(c->chip, dac_in, 1);
+		tl_ctl_param(c, CONTROL_PARAM_ASI, 4);
+		cold_pll_pmu_write(c, 0x43, 0xc7);
+		cold_chipio_write(c, 0x189000, 0x0001f101);
+		cold_chipio_write(c, 0x189004, 0x0001f101);
+		cold_chipio_write(c, 0x189024, 0x00014004);
+		cold_chipio_write(c, 0x189028, 0x0002000f);
+		creative_dsp_ca0113_list_quiet(c->chip, dac_in + 1, 1);
+		tl_ctl_param(c, CONTROL_PARAM_ASI, 7);
+		return;
+	}
 	tl_ctl_param(c, CONTROL_PARAM_ASI, 4);
 	cold_pll_pmu_write(c, 0x43, 0xc7);
 	cold_chipio_write(c, 0x189000, 0x0001f101);
@@ -1035,7 +1126,8 @@ static void ae7_i2s_96k(struct ae9_cold *c)
  * master trim at 0 dB; muted (48/07 read, bits 1:0 set); the volume. Ours:
  * the volume is the user's (at load the safe -36 dB), where Windows writes
  * 0 dB and its endpoint volume after; the DAC stays muted until the output
- * select and the gate (creative_ae7_unmute()).
+ * select and the gate (creative_ae7_unmute()). The AE-5's Windows start
+ * writes no DPLL bandwidth (48/0c): left at its power-on value.
  */
 static void ae7_dac_init(struct creative_chip *chip)
 {
@@ -1046,10 +1138,15 @@ static void ae7_dac_init(struct creative_chip *chip)
 		{ AE7_DAC, K2M_MASTER_TRIM, 0xff }, { AE7_DAC, K2M_MASTER_TRIM + 1, 0xff },
 		{ AE7_DAC, K2M_MASTER_TRIM + 2, 0xff }, { AE7_DAC, K2M_MASTER_TRIM + 3, 0x7f },
 	};
-	u8 att = chip->hu_mute ? 0xff : chip->hu_att;
+	u8 att = ae7_dac_vol(chip, chip->hu_mute ? 0xff : chip->hu_att);	/* the AE-5: 0 dB, as Windows' */
 	int bad;
 
-	bad = creative_dsp_ca0113_list_quiet(chip, init, ARRAY_SIZE(init));
+	if (ae9_is_ae5(chip)) {
+		bad = creative_dsp_ca0113_list_quiet(chip, init, 4);
+		bad += creative_dsp_ca0113_list_quiet(chip, init + 5, ARRAY_SIZE(init) - 5);
+	} else {
+		bad = creative_dsp_ca0113_list_quiet(chip, init, ARRAY_SIZE(init));
+	}
 	bad += ae7_dac07(chip, 0, K2M_MUTE);
 	bad += ae7_dac(chip, AE7_DAC, K2M_VOLUME_L, att);
 	bad += ae7_dac(chip, AE7_DAC, K2M_VOLUME_R, att);
@@ -1057,7 +1154,8 @@ static void ae7_dac_init(struct creative_chip *chip)
 	chip->ae7.amp_hold = false;	/* the routing checks the mute just written */
 	chip->ae7.att_sent = -1;	/* the volume step proper sends it again, checked */
 	if (bad)
-		dev_warn(chip->dev, "AE-7: %d DAC init command(s) not acknowledged (I2C NACK)\n", bad);
+		dev_warn(chip->dev, "%s: %d DAC init command(s) not acknowledged (I2C NACK)\n",
+			 ae7_short(chip), bad);
 }
 
 /*
@@ -1071,7 +1169,10 @@ static void ae7_dac_init(struct creative_chip *chip)
  * Ours also reads 48/07 back before the amp goes on (creative_ae7_amp_on():
  * Windows doesn't): an unconfirmed mute leaves the amp off and counts as a
  * failed verb of the start-up; the output select then fails too (the gate
- * stays shut) and the heartbeat mutes, checks and selects again.
+ * stays shut) and the heartbeat mutes, checks and selects again. The AE-5:
+ * no pin group at the end (Windows' AE-5 writes it once, in its asi_pll),
+ * and Windows' 48/0f / 48/10 = 0 after 0x18b03c not sent (ours: the
+ * volume step after the select writes the user's level).
  */
 static void ae7_routing(struct ae9_tl *tl)
 {
@@ -1089,7 +1190,8 @@ static void ae7_routing(struct ae9_tl *tl)
 	creative_ae9_gpio_set(chip, AE7_GPIO_LED, true);
 	cold_chipio_write(c, 0x18b03c, ae7_chipio_value(c, 0x18b03c, 0) & ~0x80U);
 	ae7_routes(c);
-	ae7_pll_group(c);
+	if (!ae9_is_ae5(chip))
+		ae7_pll_group(c);
 	tl_ctl_param(c, CONTROL_PARAM_ASI, 7);
 }
 

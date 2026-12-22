@@ -87,13 +87,13 @@ noise, so set the source to Linear PCM.
 
 **"... Leaving it alone; if a driver_override or new_id sent it here, remove
 that" in the kernel log** (0.12.16+): the driver was pointed at a card that
-isn't an AE-9 or an AE-7, usually by a copy of `00-ae9-override.rules` or
+isn't an AE-9, an AE-7 or an AE-5, usually by a copy of `00-ae9-override.rules` or
 `ae9-override.conf` edited for another card, or by hand through sysfs. The
 line names the card. The driver refuses it before touching it (nothing
 enabled, nothing written), but the override still keeps the card's own
-driver away. The AE-5, AE-5 Plus, Z, ZxR and Recon3D belong to the kernel's
-`snd_hda_intel` with its ca0132 codec driver (the AE-7 has its own line,
-below, and that driver hangs an AE-7 with an ASMedia bridge:
+driver away. The Z, ZxR and Recon3D belong to the kernel's
+`snd_hda_intel` with its ca0132 codec driver (the AE-7 and the AE-5 have
+their own lines, below; that driver hangs an AE-7 with an ASMedia bridge:
 [AE7.md](AE7.md#the-asmedia-bridge-and-the-kernels-driver)). To give
 the card back, remove the edited rule from
 `/etc/udev/rules.d/` or `/etc/modprobe.d/`, then (the address is the one in
@@ -121,6 +121,15 @@ kernel's own driver, `sudo ae9-ae7-enable --disable --stock` and reboot, but
 only with a Tsi381 bridge: that driver hangs the PC at boot on an AE-7 with
 an ASMedia bridge (next entry). If you never ran the script, look for a
 copied or edited override rule as in the entry above.
+
+**"Sound BlasterX AE-5 found: experimental support is off; see docs/AE5.md
+(run ae9-ae5-enable)" in the kernel log** (0.15.0+; "AE-5 Plus" on a Plus):
+an AE-5 was handed to this driver, but its AE-5 support isn't turned on
+(the `ae5` option isn't 1; 0 is the default). The driver leaves the card
+alone. Usually one of `ae9-ae5-enable`'s two files is missing
+(`ae9-ae5-enable --status` shows them). To use the AE-5 with this driver,
+run `sudo ae9-ae5-enable` and reboot ([AE5.md](AE5.md)); to give it back
+to the kernel's own driver, `sudo ae9-ae5-enable --disable` and reboot.
 
 **The PC hangs at boot with an AE-7** (the start stops or freezes; the log,
 if you get one, shows `Watchdog detected hard LOCKUP` with `snd_hda_intel`,
@@ -237,9 +246,17 @@ files to read in `~/ae9-dumps/ae9-report-<time>/` and one
     card, if any).
 - In "Driver state", "STALE" means a leftover route; the driver switches
   those off at the next Direct Mode start.
+- Since 0.15 the dump ends its chip part with "Router dump by the driver":
+  the router and its chip's tables, read by the driver itself (each value
+  three times; "glitch" or "unstable" marks reads that disagreed). With
+  music playing it leaves the router chip's larger tables out; for those,
+  stop the playback (or PipeWire) first. "# refused" there gives the
+  reason (a stream starting or stopping, the card coming back from a
+  suspend or switching to DSP mode): dump again a few seconds later. It
+  works on an AE-5 too (0.15).
 
 A quick health check any user can run, any time (0.12.11+):
-`amixer -c AE9 cget name='Driver Health'` (`-c AE7` on an AE-7). The first five of its nine
+`amixer -c AE9 cget name='Driver Health'` (`-c AE7` on an AE-7, `-c AE5` on an AE-5). The first five of its nine
 numbers (command timeouts, answers that never landed, answers from the wrong
 codec, unreadable ring pointer, DMA buffers kept) should be 0, and so should
 the ninth (late DAC I2C NACKs: DAC commands the DAC didn't acknowledge after

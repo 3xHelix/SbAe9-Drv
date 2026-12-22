@@ -54,10 +54,12 @@ Run the script again after updating the driver source (it replaces the old
 version). It also:
 
 - puts the command-line tools (`ae9-reload`, `ae9-hp-profile`,
-  `ae9-full-dump`, `ae9-get-firmware`, `ae9-ae7-enable` and the others the packages install) in
+  `ae9-full-dump`, `ae9-get-firmware`, `ae9-ae7-enable`, `ae9-ae5-enable` and the others the packages install) in
   `/usr/local/bin`; SbAe9-SBC's "Make custom profile…" needs `ae9-hp-profile`;
 - puts the firmware extractors `ae9-get-firmware` uses in
-  `/usr/local/share/creative-ae9/` (since 0.13.1);
+  `/usr/local/share/creative-ae9/` (since 0.13.1), and the AE-7's and AE-5's
+  opt-in files (`ae7/`, `ae5/` there) that `ae9-ae7-enable` and
+  `ae9-ae5-enable` copy to `/etc`;
 - installs `/etc/modules-load.d/creative-ae9.conf` (since 0.12.10), so the
   driver loads early at boot as with the packages (an existing file is left
   alone).
@@ -65,7 +67,8 @@ version). It also:
 `sudo scripts/dkms-install.sh --remove` takes it all out of DKMS. With the
 AE-7 support on, it first turns it off as the packages' removal does: an
 AE-7 with an ASMedia bridge, or one the script doesn't recognise, is parked
-([AE7.md](AE7.md#going-back)).
+([AE7.md](AE7.md#going-back)). With the AE-5 support on, it turns that
+off too (the kernel's driver runs the AE-5 again).
 `dkms status` shows what's built for which kernel, and
 `scripts/dkms-install.sh --check` (no root needed) shows what's installed for
 the running kernel, every copy of the module, which one loads and whether it
@@ -146,6 +149,20 @@ Everything about the AE-7 (what works, checking it, going back):
 [AE7.md](AE7.md). One Creative card per PC is the supported setup (0.14.1
 has the groundwork for two, not tested together yet).
 
+### The Sound BlasterX AE-5 / AE-5 Plus (experimental)
+
+The AE-5 has its own pair, also shipped inactive: `00-ae5-override.rules`
+(hands the AE-5 to this driver) and `ae5-override.conf` (the `ae5=1`
+option, plus the same fallback). `ae9-ae5-enable` puts them in
+`/etc/udev/rules.d/` and `/etc/modprobe.d/`:
+
+```sh
+sudo ae9-ae5-enable            # then reboot; --status shows what's installed, --disable takes them out
+```
+
+`--disable` gives the AE-5 back to the kernel's driver (nothing is
+parked). Everything about the AE-5: [AE5.md](AE5.md).
+
 ## 4. PipeWire profiles (stereo and 5.1)
 
 Without this PipeWire only gives the card its stereo fallback profiles. The
@@ -162,18 +179,22 @@ of "CA0132 Sound Core3D [Sound Blaster AE-7/AE-9] (Sound Blaster AE-9)").
 
 The AE-7 has its own pair, `creative-ae7.conf` and `89-ae7-pipewire.rules`
 (stereo, 5.1 with Direct Mode off, the mic and What U Hear; named "Sound
-Blaster AE-7"), copied the same way. Each rule only acts on a card this
-driver runs, so both are safe to install on any PC.
+Blaster AE-7"), copied the same way, and so does the AE-5:
+`creative-ae5.conf` and `89-ae5-pipewire.rules` (the AE-7's profiles;
+named "Sound BlasterX AE-5" or "AE-5 Plus"). Each rule only acts on a card
+this driver runs, so all three are safe to install on any PC.
 
-The packages also start the AE-9's outputs (and the AE-7's, since 0.13.0) at
+The packages also start the AE-9's outputs (and the AE-7's since 0.13.0,
+the AE-5's since 0.15.0) at
 -36 dB when WirePlumber has no saved volume for them: `config/50-ae9-safe-volume.conf` (WirePlumber 0.5,
 into `/usr/share/wireplumber/wireplumber.conf.d/`) or
 `config/51-ae9-safe-volume.lua` (WirePlumber 0.4's `main.lua.d`).
 
 `scripts/restore-stock-audio.sh` removes the driver and restores stock
-`snd_hda_intel` (and removes these files too, the AE-7's opt-in included;
-an AE-7 with an ASMedia bridge, or one the script doesn't recognise, is
-parked, `--stock` hands it to the stock driver).
+`snd_hda_intel` (and removes these files too, the AE-7's and AE-5's
+opt-ins included; an AE-7 with an ASMedia bridge, or one the script doesn't
+recognise, is parked, `--stock` hands it to the stock driver; an AE-5 goes
+back to the stock driver).
 
 ## Testing a new build
 

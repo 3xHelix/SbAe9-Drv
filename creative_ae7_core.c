@@ -12,6 +12,12 @@
 // driver_override (the opt-in udev rule, ae9-ae7-enable), and is run only
 // with the option ae7=1; with ae7=0 ae9_board_lookup() (core.c) refuses it.
 //
+// The AE-5 and AE-5 Plus (experimental, the option ae5=1 and
+// ae9-ae5-enable, the same way): the AE-7's board ops and sequences with the
+// AE-5's constants where its Windows capture (2026-12-16) differs
+// (ae9_is_ae5(); creative_ae7.h's AE5_*), its own identify checks
+// (creative_ae5_bringup_check(), creative_ae5_codecs_check()).
+//
 
 #include "creative_ae7.h"
 
@@ -27,6 +33,21 @@ MODULE_PARM_DESC(ae7, "Sound Blaster AE-7, experimental: 0 = leave an AE-7 alone
 
 /* the AE-7's level (AE7_MODE_*): set at each bring-up (creative_ae7_level()) */
 int ae9_ae7_mode;
+
+/*
+ * ae5= (the probe guard reads it): 0 = an AE-5 / AE-5 Plus sent here is
+ * refused, the default; 1 = run it; any other value is off, as 0: the
+ * probe guard takes the card only with 1 and creative_ae5_bringup_check()
+ * checks the same (whole-0.15 review N6: ae5=2 used to pass the guard
+ * and then fail the probe). A plain on/off as ae7=, not an address
+ * as zxr=: the AE-5's PCI subsystems (1102:0051, 1102:0191) are its own,
+ * where the ZxR shares 1102:0010 with the Z; the bring-up then checks the
+ * card's own IDs (BAR2+0x4, codec 1's subsystem) before it writes anything
+ * else, so a ZxR (codec 0x11020033) is never taken for one.
+ */
+int ae9_ae5_opt;
+module_param_named(ae5, ae9_ae5_opt, int, 0444);
+MODULE_PARM_DESC(ae5, "Sound BlasterX AE-5 / AE-5 Plus support, experimental, opt-in: 0 = leave an AE-5 alone (default), 1 = run it (any other value: off); ae9-ae5-enable sets it (docs/AE5.md)");
 
 #ifdef AE9_TEST
 /*
@@ -159,8 +180,10 @@ static void creative_ae7_defaults(struct creative_chip *chip)
 	chip->hu_att = AE7_ATT_DEFAULT;			/* -36 dB */
 	chip->hu_att_out[0] = chip->hu_att_out[1] = AE7_ATT_DEFAULT;
 	chip->hu_mute = 0;
-	chip->ae7.out = 1;				/* headphones (s3boun3t's ACM) */
-	chip->hu_output = 1;
+	/* headphones (s3boun3t's ACM); the AE-5 the speakers, its Windows
+	 * start's output */
+	chip->ae7.out = ae9_is_ae5(chip) ? 0 : 1;
+	chip->hu_output = chip->ae7.out;
 	chip->ae7.gain = AE7_GAIN_DEFAULT;		/* Low */
 	chip->ae7.filter = 0;				/* Fast, the K2M's power-on filter */
 	chip->dac_filter = 0;
@@ -187,6 +210,7 @@ static void creative_ae7_defaults(struct creative_chip *chip)
  */
 static int creative_ae7_identify_only(struct creative_chip *chip)
 {
+	u32 want = ae9_is_ae5(chip) ? AE5_CODEC_SSID(chip->board->subsys) : AE7_CODEC_SSID;
 	u32 ssid = 0;
 	int ret;
 
@@ -205,11 +229,12 @@ static int creative_ae7_identify_only(struct creative_chip *chip)
 					   &ssid);
 out:
 	creative_hda_writel(chip, AZX_REG_GCTL, 0);	/* the controller back in reset */
-	dev_info(chip->dev, "AE-7 identify only (ae7_test=1): BAR2+0x4 0x%08x, BAR2+0x8 0x%x, STATESTS mask 0x%x (want 0x%x), codec 1 subsystem 0x%08x (want 0x%08x)%s; nothing else done. Load without ae7_test to run it\n",
-		 chip->bar2_id[2], chip->ae7.bar2_rev, chip->codec_mask, AE7_CODEC_MASK, ssid,
-		 AE7_CODEC_SSID,
+	dev_info(chip->dev, "%s identify only (ae7_test=1): BAR2+0x4 0x%08x, BAR2+0x8 0x%x, STATESTS mask 0x%x (want 0x%x), codec 1 subsystem 0x%08x (want 0x%08x)%s; nothing else done. Load without ae7_test to run it\n",
+		 ae7_short(chip), chip->bar2_id[2], chip->ae7.bar2_rev, chip->codec_mask,
+		 AE7_CODEC_MASK, ssid, want,
 		 ret < 0 ? ", controller reset FAILED" :
-		 chip->codec_mask == AE7_CODEC_MASK && ssid == AE7_CODEC_SSID ? ": an AE-7, answering" :
+		 chip->codec_mask == AE7_CODEC_MASK && ssid == want ?
+		 (ae9_is_ae5(chip) ? ": an AE-5, answering" : ": an AE-7, answering") :
 		 ": NOT as expected");
 	return -ENODEV;
 }
@@ -233,7 +258,7 @@ static int creative_ae7_bringup_check(struct creative_chip *chip, bool *do_reset
 	u32 rev = creative_ext_readl(chip, AE7_BAR2_REV);
 
 	if (ae9_ae7_opt < 1 || ae9_ae7_opt > AE7_OPT_MAX) {
-		dev_err(chip->dev, "AE-7: ae7=%d is not a valid value (0 off, 1 on): leaving the card alone\n",
+		ae7_err(chip, "ae7=%d is not a valid value (0 off, 1 on): leaving the card alone\n",
 			ae9_ae7_opt);
 		return -ENODEV;
 	}
@@ -246,7 +271,7 @@ static int creative_ae7_bringup_check(struct creative_chip *chip, bool *do_reset
 	chip->ae7.bar2_rev = rev;
 	chip->ae7.thd_row = (rev >> 2) & 7;
 	if ((id & AE7_BAR2_ID_MASK) != AE7_BAR2_ID_WANT) {
-		dev_err(chip->dev, "AE-7: BAR2+0x4 reads 0x%08x, not an AE-7's 0x0081xxxx: leaving the card alone\n",
+		ae7_err(chip, "BAR2+0x4 reads 0x%08x, not an AE-7's 0x0081xxxx: leaving the card alone\n",
 			id);
 		return -ENODEV;
 	}
@@ -268,8 +293,84 @@ static int creative_ae7_codecs_check(struct creative_chip *chip)
 	creative_ae9_icw_send_verb(chip, creative_ae9_verb(1, 1, AC_VERB_GET_SUBSYSTEM_ID, 0), &ssid);
 	if (chip->codec_mask == AE7_CODEC_MASK && ssid == AE7_CODEC_SSID)
 		return 0;
-	dev_err(chip->dev, "AE-7: codec mask 0x%x (want 0x%x), codec 1 subsystem 0x%08x (want 0x%08x): stopping\n",
+	ae7_err(chip, "codec mask 0x%x (want 0x%x), codec 1 subsystem 0x%08x (want 0x%08x): stopping\n",
 		chip->codec_mask, AE7_CODEC_MASK, ssid, AE7_CODEC_SSID);
+	return -ENODEV;
+}
+
+/* an AE-5 family ID (BAR2+0x4's high half, a PCI subsystem): the AE-5's or the AE-5 Plus's */
+static bool ae5_family_id(u32 sub)
+{
+	return sub == CREATIVE_SUBSYS_AE5 || sub == CREATIVE_SUBSYS_AE5_PLUS;
+}
+
+/*
+ * The AE-5's first step (hw_bringup()'s bringup_check op), as the AE-7's:
+ * ae5= must be 1; BAR2+0x4 read before any write, its high half an AE-5's
+ * (the AE-5 Plus's capture: 0x01910002, Windows reads it too); the AE-7's
+ * defaults, the level ae7= would give (creative_ae7_level(): one level for
+ * the driver), no bus reset unless bus_reset=1 (Windows' AE-5 start has
+ * none: its codec reported 0x11020191 at once). BAR2+0x8 (0x2 on the
+ * tester's card) is logged, not used: the AE-5's THD block is fixed.
+ */
+static int creative_ae5_bringup_check(struct creative_chip *chip, bool *do_reset)
+{
+	u32 id = creative_ext_readl(chip, AE7_BAR2_ID);
+	u32 rev = creative_ext_readl(chip, AE7_BAR2_REV);
+
+	if (ae9_ae5_opt != 1) {
+		dev_err(chip->dev, "AE-5: ae5=%d is not a valid value (0 off, 1 on): leaving the card alone\n",
+			ae9_ae5_opt);
+		return -ENODEV;
+	}
+	ae9_ae7_mode = creative_ae7_level();
+	creative_ae7_defaults(chip);
+	*do_reset = bus_reset > 0;
+	chip->bar2_id[2] = id;		/* ae9_bar2_alive() reads it again (after the bus reset, if any) */
+	chip->ae7.bar2_rev = rev;
+	chip->ae7.thd_row = 0;		/* not used on the AE-5 (ae7_thd()) */
+	if (!ae5_family_id(id >> 16)) {
+		dev_err(chip->dev, "AE-5: BAR2+0x4 reads 0x%08x, not an AE-5's 0x0051xxxx or 0x0191xxxx: leaving the card alone\n",
+			id);
+		return -ENODEV;
+	}
+	dev_info(chip->dev, "%s (experimental%s): BAR2+0x4 0x%08x (board revision 0x%02x), BAR2+0x8 0x%x, bus reset %s\n",
+		 chip->board->subsys == CREATIVE_SUBSYS_AE5_PLUS ? "AE-5 Plus" : "AE-5",
+		 ae9_ae7_mode == AE7_MODE_DIRECT ? "" : ", a test level", id, id & 0xff, rev,
+		 *do_reset ? "on (bus_reset=1)" : "off");
+	if ((id >> 16) != chip->board->subsys)
+		dev_info(chip->dev, "AE-5: BAR2+0x4 names subsystem 0x%04x, the PCI subsystem is 0x%04x: run as an AE-5 (both are)\n",
+			 id >> 16, chip->board->subsys);
+#ifdef AE9_TEST
+	if (ae9_ae7_mode == AE7_MODE_IDENTIFY)
+		return creative_ae7_identify_only(chip);
+#endif
+	return 0;
+}
+
+/*
+ * after the codec detect: codec 1 alone, its subsystem ID an AE-5's
+ * (0x11020191 on the AE-5 Plus; 0x11020051 expected on the AE-5, unseen:
+ * either is taken). With the PCI subsystem the probe guard checked
+ * (0x0051 / 0x0191), this is the second of the two IDs the AE-5 is known
+ * by: the Recon3D, Z and ZxR share its PCI device (1102:0012), never these
+ * codec IDs (the ZxR's 0x11020033).
+ */
+static int creative_ae5_codecs_check(struct creative_chip *chip)
+{
+	u32 ssid = 0;
+
+	creative_ae9_icw_send_verb(chip, creative_ae9_verb(1, 1, AC_VERB_GET_SUBSYSTEM_ID, 0), &ssid);
+	if (chip->codec_mask == AE7_CODEC_MASK && (ssid >> 16) == PCI_VENDOR_ID_CREATIVE &&
+	    ae5_family_id(ssid & 0xffff)) {
+		if (ssid != AE5_CODEC_SSID(chip->board->subsys))
+			dev_info(chip->dev, "AE-5: codec 1 subsystem 0x%08x on PCI subsystem 0x%04x: run as an AE-5 (both are)\n",
+				 ssid, chip->board->subsys);
+		return 0;
+	}
+	dev_err(chip->dev, "AE-5: codec mask 0x%x (want 0x%x), codec 1 subsystem 0x%08x (want 0x%08x or 0x%08x): not an AE-5, stopping\n",
+		chip->codec_mask, AE7_CODEC_MASK, ssid, AE5_CODEC_SSID(CREATIVE_SUBSYS_AE5),
+		AE5_CODEC_SSID(CREATIVE_SUBSYS_AE5_PLUS));
 	return -ENODEV;
 }
 
@@ -405,7 +506,7 @@ static void creative_ae7_spdif_src_recheck(struct creative_chip *chip)
 	if (chip->ae7.src_recheck && chip->ae7.src_want && chip->ae7.src_sent == 1) {
 		chip->ae7.src_sent = -1;
 		creative_ae7_spdif_source(chip, true);
-		dev_info(chip->dev, "AE-7: optical mirror: SPDIF1_SOURCE sent again at the first playback after the bring-up (it read 0x%x, holds %d)\n",
+		ae7_info(chip, "optical mirror: SPDIF1_SOURCE sent again at the first playback after the bring-up (it read 0x%x, holds %d)\n",
 			 chip->ae7.src_was, chip->ae7.src_sent);
 	}
 	WRITE_ONCE(chip->ae7.src_recheck, false);
@@ -440,12 +541,13 @@ static void creative_ae7_post_fw(struct creative_chip *chip)
 		dev_info(chip->dev, "fw_split: boot handshake %s (%d)\n",
 			 ret ? "INCOMPLETE" : "complete", ret);
 	}
-	ae9_streams_drain(chip, "before the AE-7 start-up, left by an earlier run");
+	ae9_streams_drain(chip, ae9_is_ae5(chip) ? "before the AE-5 start-up, left by an earlier run" :
+			  "before the AE-7 start-up, left by an earlier run");
 	ae7_lanes_apply(chip);		/* ae7_lanes= for the start-up's walk */
 	creative_ae7_tail(chip, &tail);
 	creative_dsp_chipio_read(chip, 0x100e30, &dbg);
-	dev_info(chip->dev,
-		 "AE-7: start-up done: %u SCP msgs (%u failed, %u skipped), %u verbs (%u failed); DBGCNTL 0x%08x\n",
+	ae7_info(chip,
+		 "start-up done: %u SCP msgs (%u failed, %u skipped), %u verbs (%u failed); DBGCNTL 0x%08x\n",
 		 tail.msgs, tail.msg_err, tail.msg_skipped, tail.verbs, tail.verb_err, dbg);
 	creative_ae9_dsp_health(chip, dbg);
 	creative_ae9_tail_resend(chip, &tail);
@@ -522,7 +624,7 @@ static int ae7_bind_checked(struct creative_chip *chip, u16 format)
 	ae9_8051_wait_idle(chip, "AE-7: after the bind");
 	got = ae9_8051_xram_byte(chip, AE9_8051_LINK_HOST_FMT);
 	if (got >= 0 && got != (format & 0xff)) {
-		dev_info(chip->dev, "AE-7: router chip kept the old stream format (0x%02x, stream 0x%02x): unbind and bind again\n",
+		ae7_info(chip, "router chip kept the old stream format (0x%02x, stream 0x%02x): unbind and bind again\n",
 			 got, format & 0xff);
 		creative_ae7_unbind(chip);
 		ae9_8051_wait_idle(chip, "AE-7: after the repair unbind");
@@ -546,7 +648,7 @@ void creative_ae7_stream_start(struct creative_chip *chip, u16 format)
 	creative_ae7_stream_unmute(chip);
 	creative_ae7_hold_off(chip);
 	got = ae7_bind_checked(chip, format);
-	dev_info(chip->dev, "AE-7: playback start, format 0x%04x (router chip 0x%02x%s)\n",
+	ae7_info(chip, "playback start, format 0x%04x (router chip 0x%02x%s)\n",
 		 format, got & 0xff, got == (format & 0xff) ? "" : ", WRONG");
 }
 
@@ -621,6 +723,22 @@ static const char *ae7_rbw(char *buf, size_t n, int v)
 }
 
 /*
+ * The AE-5's volume after its path changed (into Direct Mode, back to DSP
+ * mode), the DAC muted: the level moves between converter 0x02 and the DAC
+ * (ae7_dac_vol()), so it is sent again for the output selected (the gate
+ * then reads the new DAC bytes back). Not acknowledged: att_sent stays -1
+ * and the heartbeat sends it again.
+ */
+static void ae5_path_volume(struct creative_chip *chip)
+{
+	if (!ae9_is_ae5(chip))
+		return;
+	chip->ae7.att_sent = -1;
+	if (chip->ae7.out_sent >= 0)
+		creative_ae7_volume(chip, chip->ae7.out_sent);
+}
+
+/*
  * A stream's start in Direct Mode (from its prepare: the stream not
  * running), in Windows' AE-7 order (capture B: 13 starts at 48 kHz, the
  * first after the switch with the clock, the 12 others without, all else
@@ -665,7 +783,7 @@ static int ae7_direct_start(struct creative_chip *chip, const struct ae7_rate *r
 
 	if (change && creative_ae7_mute_checked(chip)) {
 		chip->ae7.path_fails++;
-		dev_warn(chip->dev, "AE-7: Direct Mode at %u Hz refused: the DAC's mute isn't confirmed (48/07); nothing switched\n",
+		ae7_warn(chip, "Direct Mode at %u Hz refused: the DAC's mute isn't confirmed (48/07); nothing switched\n",
 			 row->rate);
 		return -EIO;
 	}
@@ -684,7 +802,7 @@ static int ae7_direct_start(struct creative_chip *chip, const struct ae7_rate *r
 	s18 = creative_ae7_dsp_out_off(chip, &bad);
 	if (!chip->ae7.direct || s18) {
 		if (chip->ae7.direct)
-			dev_warn(chip->dev, "AE-7: Direct Mode: the DSP's output (stream 0x18) found running (Active 0x%02x): stopped\n",
+			ae7_warn(chip, "Direct Mode: the DSP's output (stream 0x18) found running (Active 0x%02x): stopped\n",
 				 s18 & 0xff);
 		chip->ae7.direct = true;
 		ae9_8051_wait_idle(chip, "AE-7: after stream 0x18's stop");
@@ -717,7 +835,7 @@ static int ae7_direct_start(struct creative_chip *chip, const struct ae7_rate *r
 	else
 		snprintf(clk, sizeof(clk), "I2S %s/%s", ae7_rbw(c1, sizeof(c1), chip->ae7.i2s_clk),
 			 ae7_rbw(c2, sizeof(c2), chip->ae7.i2s_rate));
-	dev_info(chip->dev, "AE-7: Direct Mode, %u Hz (%s), format 0x%04x: router chip 0x%02x, %u of %u slots, DAC 48/01 0x%02x 48/0a 0x%02x, pin 0x43 %s, %s%s, %u DSP route(s) left on a DAC port switched off; %s\n",
+	ae7_info(chip, "Direct Mode, %u Hz (%s), format 0x%04x: router chip 0x%02x, %u of %u slots, DAC 48/01 0x%02x 48/0a 0x%02x, pin 0x43 %s, %s%s, %u DSP route(s) left on a DAC port switched off; %s\n",
 		 row->rate, row->spdif ? "S/PDIF input" : "I2S", format, got & 0xff, walked,
 		 chip->ae7.walk_want, chip->ae7.dac01 & 0xff, chip->ae7.dac0a & 0xff,
 		 ae7_rbw(p43, sizeof(p43), chip->ae7.pin43), clk, change ? ", switched" : "", off,
@@ -728,6 +846,7 @@ static int ae7_direct_start(struct creative_chip *chip, const struct ae7_rate *r
 	if (!chip->fx.direct) {
 		creative_ae7_fx_direct(chip, true);
 		creative_ae7_fx_apply(chip);
+		ae5_path_volume(chip);
 	}
 	/* the DAC's lock is waited for from here (creative_ae7_unmute()) */
 	chip->ae7.lock_from = jiffies;
@@ -755,15 +874,24 @@ static int ae7_direct_leave(struct creative_chip *chip)
 
 	if (creative_ae7_mute_checked(chip)) {
 		chip->ae7.path_fails++;
-		dev_warn(chip->dev, "AE-7: Direct Mode off refused: the DAC's mute isn't confirmed (48/07); nothing switched\n");
+		ae7_warn(chip, "Direct Mode off refused: the DAC's mute isn't confirmed (48/07); nothing switched\n");
 		return -EIO;
 	}
 	chip->ae7.path_ok = false;
 	chip->ae7.path_switches++;
 	/* Windows zeroes the effects before SetDirect(0) and sends the output
-	 * block after it (W2): a bracket with fx.direct still on, one after */
+	 * block after it (W2): a bracket with fx.direct still on, one after
+	 * (the AE-5's first one: 80/04 = 1.0, ae7.leaving). The AE-5 sends
+	 * the first one only with SBX on (cruise D); with SBX off there are
+	 * no effects to zero and Windows sends none (own card 2026-12-20,
+	 * 01:59:50). fx.sbx can't change here: the SBX switch is locked
+	 * while fx.direct is on */
 	chip->ae7.block_sent = false;
-	creative_ae7_fx_apply(chip);
+	if (!ae9_is_ae5(chip) || READ_ONCE(chip->fx.sbx)) {
+		chip->ae7.leaving = true;
+		creative_ae7_fx_apply(chip);
+		chip->ae7.leaving = false;
+	}
 	creative_ae7_direct_stop(chip);
 	bad = creative_ae7_dsp_path(chip);
 	ae9_8051_wait_idle(chip, "AE-7: after the DSP path");
@@ -783,8 +911,9 @@ static int ae7_direct_leave(struct creative_chip *chip)
 	if (!chip->ae7.direct) {
 		creative_ae7_fx_direct(chip, false);
 		creative_ae7_fx_apply(chip);
+		ae5_path_volume(chip);
 	}
-	dev_info(chip->dev, "AE-7: Direct Mode off: DSP path at 96 kHz, DAC 48/01 0x%02x 48/0a 0x%02x, %u host slot(s) left on a DAC port switched off; %s\n",
+	ae7_info(chip, "Direct Mode off: DSP path at 96 kHz, DAC 48/01 0x%02x 48/0a 0x%02x, %u host slot(s) left on a DAC port switched off; %s\n",
 		 chip->ae7.dac01 & 0xff, chip->ae7.dac0a & 0xff, off,
 		 chip->ae7.path_ok ? "path confirmed" :
 		 "path NOT confirmed: the DAC stays muted, the next stream leaves Direct Mode again");
@@ -813,7 +942,7 @@ static int ae7_dsp_rebuild(struct creative_chip *chip, unsigned int ch)
 
 	if (creative_ae7_mute_checked(chip)) {
 		chip->ae7.path_fails++;
-		dev_warn(chip->dev, "AE-7: %u-channel stream refused: the DAC's mute isn't confirmed (48/07); nothing switched\n",
+		ae7_warn(chip, "%u-channel stream refused: the DAC's mute isn't confirmed (48/07); nothing switched\n",
 			 ch);
 		return -EIO;
 	}
@@ -832,7 +961,7 @@ static int ae7_dsp_rebuild(struct creative_chip *chip, unsigned int ch)
 	if (!chip->ae7.path_ok)
 		chip->ae7.path_fails++;
 	chip->ae7.dsp_ch = chip->ae7.path_ok ? 0 : chip->ae7.dsp_ch;
-	dev_info(chip->dev, "AE-7: stream now %u channels (was %u): DSP path rebuilt, %u DSP route(s) left on a DAC port switched off; %s\n",
+	ae7_info(chip, "stream now %u channels (was %u): DSP path rebuilt, %u DSP route(s) left on a DAC port switched off; %s\n",
 		 ch, chip->in05_ch, off, chip->ae7.path_ok ? "path confirmed" :
 		 "path NOT confirmed: the DAC stays muted, the next stream rebuilds again");
 	/* the DSP's output block again, as after Direct Mode off */
@@ -853,7 +982,7 @@ static int ae7_lanes_rewalk(struct creative_chip *chip)
 	unsigned int n;
 
 	if (creative_ae7_mute_checked(chip)) {
-		dev_warn(chip->dev, "AE-7: ae7_lanes= not applied: the DAC's mute isn't confirmed (48/07)\n");
+		ae7_warn(chip, "ae7_lanes= not applied: the DAC's mute isn't confirmed (48/07)\n");
 		return -EIO;
 	}
 	if (!ae7_lanes_apply(chip))
@@ -861,7 +990,7 @@ static int ae7_lanes_rewalk(struct creative_chip *chip)
 	mutex_lock(&chip->replay_mutex);
 	n = creative_ae7_remap(chip);
 	mutex_unlock(&chip->replay_mutex);
-	dev_info(chip->dev, "AE-7: ae7_lanes=%02x,%02x,%02x,%02x,%02x,%02x (%s): stream 0x0c's slots walked again, %u of %u\n",
+	ae7_info(chip, "ae7_lanes=%02x,%02x,%02x,%02x,%02x,%02x (%s): stream 0x0c's slots walked again, %u of %u\n",
 		 chip->ae7.lane_port[0], chip->ae7.lane_port[1], chip->ae7.lane_port[2],
 		 chip->ae7.lane_port[3], chip->ae7.lane_port[4], chip->ae7.lane_port[5],
 		 memcmp(chip->ae7.lane_port, ae7_lane_win, AE7_REMAP_SLOTS) ? "custom" : "Windows'",
@@ -901,7 +1030,7 @@ static int ae7_play_start(struct creative_chip *chip, const struct ae7_rate *row
 	if (chip->ae7.sw_dsd) {
 		if (ae7_dac(chip, AE7_SW, SW_DSD, 0)) {
 			chip->ae7.path_fails++;
-			dev_warn(chip->dev, "AE-7: playback refused: the switch chip's DSD route off (30/2b = 0) isn't acknowledged; nothing switched\n");
+			ae7_warn(chip, "playback refused: the switch chip's DSD route off (30/2b = 0) isn't acknowledged; nothing switched\n");
 			return -EIO;
 		}
 		chip->ae7.sw_dsd = false;
@@ -925,7 +1054,7 @@ static int ae7_play_start(struct creative_chip *chip, const struct ae7_rate *row
 		if (err < 0)
 			return err;
 	}
-	if (READ_ONCE(ae7_lanes_gen) != chip->ae7.lanes_gen) {
+	if (READ_ONCE(ae7_lanes_gen) != chip->ae7.lanes_gen && !ae9_is_ae5(chip)) {
 		err = ae7_lanes_rewalk(chip);
 		if (err < 0)
 			return err;
@@ -962,7 +1091,7 @@ int creative_ae7_play_start(struct creative_chip *chip, unsigned int rate, u16 f
 	int err;
 
 	if (!row) {
-		dev_info(chip->dev, "AE-7: %u Hz refused (it plays %s)\n", rate,
+		ae7_info(chip, "%u Hz refused (it plays %s)\n", rate,
 			 ae9_ae7_mode >= AE7_MODE_DIRECT ? "44.1/48/88.2/96/192/384 kHz" : "48 kHz");
 		return -EINVAL;
 	}
@@ -1067,7 +1196,7 @@ int creative_ae7_dsd_start(struct creative_chip *chip)
 	if (creative_ae7_mute_checked(chip)) {
 		chip->ae7.path_fails++;
 		mutex_unlock(&chip->ae7.path_mutex);
-		dev_warn(chip->dev, "AE-7: DSD64 refused: the DAC's mute isn't confirmed (48/07); nothing switched\n");
+		ae7_warn(chip, "DSD64 refused: the DAC's mute isn't confirmed (48/07); nothing switched\n");
 		return -EIO;
 	}
 	creative_ae7_hold_off(chip);
@@ -1117,7 +1246,7 @@ int creative_ae7_dsd_start(struct creative_chip *chip)
 	if (!chip->ae7.path_ok)
 		chip->ae7.path_fails++;
 	WRITE_ONCE(chip->dsd_active, true);	/* the trigger reads it */
-	dev_info(chip->dev, "AE-7: DSD64: native DSD on (DSD_U32_BE 2 ch at %u Hz = 2.8224 MHz, link format 0x%04x): router chip 0x%02x, DAC 48/01 0x%02x 48/0a 0x%02x, pin 0x43 %s, %u DSP route(s) left on a DAC port switched off; %s\n",
+	ae7_info(chip, "DSD64: native DSD on (DSD_U32_BE 2 ch at %u Hz = 2.8224 MHz, link format 0x%04x): router chip 0x%02x, DAC 48/01 0x%02x 48/0a 0x%02x, pin 0x43 %s, %u DSP route(s) left on a DAC port switched off; %s\n",
 		 AE7_DSD_RATE, AE7_DSD_FMT, got & 0xff, chip->ae7.dac01 & 0xff,
 		 chip->ae7.dac0a & 0xff, ae7_rbw(p43, sizeof(p43), chip->ae7.pin43), ports,
 		 chip->ae7.path_ok ? "path confirmed; the DAC unmutes once the stream runs" :
@@ -1184,11 +1313,11 @@ void creative_ae7_dsd_stop(struct creative_chip *chip, bool reachable)
 	sw_on = chip->ae7.sw_dsd;
 	mutex_unlock(&chip->ae7.path_mutex);
 	if (!muted) {
-		dev_warn(chip->dev, "AE-7: DSD64 stop: the DAC's mute isn't confirmed (48/07): the heartbeat sends it again; %d other DAC/switch command(s) not acknowledged; the next start sets the path up again%s\n",
+		ae7_warn(chip, "DSD64 stop: the DAC's mute isn't confirmed (48/07): the heartbeat sends it again; %d other DAC/switch command(s) not acknowledged; the next start sets the path up again%s\n",
 			 bad, sw_on ? " (the switch chip's 30/2b = 0 first)" : "");
 		creative_ae7_kick(chip);
 	} else if (bad) {
-		dev_warn(chip->dev, "AE-7: DSD64 stop: %d DAC/switch command(s) not acknowledged; the DAC stays muted, the next start sets the path up again%s\n",
+		ae7_warn(chip, "DSD64 stop: %d DAC/switch command(s) not acknowledged; the DAC stays muted, the next start sets the path up again%s\n",
 			 bad, sw_on ? " (the switch chip's 30/2b = 0 first)" : "");
 	}
 }
@@ -1250,7 +1379,10 @@ static void ae7_tick(struct creative_chip *chip)
 		}
 	}
 
-	if (want_out != chip->ae7.out_sent) {
+	/* (Line Out Virtualization moving the headphones between
+	 * their jack and the Front jack is a switch too, Windows' whole select) */
+	if (want_out != chip->ae7.out_sent ||
+	    (want_out == 1 && creative_ae7_lov_want(chip) != chip->ae7.lov_sent)) {
 		/* the Rear/C-Sub converters first, then the DAC */
 		if (creative_ae7_conv_mute(chip) || ae7_dac07(chip, 0, K2M_MUTE)) {
 			bad++;
@@ -1313,12 +1445,12 @@ static void ae7_tick(struct creative_chip *chip)
 	    READ_ONCE(chip->ae7.direct_want) != chip->ae7.start_direct) {
 		if (!chip->ae7.direct_want && !creative_ae7_dsp_rate(chip->pcm_start_rate, ae9_ae7_mode)) {
 			if (!chip->ae7.stay_logged)
-				dev_info(chip->dev, "AE-7: Direct Mode off: the stream plays at %u Hz, which only Direct Mode plays; it stays in Direct Mode until it stops\n",
+				ae7_info(chip, "Direct Mode off: the stream plays at %u Hz, which only Direct Mode plays; it stays in Direct Mode until it stops\n",
 					 chip->pcm_start_rate);
 			chip->ae7.stay_logged = true;
 		} else if (chip->ae7.direct_want && (chip->pcm_start_fmt & 0xf) == 5) {
 			if (!chip->ae7.stay_logged)
-				dev_info(chip->dev, "AE-7: Direct Mode on: the stream plays 6 channels, which only DSP mode plays; it stays in DSP mode until it stops\n");
+				ae7_info(chip, "Direct Mode on: the stream plays 6 channels, which only DSP mode plays; it stays in DSP mode until it stops\n");
 			chip->ae7.stay_logged = true;
 		} else if (creative_ae7_mute_checked(chip)) {
 			bad++;
@@ -1326,7 +1458,7 @@ static void ae7_tick(struct creative_chip *chip)
 			/* the old path stays as it is (and confirmed) until the
 			 * re-prepare switches; the gate waits for that start */
 			chip->pcm_start_sent = 0;
-			dev_info(chip->dev, "AE-7: Direct Mode %s: DAC muted, the stream restarts on the new path\n",
+			ae7_info(chip, "Direct Mode %s: DAC muted, the stream restarts on the new path\n",
 				 chip->ae7.direct_want ? "on" : "off");
 			if (!READ_ONCE(chip->unloading))
 				queue_work(chip->wq, &chip->pb_restart_work);
@@ -1347,7 +1479,7 @@ done:
 	if (bad) {
 		retry = true;
 		if (chip->ae7.vol_fails++ == 10)
-			dev_warn(chip->dev, "AE-7: DAC commands still not acknowledged after 10 tries; left until the next change\n");
+			ae7_warn(chip, "DAC commands still not acknowledged after 10 tries; left until the next change\n");
 	} else if (!retry) {
 		chip->ae7.vol_fails = 0;
 	}
@@ -1623,7 +1755,7 @@ static int ae7_input_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
 	if (v == chip->ae7.input) {
 		ret = 0;
 	} else if (chip->capture_substream) {
-		dev_info_ratelimited(chip->dev, "AE-7: Multipurpose Input Select refused: a recording is open (close it first)\n");
+		ae7_info_ratelimited(chip, "Multipurpose Input Select refused: a recording is open (close it first)\n");
 		ret = -EBUSY;
 	} else {
 		chip->ae7.input = v;
@@ -1737,8 +1869,8 @@ static int ae7_direct_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv
 		return -ENODEV;
 	if (v == chip->ae7.direct_want)
 		return 0;
-	WRITE_ONCE(chip->ae7.direct_want, v);
-	dev_info(chip->dev, "AE-7: Direct Mode Switch %s (%s)\n", v ? "on" : "off",
+	WRITE_ONCE(chip->ae7.direct_want, v);	/* (Line Out Virtualization follows it) */
+	ae7_info(chip, "Direct Mode Switch %s (%s)\n", v ? "on" : "off",
 		 READ_ONCE(chip->dsd_active) && !v ? "the native DSD64 stream stops" :
 		 chip->ae7.bound ? "the playing stream restarts on it" : "from the next stream");
 	/* native DSD64 plays in Direct Mode only (the AE-9's rule, fx.c): its
@@ -1757,6 +1889,48 @@ static const struct snd_kcontrol_new ae7_direct_control = {
 	.info = snd_ctl_boolean_mono_info,
 	.get = ae7_direct_get,
 	.put = ae7_direct_put,
+};
+
+/*
+ * "Line Out Virtualization Switch" on the AE-5 and, since 0.15, the AE-7
+ * (the AE-9's control name; Sound Blaster Command's "Apply Headphone
+ * Virtualization to Line Out", in both cards' guides):
+ * on, with Headphones selected and Direct Mode Switch off, the DSP's
+ * headphone mode plays on the Front jack and the headphone jack is
+ * silent (creative_ae7_select(): Windows' select with HeadphoneOutput =
+ * 1). The heartbeat switches (the DAC muted, the gate after it); the
+ * level is the headphones'. Off at load; alsactl restores it.
+ */
+static int ae7_lov_get(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
+{
+	uv->value.integer.value[0] = READ_ONCE(((struct creative_chip *)snd_kcontrol_chip(kc))->lo_virt);
+	return 0;
+}
+
+static int ae7_lov_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
+{
+	struct creative_chip *chip = snd_kcontrol_chip(kc);
+	bool v = !!uv->value.integer.value[0];
+
+	if (creative_ae9_dead(chip))
+		return -ENODEV;
+	if (v == chip->lo_virt)
+		return 0;
+	WRITE_ONCE(chip->lo_virt, v);
+	dev_info(chip->dev, "%s: Line Out Virtualization %s%s\n", ae9_is_ae5(chip) ? "AE-5" : "AE-7",
+		 v ? "on" : "off",
+		 READ_ONCE(chip->ae7.out) != 1 ? " (takes effect on headphones)" :
+		 READ_ONCE(chip->ae7.direct_want) ? " (takes effect with Direct Mode off)" : "");
+	creative_ae7_kick(chip);
+	return 1;
+}
+
+static const struct snd_kcontrol_new ae7_lov_control = {
+	.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
+	.name = "Line Out Virtualization Switch",
+	.info = snd_ctl_boolean_mono_info,
+	.get = ae7_lov_get,
+	.put = ae7_lov_put,
 };
 
 static const struct snd_kcontrol_new ae7_controls[] = {
@@ -1822,12 +1996,17 @@ static void creative_ae7_controls_add(struct creative_chip *chip)
 	chip->ae7.out_ctl = kc[2];
 	chip->ae7.gain_ctl = kc[3];
 	chip->ae7.filter_ctl = kc[4];
+	/* Direct Mode (the AE-5: 48-384 kHz). Not on the AE-5: Multipurpose
+	 * Input Select (its 30/28 = 0x3f picks the front-panel mic, not a line
+	 * in: the AE-7's would be wrong there) */
 	if (ae9_ae7_mode >= AE7_MODE_DIRECT) {
 		chip->ae7.direct_ctl = snd_ctl_new1(&ae7_direct_control, chip);
 		if (snd_ctl_add(chip->card, chip->ae7.direct_ctl) < 0)
 			chip->ae7.direct_ctl = NULL;
-		ae7_line_in_controls_add(chip);
+		if (!ae9_is_ae5(chip))
+			ae7_line_in_controls_add(chip);
 	}
+	snd_ctl_add(chip->card, snd_ctl_new1(&ae7_lov_control, chip));	/* the AE-5's, the AE-7's (0.15) */
 	chip->answer_ctl = snd_ctl_new1(&answer_control, chip);
 	if (snd_ctl_add(chip->card, chip->answer_ctl) < 0)
 		chip->answer_ctl = NULL;
@@ -1915,7 +2094,7 @@ static void ae7_plugs_read(struct creative_chip *chip)
 			chip->ae7.plugs |= BIT(i);
 		else
 			chip->ae7.plugs &= ~BIT(i);
-		dev_info(chip->dev, "AE-7: card %s jack: %s\n", ae7_jacks[i].name,
+		ae7_info(chip, "card %s jack: %s\n", ae7_jacks[i].name,
 			 first ? (now ? "plugged (at load)" : "empty (at load)") :
 			 now ? "plugged" : "unplugged");
 		kc = READ_ONCE(chip->ae7.plug_ctl[i]);
@@ -2020,7 +2199,8 @@ static void ae7_sd_off(struct creative_chip *chip, unsigned int base)
  * reach a handler that no longer acknowledges it), the start's stop
  * (converter 0x02 unbound; in Direct Mode stream 0x14 stopped); a
  * recording's the same way (kit 10: input stream 0, then Windows' record
- * stop, ADC 0x07 unbound; the AE-9's part of this step); kit 11: then
+ * stop, ADC 0x07 unbound; the AE-9's part of this step; the mic
+ * monitor's hold of ADC 0x07 too, with no recording); kit 11: then
  * Voice Clarity's route out and the mic connections back at 96 kHz
  * (creative_ae9_cv_down(), as the AE-9's step). The DSP streams are the
  * power-down's (Windows' stop).
@@ -2037,7 +2217,24 @@ static void creative_ae7_streams_down(struct creative_chip *chip)
 		ae7_sd_off(chip, AE7_CAP_SD);
 		creative_ae9_capture_seq(chip, false);
 		chip->cap_start_sent = 0;
+	} else if (chip->cv.mon_bound) {
+		/* the mic monitor holding ADC 0x07 (no recording started):
+		 * the AE-9's step, Windows' record stop, on ADC 0x07 even
+		 * with a Line-In recording open but not prepared (cap_adc
+		 * 0x08: the stop would unbind its ADC, leaving the
+		 * monitor's bound; the same mix-up 0d417b7 fixed in the
+		 * close; whole-0.15 review N2). Under path_mutex, as the
+		 * open that sets cap_adc */
+		u8 adc;
+
+		mutex_lock(&chip->ae7.path_mutex);
+		adc = chip->cap_adc;
+		chip->cap_adc = 0;
+		creative_ae9_capture_seq(chip, false);
+		chip->cap_adc = adc;
+		mutex_unlock(&chip->ae7.path_mutex);
 	}
+	chip->cv.mon_bound = false;
 	creative_ae9_cv_down(chip);
 }
 
@@ -2061,7 +2258,8 @@ static void creative_ae7_quiesce(struct creative_chip *chip)
  * (the start-up set Windows' boot values: step 1, +3 dB; the next
  * recording's level block then ends at the user's level); kit 11:
  * CrystalVoice as the AE-9's resume (the start-up sent its boot table,
- * switches off; resume_work() marked the presets unsent and the route out)
+ * switches off; resume_work() marked the presets unsent and the route out);
+ * the mic monitor (resume_work() marked ADC 0x07 unbound)
  */
 static void creative_ae7_resumed(struct creative_chip *chip)
 {
@@ -2070,8 +2268,13 @@ static void creative_ae7_resumed(struct creative_chip *chip)
 		creative_ae9_mic_level_apply(chip);
 	if (chip->cv.on)
 		creative_ae9_cv_apply(chip);	/* takes path_mutex (the fx_lock op) */
+	if (chip->cv.monitor) {		/* the mic monitor, as the AE-9's resume */
+		mutex_lock(&chip->ae7.path_mutex);
+		creative_ae9_mic_monitor_apply(chip);
+		mutex_unlock(&chip->ae7.path_mutex);
+	}
 	snd_power_change_state(chip->card, SNDRV_CTL_POWER_D0);
-	dev_info(chip->dev, "AE-7: resume done, output %s, volume att 0x%02x%s, DAC %s\n",
+	ae7_info(chip, "resume done, output %s, volume att 0x%02x%s, DAC %s\n",
 		 chip->hu_output ? "headphones" : "speakers", chip->hu_att,
 		 chip->hu_mute ? " (muted)" : "", chip->ae7.unmuted ? "unmuted" : "still muted");
 }
@@ -2105,6 +2308,10 @@ static void creative_ae7_remap_show(struct seq_file *m, struct creative_chip *ch
 	unsigned int k, same = 0;
 	int s;
 
+	if (ae9_is_ae5(chip)) {
+		seq_puts(m, "AE-5 router remap: none (Windows' AE-5 walks no slots: stream 0x0c's stay the 8051's own)\n");
+		return;
+	}
 	seq_printf(m, "AE-7 router remap: %u of %u slots at the last walk (head 0x%02x, %u ms after the stream's start; %u walk(s) since load); stream 0x0c now:",
 		   chip->ae7.remapped, AE7_REMAP_SLOTS, chip->ae7.remap_head,
 		   chip->ae7.remap_ms, chip->ae7.remap_walks);
@@ -2185,10 +2392,15 @@ static void creative_ae7_state_show(struct seq_file *m, struct creative_chip *ch
 	static const char * const gain[] = { "Low", "Normal", "High" };
 	static const char * const filt[] = { "Fast", "Slow", "Minimum Phase" };
 
-	seq_printf(m, "board: Sound Blaster AE-7 (experimental, ae7=%d, level %d), BAR2+0x4 0x%08x, BAR2+0x8 0x%x (DAC row %u)\n",
-		   ae9_ae7_opt, ae9_ae7_mode, chip->bar2_id[2], chip->ae7.bar2_rev, chip->ae7.thd_row);
-	seq_printf(m, "AE-7: output %s (sent %d, pins %d), gain %s (sent %d), filter %s (sent %d), volume att 0x%02x%s (sent %d; speakers 0x%02x, headphones 0x%02x%s), DAC %s (gate refusals %u)%s, selects %u\n",
-		   chip->hu_output ? "headphones" : "speakers", chip->ae7.out_sent,
+	if (ae9_is_ae5(chip))
+		seq_printf(m, "board: %s (experimental, ae5=%d, level %d; the AE-7's code with the AE-5's constants), BAR2+0x4 0x%08x, BAR2+0x8 0x%x (not used)\n",
+			   chip->board->name, ae9_ae5_opt, ae9_ae7_mode, chip->bar2_id[2],
+			   chip->ae7.bar2_rev);
+	else
+		seq_printf(m, "board: Sound Blaster AE-7 (experimental, ae7=%d, level %d), BAR2+0x4 0x%08x, BAR2+0x8 0x%x (DAC row %u)\n",
+			   ae9_ae7_opt, ae9_ae7_mode, chip->bar2_id[2], chip->ae7.bar2_rev, chip->ae7.thd_row);
+	seq_printf(m, "%s: output %s (sent %d, pins %d), gain %s (sent %d), filter %s (sent %d), volume att 0x%02x%s (sent %d; speakers 0x%02x, headphones 0x%02x%s), DAC %s (gate refusals %u)%s, selects %u\n",
+		   ae7_short(chip), chip->hu_output ? "headphones" : "speakers", chip->ae7.out_sent,
 		   chip->ae7.pins_state, gain[chip->ae7.gain % AE7_GAINS], chip->ae7.gain_sent,
 		   filt[chip->ae7.filter % AE7_FILTERS], chip->ae7.filter_sent, chip->hu_att,
 		   chip->hu_mute ? " muted" : "", chip->ae7.att_sent, chip->hu_att_out[0],
@@ -2196,6 +2408,11 @@ static void creative_ae7_state_show(struct seq_file *m, struct creative_chip *ch
 		   chip->ae7.mute_owed ? "mute NOT confirmed (the heartbeat sends it again)" :
 		   chip->ae7.unmuted ? "unmuted" : "MUTED", chip->ae7.gate_blocks,
 		   chip->ae7.amp_hold ? ", headphone amp HELD OFF" : "", chip->ae7.selects);
+	seq_printf(m, "%s: Line Out Virtualization Switch %s (in effect: %s; selected: %s)\n",
+		   ae9_is_ae5(chip) ? "AE-5" : "AE-7",
+		   chip->lo_virt ? "on" : "off", creative_ae7_lov_want(chip) ? "yes" : "no",
+			   chip->ae7.out_sent == 1 && chip->ae7.lov_sent ?
+			   "the headphones on the Front jack" : "no");
 	seq_printf(m, "AE-7 path: %s, clocks at %u Hz, ASI class 0x%02x, %s; Direct Mode Switch %s; playback %u ch (DSP path's last %u ch); stream 0x05 slots %u of %u, stream 0x14 %s; DAC 48/01 %s 48/0a %s 48/0b %s 48/40 %s (last read-backs); switches %u, failed %u\n",
 		   chip->ae7.dsd_path ? "native DSD64 (Direct Mode)" :
 		   chip->ae7.direct ? "Direct Mode" : "DSP mode", chip->ae7.path_rate,
@@ -2208,12 +2425,18 @@ static void creative_ae7_state_show(struct seq_file *m, struct creative_chip *ch
 		   ae7_rb(b01, sizeof(b01), chip->ae7.dac01), ae7_rb(b0a, sizeof(b0a), chip->ae7.dac0a),
 		   ae7_rb(b0b, sizeof(b0b), chip->ae7.dac0b), ae7_rb(b40, sizeof(b40), chip->ae7.dac40),
 		   chip->ae7.path_switches, chip->ae7.path_fails);
-	seq_printf(m, "AE-7 output block: %s (last: %s; %u since load)%s%s; Speaker Config code 0x80/0x04 per item 2.0 8, 2.1 2, 4.0 5, 4.1 6, 5.1 8\n",
+	seq_printf(m, "AE-7 output block: %s (last: %s; %u since load)%s%s; Speaker Config code 0x80/0x04 per item %s\n",
 		   !chip->ae7.fx_armed ? "not armed yet" :
 		   chip->ae7.block_sent ? "sent" : "NOT sent (the gate waits in DSP mode)",
 		   chip->ae7.block_kind ? chip->ae7.block_kind : "none", chip->ae7.blocks,
 		   chip->ae7.fx_pending ? ", a bracket pending" : "",
-		   chip->ae7.cal_pending ? ", the speakers' levels and delays pending" : "");
+		   chip->ae7.cal_pending ? ", the speakers' levels and delays pending" : "",
+		   ae9_is_ae5(chip) ? "2.0 8 (1 with SBX on), 2.1 2, 4.0 5, 4.1 6, 5.1 8 (X-Bass held off with a sub)" :
+		   "2.0 8 (1 with SBX on), 2.1 2, 4.0 5, 4.1 6, 5.1 8");
+	if (ae9_is_ae5(chip))
+		seq_printf(m, "AE-5 volume: %s\n", ae7_level_on_conv(chip) ?
+			   "DSP mode: the DAC at 0 dB, the level on converter 0x02 (and 0x03/0x04, DSP 0x32)" :
+			   "Direct Mode: the level on the DAC (48/0f / 48/10), converter 0x02 at 0 dB");
 	seq_printf(m, "AE-7 Rear/C-Sub converters 0x03/0x04: %s, level amp 0x%02x fine 0x%02x%s\n",
 		   chip->ae7.conv_on ? "unmuted" :
 		   chip->hu_output ? "muted (headphones)" : "muted (the DAC's gate)",
@@ -2243,6 +2466,35 @@ static void creative_ae7_state_show(struct seq_file *m, struct creative_chip *ch
 static const struct ae9_board_ops ae7_ops = {
 	.bringup_check	= creative_ae7_bringup_check,
 	.codecs_check	= creative_ae7_codecs_check,
+	.bar2_init	= creative_ae7_bar2_init,
+	.predownload	= creative_ae7_predownload,
+	.post_fw	= creative_ae7_post_fw,
+	.power_down	= creative_ae7_power_down,
+	.streams_down	= creative_ae7_streams_down,
+	.quiesce	= creative_ae7_quiesce,
+	.tick		= creative_ae7_tick,
+	.controls_add	= creative_ae7_controls_add,
+	.pcm_init	= creative_ae7_pcm_init,
+	.resumed	= creative_ae7_resumed,
+	.state_show	= creative_ae7_state_show,
+	.fx_out_block	= creative_ae7_fx_out_block,
+	.fx_out_done	= creative_ae7_fx_out_done,
+	.fx_lock	= creative_ae7_fx_lock,
+	.probe_done	= creative_ae7_probe_done,
+	.unsol		= creative_ae7_unsol,
+	.rirb_irq	= creative_ae7_rirb_irq,
+	.cancel_works	= creative_ae7_cancel_works,
+	.spdif_source	= creative_ae7_spdif_source,
+	.dsd_exit	= creative_ae7_dsd_exit,
+};
+
+/*
+ * The AE-5's: the AE-7's but for its identify checks (the start-up and
+ * everything after it tell the boards apart with ae9_is_ae5())
+ */
+static const struct ae9_board_ops ae5_ops = {
+	.bringup_check	= creative_ae5_bringup_check,
+	.codecs_check	= creative_ae5_codecs_check,
 	.bar2_init	= creative_ae7_bar2_init,
 	.predownload	= creative_ae7_predownload,
 	.post_fw	= creative_ae7_post_fw,
@@ -2304,9 +2556,10 @@ const struct ae9_board ae9_board_ae9 = {
  *	distances: the AE-9's controls; the output block sends the user's).
  *	Not yet: AE9_CAP_SURROUND (the jack map, L5/L51).
  * Kit 11: CrystalVoice on the AE-9's controls and code (AE9_CAP_CV; its
- *	boot table in creative_ae7_tail()). Not yet: AE9_CAP_MIC_MON (the
- *	DSP's mic monitor, 0x80/0x0d: Windows' AE-7 "listen" is a host loop,
- *	the DSP monitor never captured).
+ *	boot table in creative_ae7_tail()). 0.15: AE9_CAP_MIC_MON (the DSP's
+ *	mic monitor, 0x80/0x0d, the AE-9's and AE-5's code: Windows' AE-7
+ *	"listen" is a host loop and its start-up sends 0x0d = 0, so ours, as
+ *	on the AE-9 and the AE-5, whose card runs it, 2026-12-20).
  * TODO(ae7 P3): the pin 0x11 headset probe (4.11, P15). No LED control: Sound
  *	Blaster Command has none on the AE-7 (W7); GPIO pin 1 stays at Windows' on.
  */
@@ -2321,8 +2574,9 @@ const struct ae9_board ae9_board_ae9 = {
  * on ADC 0x08, W6; level 4's controls, creative_ae7_controls_add()); kit
  * 12: the speaker setup (AE9_CAP_SPK_SETUP) and optical out
  * (AE9_CAP_OPTICAL, PCM device 4); native DSD64 in Direct Mode
- * (AE9_CAP_DSD, pcm_dsd with ae7_dsd). Not yet: the encoder, the mic monitor; their
- * caps stay off (docs/dev/AE7.md lists what each needs).
+ * (AE9_CAP_DSD, pcm_dsd with ae7_dsd); 0.15: the DSP's mic monitor
+ * (AE9_CAP_MIC_MON). Not yet: the encoder; its cap stays off
+ * (docs/dev/AE7.md lists what it needs).
  * AE7_BOARD_CAPS (creative_ae9_board.h): tools/tablesc's glue uses the same.
  */
 const struct ae9_board ae9_board_ae7 = {
@@ -2331,4 +2585,32 @@ const struct ae9_board ae9_board_ae7 = {
 	.caps = AE7_BOARD_CAPS,
 	.bar2_id = CREATIVE_SUBSYS_AE7,
 	.ops = &ae7_ops,
+};
+
+/*
+ * The AE-5 and AE-5 Plus (ae5=1; one board to every driver,
+ * SB1740): DSP-mode playback (stereo or 6 channels, 44.1-96 kHz) on the
+ * speakers (Front, Rear, C/Sub jacks) and the headphones, Master volume,
+ * Headphone Gain, DAC Filter, SBX / EQ / Speaker Config, recording from the
+ * Mic In / Line In jack (as a mic) and What U Hear, CrystalVoice, the
+ * DSP's mic monitor (AE5_BOARD_CAPS). Named as Creative names them ("Card Model", the
+ * card's short and long name); the ALSA card ID is "AE5" for both, set by
+ * the probe (ALSA would take "Plus", the name's last word).
+ */
+const struct ae9_board ae9_board_ae5 = {
+	.subsys = CREATIVE_SUBSYS_AE5,
+	.name = "Sound BlasterX AE-5",
+	.caps = AE5_BOARD_CAPS,
+	.bar2_id = CREATIVE_SUBSYS_AE5,
+	.ops = &ae5_ops,
+	.ae5 = true,
+};
+
+const struct ae9_board ae9_board_ae5_plus = {
+	.subsys = CREATIVE_SUBSYS_AE5_PLUS,
+	.name = "Sound BlasterX AE-5 Plus",
+	.caps = AE5_BOARD_CAPS,
+	.bar2_id = CREATIVE_SUBSYS_AE5_PLUS,
+	.ops = &ae5_ops,
+	.ae5 = true,
 };

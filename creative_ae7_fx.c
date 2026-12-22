@@ -12,7 +12,8 @@
 // (creative_ae7_preset_held(): port map, 30/2e, 30/30, THD, trim, 96/29-2a,
 // the pins on a change, 0x18b03c) and an output block for the path:
 // - Direct Mode (W2 seq 18627-18773): 80/04 = 8.0, X-Bass, 17 = 80 Hz,
-//   8f/01 = 0, 1f, 15 = 0;
+//   8f/01 = 0, 1f, 15 = 0; switched on from the headphones the speakers'
+//   levels and delays before 80/04 (capture A), as the AE-5's;
 // - headphones with Headphone Virtualization (W2 seq 23971-24473): the
 //   AE-9's headphone block (levels and delays 0, 6+6: the DSP refuses
 //   channels 7/8 on the AE-7 too, its error reply at seq 24294), 80/04 = 0;
@@ -38,21 +39,25 @@
 #include "creative_ae7.h"
 
 /*
- * Speaker Config on the AE-7 (the AE-9's control and items, fx->spk):
- * MASTERCONTROL 0x80/0x04 as Windows sent it for each (W2 seq 21615,
- * 22173, 22713, 23253, 23793) and whether the config has a sub (bass
- * redirect 96/15 = 1.0, then 1a-1d). 2.0 is 8.0 on the AE-7 ("Stereo";
- * the AE-9's table has 1.0), the settled value of every Windows bracket.
+ * Speaker Config on the AE-7 and AE-5 (the AE-9's control and items,
+ * fx->spk): MASTERCONTROL 0x80/0x04 is fx.c's fx_spk_cfg() since 0.15, the
+ * one rule of all three boards (2.0 = 1.0 with SBX on, 8.0 with SBX off;
+ * 2.1 / 4.0 / 4.1 / 5.1 = 2.0 / 5.0 / 6.0 / 8.0 either way; the AE-7's
+ * W2 seq 21615, 22173, 22713, 23253, 23793 and its SBX-on brackets, the
+ * AE-5's cruise A and own card, the AE-9's captures: see there). Until
+ * 0.15 the AE-7 had its own table (2.0 = 8.0 always) and the AE-5 the
+ * AE-9's codes with SBX on, 8.0 for every config with SBX off. Here: only
+ * whether the config has a sub (bass redirect 96/15 = 1.0, then 1a-1d; no
+ * X-Bass crossover 96/19 / 96/17 in the block, as Windows').
  */
 static const struct ae7_spk {
-	u8 cfg;
 	bool sub;
 } ae7_spk[] = {
-	{ 8, false },	/* 2.0 */
-	{ 2, true },	/* 2.1 */
-	{ 5, false },	/* 4.0 */
-	{ 6, true },	/* 4.1 */
-	{ 8, true },	/* 5.1 */
+	{ false },	/* 2.0 */
+	{ true },	/* 2.1 */
+	{ false },	/* 4.0 */
+	{ true },	/* 4.1 */
+	{ true },	/* 5.1 */
 };
 
 #define AE7_SPK_DEFAULT	0		/* Speaker Config 2.0 on the AE-7 (design decision 7) */
@@ -79,8 +84,8 @@ static void ae7_fx_xbass(struct creative_chip *chip, bool lvl)
 void creative_ae7_fx_out_block(struct creative_chip *chip)
 {
 	struct creative_ae9_fx *fx = &chip->fx;
-	const struct ae7_spk *spk = &ae7_spk[spk_idx(fx)];
-	unsigned int i;
+	unsigned int i, idx = spk_idx(fx);
+	const struct ae7_spk *spk = &ae7_spk[idx];
 
 	BUILD_BUG_ON(ARRAY_SIZE(ae7_spk) != ARRAY_SIZE(spk_cfgs));
 	lockdep_assert_held(&chip->ae7.path_mutex);
@@ -89,8 +94,32 @@ void creative_ae7_fx_out_block(struct creative_chip *chip)
 	if (chip->ae7.out_sent >= 0)
 		creative_ae7_preset_held(chip, chip->ae7.out_sent == 1);
 	if (fx->direct) {
-		chip->ae7.block_kind = "Direct Mode";
-		fx_send(chip, FX_MID_MASTER, 0x04, fx_f32(8, 1), true);
+		/* into Direct Mode on the headphones, the speakers' levels 0,
+		 * delays 0 / 100 us before 80/04 = 8.0 (the DSP held the
+		 * headphone block's zeros): the AE-7's capture A, all four
+		 * switches on from the headphones (30/2e = 3f; 02:35:33.121,
+		 * 02:36:26.422, 02:37:28.300, 02:41:23.153: 96/21-26 = 0, 31-32
+		 * = 0, 33-36 = 1.0e-4, then 80/04), as the AE-5's (cruise A A12
+		 * / A17, cruise D D06 / D13). On the speakers none (the DSP
+		 * holds the speaker setup already: the AE-7's W2 23:17:36, a
+		 * speaker select in Direct Mode; the AE-5's D06 and its switch
+		 * in Direct Mode). Sent, they aren't the user's speaker setup:
+		 * cal_pending makes the next speaker-type block in DSP mode
+		 * send that again. Direct Mode off's first bracket
+		 * (ae7.leaving): no levels; 80/04 = 1.0 on the AE-5 (sent only
+		 * with SBX on: ae7_direct_leave()), 8.0 on the AE-7 (W2
+		 * 23:18:38.770, SBX off: Windows sends none there, 8.0 is the
+		 * value the DSP holds) */
+		chip->ae7.block_kind = chip->ae7.leaving ? "Direct Mode, leaving" : "Direct Mode";
+		if (!chip->ae7.leaving && chip->ae7.out_sent == 1) {
+			for (i = 0; i < 6; i++)
+				fx_send(chip, FX_MID_OUT, 0x21 + i, 0, false);
+			for (i = 0; i < 6; i++)
+				fx_send(chip, FX_MID_OUT, 0x31 + i, i < 2 ? 0 : fx_f32(1, 10000), false);
+			chip->ae7.cal_pending = true;
+		}
+		fx_send(chip, FX_MID_MASTER, 0x04,
+			fx_f32(chip->ae7.leaving && ae9_is_ae5(chip) ? 1 : 8, 1), true);
 		ae7_fx_xbass(chip, true);
 	} else if (fx_hp_virt(chip)) {
 		chip->ae7.block_kind = "headphones, DSP mode";
@@ -120,11 +149,14 @@ void creative_ae7_fx_out_block(struct creative_chip *chip)
 				fx_send(chip, FX_MID_OUT, 0x31 + i, spk_delay_val(chip, i), false);
 			chip->ae7.cal_pending = false;
 		}
-		fx_send(chip, FX_MID_MASTER, 0x04, fx_f32(spk->cfg, 1), true);
+		fx_send(chip, FX_MID_MASTER, 0x04, fx_f32(fx_spk_cfg(chip, idx), 1), true);
 		if (!spk->sub)
 			ae7_fx_xbass(chip, true);
 	}
-	fx_send(chip, FX_MID_OUT, 0x18, fx_f32(fx_eff(fx) && fx->on[FX_BASS], 1), false);
+	/* X-Bass on: 18 = 1.0; held off on the AE-5's speakers with a sub
+	 * (fx.c's fx_bass_held(): Windows' AE-5 5.1 blocks) */
+	fx_send(chip, FX_MID_OUT, 0x18,
+		fx_f32(fx_eff(fx) && fx->on[FX_BASS] && !fx_bass_held(chip), 1), false);
 	fx_send(chip, FX_MID_SPKEQ, 0x01, 0, false);
 	fx_hp_sync_locked(chip, false);
 	/* bass redirection: "Bass Redirect Switch" in a config with a sub (on
@@ -193,7 +225,7 @@ void creative_ae7_fx_apply(struct creative_chip *chip)
 	fx_apply_all_locked(chip);
 	creative_dsp_chipio_addr_invalidate();
 	mutex_unlock(&chip->replay_mutex);
-	dev_info(chip->dev, "AE-7: output block (%s), Speaker Config %s, SBX %s%s\n",
+	ae7_info(chip, "output block (%s), Speaker Config %s, SBX %s%s\n",
 		 chip->ae7.block_kind, spk_names[spk_idx(&chip->fx)], chip->fx.sbx ? "on" : "off",
 		 chip->ae7.out_sent < 0 ? "; the output not selected (the heartbeat selects again)" : "");
 }

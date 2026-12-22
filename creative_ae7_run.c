@@ -66,8 +66,12 @@ void creative_ae7_bar2_init(struct creative_chip *chip)
 
 	bar2_init_w(chip, AE9_BAR2_CTL, AE7_BAR2_CTL_1C & 0xffff);
 	bar2_init_w(chip, AE9_BAR2_CTL, AE7_BAR2_CTL_1C);
-	dev_info(chip->dev, "AE-7: BAR2 init done, BAR2+0x4=0x%08x (Windows: 0x00810009), 0x1c=0x%08x (Windows: 0x00880680)\n",
-		 creative_ext_readl(chip, AE9_BAR2_ID), creative_ext_readl(chip, AE9_BAR2_CTL));
+	if (ae9_is_ae5(chip))	/* the AE-5's BAR2 init is the AE-7's, write for write */
+		dev_info(chip->dev, "AE-5: BAR2 init done, BAR2+0x4=0x%08x (Windows' AE-5 Plus: 0x01910002), 0x1c=0x%08x (Windows: 0x00880680)\n",
+			 creative_ext_readl(chip, AE9_BAR2_ID), creative_ext_readl(chip, AE9_BAR2_CTL));
+	else
+		ae7_info(chip, "BAR2 init done, BAR2+0x4=0x%08x (Windows: 0x00810009), 0x1c=0x%08x (Windows: 0x00880680)\n",
+			 creative_ext_readl(chip, AE9_BAR2_ID), creative_ext_readl(chip, AE9_BAR2_CTL));
 }
 
 /* ------------------------------------------------------------------ */
@@ -95,11 +99,25 @@ static const u8 ae7_thd_c3[3][2] = {
 	{ 0xff, 0x02 }, { 0x01, 0x01 }, { 0x00, 0x02 },
 };
 
-/* the THD block: 48/0d (compensation on), C2 (0x16/0x17) and C3's low byte 0, C3's high byte */
+/*
+ * the THD block: 48/0d (compensation on), C2 (0x16/0x17) and C3's low byte
+ * 0, C3's high byte. The AE-5's (its Windows capture: the speaker selects
+ * at its start, the headphone select at 22:26:00; the in-tree driver's
+ * ae5_ca0113_output_presets but for 48/19 on the headphones): 48/0d =
+ * 0x40 on the speakers (compensation off), 0x00 on the headphones; 48/17 =
+ * 0; 48/19 = 0x00 / 0x02; no 48/16, 48/18, no BAR2+0x8 row
+ */
 static int ae7_thd(struct creative_chip *chip, bool hp)
 {
 	u8 row = chip->ae7.thd_row < ARRAY_SIZE(ae7_thd_c3) ? chip->ae7.thd_row : 0;
 	int bad;
+
+	if (ae9_is_ae5(chip)) {
+		bad = ae7_dac(chip, AE7_DAC, K2M_THD_BYPASS, hp ? 0x00 : AE5_THD_SPK);
+		bad += ae7_dac(chip, AE7_DAC, K2M_THD_C2 + 1, 0x00);
+		bad += ae7_dac(chip, AE7_DAC, K2M_THD_C3 + 1, hp ? AE5_THD_C3_HP : 0x00);
+		return bad;
+	}
 
 	bad = ae7_dac(chip, AE7_DAC, K2M_THD_BYPASS, 0x00);
 	bad += ae7_dac(chip, AE7_DAC, K2M_THD_C2, 0x00);
@@ -153,11 +171,11 @@ static void ae7_blk_end(struct ae9_blk *b, const char *what, bool locked)
 	}
 	creative_dsp_chipio_addr_invalidate();
 	if (b->errs || b->msg_err || !chip->dsp_done)
-		dev_info(chip->dev, "%s, %u verbs (%u errors), %u SCP msgs (%u failed)\n",
-			 what, b->verbs, b->errs, b->msgs, b->msg_err);
+		dev_info(chip->dev, "%s%s, %u verbs (%u errors), %u SCP msgs (%u failed)\n",
+			 AE9_LBL(chip, what), b->verbs, b->errs, b->msgs, b->msg_err);
 	else
-		ae9_dbg(chip, "%s, %u verbs (%u errors), %u SCP msgs (%u failed)\n",
-			what, b->verbs, b->errs, b->msgs, b->msg_err);
+		ae9_dbg(chip, "%s%s, %u verbs (%u errors), %u SCP msgs (%u failed)\n",
+			AE9_LBL(chip, what), b->verbs, b->errs, b->msgs, b->msg_err);
 }
 
 /* a pin's control read (Windows reads it before each write: answer not used), then written */
@@ -264,16 +282,16 @@ static int ae7_amp_on(struct creative_chip *chip, bool locked)
 	v = creative_dsp_ca0113_read_checked(chip, AE7_DAC, K2M_FILTER_MUTE, raw);
 	if (v < 0 || (v & K2M_MUTE) != K2M_MUTE) {
 		if (!chip->ae7.amp_hold && v < 0)
-			dev_warn(chip->dev, "AE-7: DAC mute not confirmed (48/07 not read back, %d): headphone amp left off\n",
+			ae7_warn(chip, "DAC mute not confirmed (48/07 not read back, %d): headphone amp left off\n",
 				 v);
 		else if (!chip->ae7.amp_hold)
-			dev_warn(chip->dev, "AE-7: DAC mute not confirmed (48/07 reads 0x%02x): headphone amp left off\n",
+			ae7_warn(chip, "DAC mute not confirmed (48/07 reads 0x%02x): headphone amp left off\n",
 				 v);
 		chip->ae7.amp_hold = true;
 		return -EIO;
 	}
 	if (chip->ae7.amp_hold)
-		dev_info(chip->dev, "AE-7: DAC mute confirmed (48/07 0x%02x): headphone amp on\n", v);
+		ae7_info(chip, "DAC mute confirmed (48/07 0x%02x): headphone amp on\n", v);
 	chip->ae7.amp_hold = false;
 	ae7_gpio(chip, AE7_GPIO_AMP, true);
 	return 0;
@@ -310,7 +328,8 @@ static u32 ae7_blk_chipio_value(struct ae9_blk *b, u32 addr, u32 fallback)
  * items, pin loop and SetSpeakerMode), in its order:
  * - the DSP's output muted while it switches (runtime selects; Windows'
  *   audio service around every later select);
- * - the port map 0x58 (ChipIO param 13: 0x58 in every mode on the AE-7);
+ * - the port map 0x58 (ChipIO param 13: 0x58 in every mode on the AE-7;
+ *   the AE-5's: 0xa4 speakers, 0xa1 headphones);
  * - headphones: item 0xc (0x2e = 0x3f), item 0xb = 0: the headphone path
  *   on (0x30 = 0x3f), the THD block (headphone row byte), the trim = the
  *   headphone gain, DSP 0x96 req 0x29/0x2a = 1.0; item 0xf: GPIO pin 0
@@ -333,30 +352,64 @@ static u32 ae7_blk_chipio_value(struct ae9_blk *b, u32 addr, u32 fallback)
  * on behind the speakers' level). The body runs as the select
  * (creative_ae7_select()) or, with replay_mutex held and without the
  * DSP's mute, as the fx bracket's preset (creative_ae7_preset_held()).
+ * The AE-5's select is this one with its port map and THD block
+ * (ae7_thd()): its Windows capture has the speaker select at its start and
+ * one headphone select, in this order; headphones -> speakers isn't
+ * captured (Windows' boot-time speaker select stands in for it, and the
+ * pin loop's speaker set is its start-up's pin pass).
+ * lov (Line Out Virtualization, hp only; the AE-5's, the AE-7's since 0.15): Windows' generic
+ * select with DriverSettings\HeadphoneOutput = 1 (CtxHda FUN_00020bdc
+ * WD:10975-10987, its toggle FUN_00017620 runs the same select again;
+ * Sound Blaster Command's "Apply Headphone Virtualization to Line Out",
+ * the AE-5 manual): the headphones' port map (FUN_00026d74 mode 0: 0xa1)
+ * and pin loop (the headphone set), with the speakers' items 0xc = 0, 0xf
+ * = 0, 0xb = 1 (the AE-5's set-item FUN_0003aba0: 30/2e = 0 (Front on),
+ * the amp on, 30/30 = 0 (the headphone path off) and the speaker THD
+ * block FUN_0003b184(0): 48/0d 40, 17 00, 19 00, trim 0 dB, 0x96 req
+ * 0x29/0x2a = 0). Item 0xb = 1 also keeps the headphone gain from the trim
+ * (its slot 0xf0 writes only with +0xb4 = 0: creative_ae7_gain()). The
+ * DSP stays in its headphone mode (the headphones' output block, SBX
+ * virtualizer), so the Front jack plays the virtualized mix. Uncaptured:
+ * decoded only. The AE-7: the same items through its own set-item
+ * FUN_0003dedc (WD:31896; windrv-ae7 REPORT §4.3-4.4): 0xc = 0 -> 30/2e =
+ * 0 (Front on), 0xf = 0 -> GPIO pin 0 high (amp on), 0xb = 1 -> 30/30 = 0
+ * (headphone path off), its THD mode 0 (speaker row) + trim 0x7fffffff,
+ * 0x96 0x29/0x2a = 0 (FUN_0003e4d0); its gain slot FUN_0003de1c writes the
+ * trim only while item 0xb = 0. Its port map is 0x58 in every mode. The
+ * value Windows passes for 0xb with HeadphoneOutput = 1 is r13d = 1
+ * (disassembly 0x20e71-0x20eb1; Ghidra's text drops it). W2 23:30:59.694
+ * (seq 35317, then 35377; off at 35879) most likely is the AE-7's toggle
+ * (phase3-W2-analysis BOOT6-AND-SURROUND.md, ~70%: no marker): the port
+ * map 0x58, 30/2e = 30/30 = 0, the speaker THD row, trim 0x7fffffff, 0x96
+ * 0x29/0x2a = 0, GPIO and pins unchanged, the DSP's headphone block (80/04
+ * = 0) after it. Creative's AE-7 guide: headphones in the Headphone jack
+ * muted while it is on, greyed in Direct Mode.
  */
-static int ae7_select_body(struct creative_chip *chip, bool hp, bool runtime, u8 gain,
+static int ae7_select_body(struct creative_chip *chip, bool hp, bool lov, bool runtime, u8 gain,
 			   const char *what, bool locked)
 {
 	struct ae9_blk b;
 	int bad = 0, held = 0;
+	bool spk = !hp || lov;	/* the items' side: the speakers' (lov: Front on, headphones off) */
 
 	ae7_blk_begin(&b, chip, locked);
 	if (runtime)
 		blk_scp_set(&b, 0x96, 0x3a, AE7_F_ONE);
-	blk_ctl_param(&b, AE9_CTL_PARAM_DAC2PORT, AE7_DAC2PORT);
+	blk_ctl_param(&b, AE9_CTL_PARAM_DAC2PORT, !ae9_is_ae5(chip) ? AE7_DAC2PORT :
+		      hp ? AE5_DAC2PORT_HP : AE5_DAC2PORT_SPK);
 	ae7_blk_end(&b, what, locked);
 
-	bad += ae7_dac(chip, AE7_SW, SW_FRONT, hp ? AE7_SW_ON : 0);
-	if (!hp)
+	bad += ae7_dac(chip, AE7_SW, SW_FRONT, !spk ? AE7_SW_ON : 0);
+	if (spk)
 		held = ae7_amp(chip, locked);
-	bad += ae7_dac(chip, AE7_SW, SW_HP, hp ? AE7_SW_ON : 0);
-	bad += ae7_thd(chip, hp);
-	bad += ae7_trim(chip, hp ? ae7_gain_trim[gain] : AE7_TRIM_0DB);
+	bad += ae7_dac(chip, AE7_SW, SW_HP, !spk ? AE7_SW_ON : 0);
+	bad += ae7_thd(chip, !spk);
+	bad += ae7_trim(chip, !spk ? ae7_gain_trim[gain] : AE7_TRIM_0DB);
 	ae7_blk_begin(&b, chip, locked);
-	blk_scp_set(&b, 0x96, 0x29, hp ? AE7_F_ONE : 0);
-	blk_scp_set(&b, 0x96, 0x2a, hp ? AE7_F_ONE : 0);
+	blk_scp_set(&b, 0x96, 0x29, !spk ? AE7_F_ONE : 0);
+	blk_scp_set(&b, 0x96, 0x2a, !spk ? AE7_F_ONE : 0);
 	ae7_blk_end(&b, what, locked);
-	if (hp)
+	if (!spk)
 		held = ae7_amp(chip, locked);
 
 	ae7_pins(chip, hp, what, locked);
@@ -370,24 +423,45 @@ static int ae7_select_body(struct creative_chip *chip, bool hp, bool runtime, u8
 	chip->hu_output = hp;
 	/* a refused command or the amp held: not selected (the gate stays shut) */
 	chip->ae7.out_sent = bad || held ? -1 : hp;
+	chip->ae7.lov_sent = lov;
+	/* (lov: the trim stays 0 dB, the gain counts as sent: creative_ae7_gain()) */
 	chip->ae7.gain_sent = hp && !bad ? gain : -1;
 	chip->ae7.selects++;
 	if (bad)
-		dev_warn(chip->dev, "%s: %d DAC/switch command(s) not acknowledged (I2C NACK)\n",
-			 what, bad);
+		dev_warn(chip->dev, "%s%s: %d DAC/switch command(s) not acknowledged (I2C NACK)\n",
+			 AE9_LBL(chip, what), bad);
 	if (held)
-		dev_warn(chip->dev, "%s: headphone amp held off (the DAC's mute not confirmed)\n", what);
+		dev_warn(chip->dev, "%s%s: headphone amp held off (the DAC's mute not confirmed)\n", AE9_LBL(chip, what));
 	if (!bad && !held && !locked)
-		dev_info(chip->dev, "%s%s\n", what,
+		dev_info(chip->dev, "%s%s%s\n", AE9_LBL(chip, what),
+			 lov ? "" :
 			 hp ? (gain == 0 ? ", gain Low" : gain == 1 ? ", gain Normal" : ", gain High") : "");
 	return bad + held;
+}
+
+/*
+ * "Line Out Virtualization Switch" (chip->lo_virt) in effect:
+ * on, and Direct Mode Switch off (Sound Blaster Command disables "Apply
+ * Headphone Virtualization to Line Out" with Direct Mode on: no DSP, no
+ * virtualizer). Only with the headphones selected (the callers' hp).
+ * The AE-5 and the AE-7 (0.15: its set-item maps the items as the AE-5's).
+ */
+bool creative_ae7_lov_want(struct creative_chip *chip)
+{
+	return READ_ONCE(chip->lo_virt) && !READ_ONCE(chip->ae7.direct_want);
 }
 
 int creative_ae7_select(struct creative_chip *chip, bool hp, bool runtime)
 {
 	u8 gain = runtime && chip->ae7.gain < AE7_GAINS ? chip->ae7.gain : AE7_GAIN_DEFAULT;
+	bool lov = hp && creative_ae7_lov_want(chip);
 
-	return ae7_select_body(chip, hp, runtime, gain,
+	if (ae9_is_ae5(chip))
+		return ae7_select_body(chip, hp, lov, runtime, gain,
+				       lov ? "AE-5: output to headphones on the Front jack (Line Out Virtualization)" :
+				       hp ? "AE-5: output to headphones" : "AE-5: output to speakers", false);
+	return ae7_select_body(chip, hp, lov, runtime, gain,
+			       lov ? "AE-7: output to headphones on the Front jack (Line Out Virtualization)" :
 			       hp ? "AE-7: output to headphones" : "AE-7: output to speakers", false);
 }
 
@@ -408,13 +482,20 @@ int creative_ae7_preset_held(struct creative_chip *chip, bool hp)
 	int bad;
 
 	lockdep_assert_held(&chip->replay_mutex);
-	bad = ae7_select_body(chip, hp, false, gain, hp ? "AE-7: output block, the headphones' preset" :
-			      "AE-7: output block, the speakers' preset", true);
+	/* Line Out Virtualization as selected (a change is the heartbeat's switch) */
+	if (ae9_is_ae5(chip))
+		bad = ae7_select_body(chip, hp, hp && chip->ae7.lov_sent, false, gain,
+				      hp ? "AE-5: output block, the headphones' preset" :
+				      "AE-5: output block, the speakers' preset", true);
+	else
+		bad = ae7_select_body(chip, hp, hp && chip->ae7.lov_sent, false, gain,
+				      hp ? "AE-7: output block, the headphones' preset" :
+				      "AE-7: output block, the speakers' preset", true);
 	if (bad) {
 		chip->ae7.unmuted = false;
 		ae7_conv_mute(chip, true);
 		ae7_dac07(chip, 0, K2M_MUTE);
-		dev_warn(chip->dev, "AE-7: the output block's preset went wrong: DAC muted, the heartbeat selects again\n");
+		ae7_warn(chip, "the output block's preset went wrong: DAC muted, the heartbeat selects again\n");
 	}
 	return bad;
 }
@@ -490,7 +571,7 @@ u8 creative_ae7_want_att(struct creative_chip *chip, int out, unsigned int *att,
 /*
  * The volume of output out (creative_ae7_want_att()), as Windows' AE-7
  * volume thread writes a change (C1B3 at -10.5 dB, C2B1 at 0 dB), channel
- * by channel:
+ * by channel (the AE-5 in DSP mode: see below):
  * - front left: DAC 48/0f = the attenuation in 0.5 dB steps (0xff mute),
  *   converter 0x02 left at 0 dB (Windows forces it on the AE-7's front
  *   channels), DSP 0x32 left/right = the level in dB, req 2 = mute;
@@ -504,21 +585,41 @@ u8 creative_ae7_want_att(struct creative_chip *chip, int out, unsigned int *att,
  *   switch and at the range floor (-90 dB); muted too while the gate is
  *   shut or the output is the headphones (ae7_conv_gated()).
  * DSP 0x32 is not in the AE-9's speaker path (uv44; same firmware): the
- * attenuation is the DAC's alone, Windows' messages are parity. Returns the
- * DAC commands not acknowledged (0: chip->ae7.att_sent = the level).
+ * attenuation is the DAC's alone, Windows' messages are parity.
+ * The AE-5 in DSP mode (Windows' AE-5 board, FUN_00038d98, and its codec
+ * class's endpoint flags {0,0,0}: no converter forced to 0 dB; cruise A
+ * A02: -6.07 dB = converters 0x02-0x04 amp 0x53 + fine 59/64, DSP 0x32
+ * -6.07, 48/0f = 48/10 = 0x00; the in-tree driver's AE-5 the same: the DAC
+ * at 0 dB, the level on converter 0x02 and DSP 0x32): the DAC at 0 dB
+ * (ae7_dac_vol(); 0xff muted), converter 0x02 at the level by the same
+ * formula without the -1 dB cap (the front pair: no LineOutEx cap in the
+ * INF), muted with the master switch and at the floor; the Rear/C-Sub
+ * converters and DSP 0x32 as above. In Direct Mode the AE-7's (the DAC
+ * carries the level, converter 0x02 at 0 dB). Returns the DAC commands
+ * not acknowledged, and on the AE-5 in DSP mode converter 0x02's verbs not
+ * answered too (0: chip->ae7.att_sent = the level).
  */
 int creative_ae7_volume(struct creative_chip *chip, int out)
 {
 	unsigned int att;
-	u8 dac = creative_ae7_want_att(chip, out, &att, NULL);
-	bool mute = dac == 0xff;
+	u8 level = creative_ae7_want_att(chip, out, &att, NULL);
+	u8 dac = ae7_dac_vol(chip, level);
+	bool mute = level == 0xff;
 	u32 db = ae7_att_f32(att);
 	unsigned int v = 5760 - 32 * max(att, 2u);	/* att <= AE7_ATT_MAX */
 	u8 fine = v & 0x3f, amp = v >> 6;
+	u8 fine2 = 0, amp2 = AE9_AMP_0DB;	/* converter 0x02 */
 	bool first = !chip->ae7.levels_set;
 	struct ae9_blk b;
+	unsigned int conv_errs;
 	int bad;
 
+	if (ae7_level_on_conv(chip)) {	/* the AE-5 in DSP mode: the level on converter 0x02 */
+		fine2 = (5760 - 32 * att) & 0x3f;
+		amp2 = (5760 - 32 * att) >> 6;
+		if (mute || att >= AE7_ATT_MAX)
+			amp2 |= AC_AMP_MUTE;
+	}
 	chip->ae7.conv_amp = amp;
 	chip->ae7.conv_fine = fine;
 	chip->ae7.conv_mute = mute || att >= AE7_ATT_MAX;
@@ -526,12 +627,14 @@ int creative_ae7_volume(struct creative_chip *chip, int out)
 		amp |= AC_AMP_MUTE;
 	bad = ae7_dac(chip, AE7_DAC, K2M_VOLUME_L, dac);
 	blk_begin(&b, chip);
-	ae7_level(&b, AE9_NID_DAC, false, 0, AE9_AMP_0DB, first);
+	ae7_level(&b, AE9_NID_DAC, false, fine2, amp2, first);
+	conv_errs = b.errs;
 	ae7_dsp_vol(&b, db, mute);
 	blk_end(&b, "AE-7: volume");
 	bad += ae7_dac(chip, AE7_DAC, K2M_VOLUME_R, dac);
 	blk_begin(&b, chip);
-	ae7_level(&b, AE9_NID_DAC, true, 0, AE9_AMP_0DB, first);
+	ae7_level(&b, AE9_NID_DAC, true, fine2, amp2, first);
+	conv_errs += b.errs;
 	ae7_dsp_vol(&b, db, mute);
 	ae7_level(&b, 0x03, false, fine, amp, first);
 	ae7_level(&b, 0x03, true, fine, amp, first);
@@ -540,8 +643,16 @@ int creative_ae7_volume(struct creative_chip *chip, int out)
 	blk_end(&b, "AE-7: volume");
 	chip->ae7.conv_on = !(amp & AC_AMP_MUTE) && !b.errs;
 	chip->ae7.levels_set = true;
-	chip->ae7.att_sent = bad ? -1 : dac;
-	ae9_dbg(chip, "AE-7: volume att 0x%02x%s%s\n", att, mute ? " (muted)" : "",
+	/* the AE-5 in DSP mode: converter 0x02 carries the level (the DAC
+	 * reads back 0 dB at every level): a verb of it not answered is a
+	 * level not sent, the gate stays shut and the heartbeat sends it
+	 * again (whole-0.15 review S1: else full scale at a low Master) */
+	if (ae7_level_on_conv(chip))
+		bad += conv_errs;
+	chip->ae7.conv02_amp = ae7_level_on_conv(chip) ? amp2 : -1;
+	chip->ae7.att_sent = bad ? -1 : level;
+	ae7_vdbg(chip, "volume att 0x%02x%s%s%s\n", att, mute ? " (muted)" : "",
+		ae7_level_on_conv(chip) ? " (AE-5: on converter 0x02, the DAC at 0 dB)" : "",
 		bad ? ", NOT acknowledged" : "");
 	return bad;
 }
@@ -571,19 +682,26 @@ static int ae7_conv_levels(struct creative_chip *chip)
 
 /*
  * The headphone gain (Windows' slot: the trim, only while the headphones
- * are selected; the speakers keep 0 dB). Returns the commands not
- * acknowledged.
+ * are selected; the speakers keep 0 dB). The headphones on the Front jack
+ * (Line Out Virtualization, the AE-5 and the AE-7): the trim stays 0 dB,
+ * the gain only noted (Windows' AE-5 slot 0xf0 and AE-7 slot 0xf0
+ * FUN_0003de1c write only while item 0xb = 0, the headphone path on).
+ * Returns the commands not acknowledged.
  */
 int creative_ae7_gain(struct creative_chip *chip)
 {
 	u8 gain = chip->ae7.gain < AE7_GAINS ? chip->ae7.gain : AE7_GAIN_DEFAULT;
 	int bad;
 
+	if (chip->ae7.out_sent == 1 && chip->ae7.lov_sent) {
+		chip->ae7.gain_sent = gain;
+		return 0;
+	}
 	if (chip->ae7.out_sent != 1)
 		return 0;
 	bad = ae7_trim(chip, ae7_gain_trim[gain]);
 	chip->ae7.gain_sent = bad ? -1 : gain;
-	dev_info(chip->dev, "AE-7: headphone gain %s%s\n",
+	ae7_info(chip, "headphone gain %s%s\n",
 		 gain == 0 ? "Low" : gain == 1 ? "Normal" : "High",
 		 bad ? " NOT acknowledged (I2C NACK)" : "");
 	return bad;
@@ -693,7 +811,7 @@ int creative_ae7_input(struct creative_chip *chip)
 		bad = b.errs + b.msg_err;
 	}
 	chip->ae7.input_sent = bad ? -1 : chip->ae7.input;
-	dev_info(chip->dev, "AE-7: Multipurpose Input Select: %s%s\n",
+	ae7_info(chip, "Multipurpose Input Select: %s%s\n",
 		 line ? "Line-In (records on ADC 0x08)" : "Microphone (records on ADC 0x07)",
 		 bad ? ", NOT acknowledged: tried again" : "");
 	return bad;
@@ -717,7 +835,11 @@ int creative_ae7_input(struct creative_chip *chip)
  * is bypassed and its lock bit measures nothing (the ES9038Q2M's datasheet
  * says it reads 1 then; Windows never reads it and played 384 kHz audibly
  * in capture Bw), so it is read and logged, and the clock descriptors read
- * back at 0x1f103 / 0x31002 (path_ok) stand in for it.
+ * back at 0x1f103 / 0x31002 (path_ok) stand in for it. The AE-5 follows
+ * the same read-and-log rule at every Direct rate (its 48/0a stays 0x05,
+ * slave mode): Windows' AE-5 never reads 48/40 (cruises A, B and D, the
+ * start-up to the shutdown) and unmutes without it; the path read-back
+ * (48/01, 48/0a, PLL/PMU 0x43, the clock descriptors) stands in.
  *
  * The lock comes some time after the path (kit 8: 0.11-0.4 s on the S/PDIF
  * input): for AE7_LOCK_WAIT_MS after the start confirmed its path
@@ -756,12 +878,12 @@ static bool ae7_lock_waiting(struct creative_chip *chip)
 	if (!chip->ae7.lock_wait) {
 		chip->ae7.lock_wait = true;
 		chip->ae7.lock_waits++;
-		dev_info(chip->dev, "AE-7: waiting for the DAC to lock to its %s input (48/40 0x%02x, %u ms after the path; up to %u ms)\n",
+		ae7_info(chip, "waiting for the DAC to lock to its %s input (48/40 0x%02x, %u ms after the path; up to %u ms)\n",
 			 chip->ae7.dac01 == K2M_IN_DSD ? "DSD" :
 			 chip->ae7.dac01 == K2M_IN_SPDIF ? "S/PDIF" : "I2S", chip->ae7.dac40 & 0xff, ms,
 			 AE7_LOCK_WAIT_MS);
 	} else {
-		dev_dbg(chip->dev, "AE-7: DAC not locked yet (48/40 0x%02x, %u ms after the path)\n",
+		ae7_dbg(chip, "DAC not locked yet (48/40 0x%02x, %u ms after the path)\n",
 			chip->ae7.dac40 & 0xff, ms);
 	}
 	return true;
@@ -776,12 +898,45 @@ static const char *ae7_hexb(char *buf, size_t n, int v)
 	return buf;
 }
 
+static u32 ae7_blk_read(struct ae9_blk *b, u8 nid, u16 verb, u16 parm, u32 fallback);
+
+/*
+ * The AE-5 in DSP mode (ae7_level_on_conv()): converter 0x02 carries the
+ * level, the DAC reads back 0 dB at every level, so the gate reads
+ * converter 0x02's output amp back too, left and right (whole-0.15 review
+ * S1: the rule "read back what carries the level"): it must be the last
+ * volume's (chip->ae7.conv02_amp, sent in DSP mode). *l / *r: the bytes
+ * read (-1 unread). Returns why not, or NULL.
+ */
+static const char *ae7_conv02_check(struct creative_chip *chip, int *l, int *r)
+{
+	int want = chip->ae7.conv02_amp;
+	struct ae9_blk b;
+	u32 rl, rr;
+
+	if (want < 0)
+		return "converter 0x02's level not sent in DSP mode";
+	blk_begin(&b, chip);
+	rl = ae7_blk_read(&b, AE9_NID_DAC, AC_VERB_GET_AMP_GAIN_MUTE,
+			  AC_AMP_GET_OUTPUT | AC_AMP_GET_LEFT, ~0U);
+	rr = ae7_blk_read(&b, AE9_NID_DAC, AC_VERB_GET_AMP_GAIN_MUTE,
+			  AC_AMP_GET_OUTPUT | AC_AMP_GET_RIGHT, ~0U);
+	blk_end(&b, "AE-7: converter 0x02's level read back");
+	*l = rl == ~0U ? -1 : (int)(rl & 0xff);
+	*r = rr == ~0U ? -1 : (int)(rr & 0xff);
+	if (*l < 0 || *r < 0)
+		return "converter 0x02's level not read back";
+	if (*l != want || *r != want)
+		return "converter 0x02's level read-back differs";
+	return NULL;
+}
+
 int creative_ae7_unmute(struct creative_chip *chip)
 {
 	static const u8 unmute07[1][3] = { { AE7_DAC, K2M_FILTER_MUTE, 0 } };
 	int out = chip->ae7.out_sent;
 	const char *why = NULL;
-	bool sync = false, stale, changed = false;
+	bool sync = false, no_lock = false, stale, changed = false;
 	u8 want = creative_ae7_want_att(chip, out, NULL, &stale);
 	char s[8], rl[8], rr[8];
 	u32 raw[2];
@@ -794,7 +949,7 @@ int creative_ae7_unmute(struct creative_chip *chip)
 	 * next start sets a path up. Quietly: nothing refused.
 	 */
 	if (chip->ae7.dsd_left || (chip->ae7.dsd_path && !READ_ONCE(chip->dsd_running))) {
-		ae9_dbg(chip, "AE-7: DAC kept muted: %s\n", chip->ae7.dsd_left ?
+		ae7_vdbg(chip, "DAC kept muted: %s\n", chip->ae7.dsd_left ?
 			"native DSD64 stopped, until the next playback start" :
 			"the native DSD64 stream isn't running");
 		return -EBUSY;
@@ -804,7 +959,7 @@ int creative_ae7_unmute(struct creative_chip *chip)
 	/* DSP mode: the output block first (creative_ae7_fx.c), quietly: the
 	 * heartbeat's fx step sends it, then runs the gate again */
 	if (!chip->ae7.direct && !chip->ae7.block_sent) {
-		ae9_dbg(chip, "AE-7: DAC kept muted until the DSP's output block is sent\n");
+		ae7_vdbg(chip, "DAC kept muted until the DSP's output block is sent\n");
 		return -EBUSY;
 	}
 	if (chip->ae7.remapped != AE7_REMAP_SLOTS)
@@ -820,7 +975,7 @@ int creative_ae7_unmute(struct creative_chip *chip)
 	else if (out == 1 && chip->ae7.gain_sent != chip->ae7.gain)
 		why = "headphone gain not acknowledged";
 	if (changed) {
-		ae9_dbg(chip, "AE-7: DAC kept muted: Master or the output changed since the volume was sent (want 0x%02x, sent 0x%02x%s); the heartbeat sends it\n",
+		ae7_vdbg(chip, "DAC kept muted: Master or the output changed since the volume was sent (want 0x%02x, sent 0x%02x%s); the heartbeat sends it\n",
 			want, chip->ae7.att_sent & 0xff, stale ? ", a change pending" : "");
 		return -ESTALE;
 	}
@@ -834,18 +989,24 @@ int creative_ae7_unmute(struct creative_chip *chip)
 	if (!why) {
 		l = creative_dsp_ca0113_read_checked(chip, AE7_DAC, K2M_VOLUME_L, raw);
 		r = creative_dsp_ca0113_read_checked(chip, AE7_DAC, K2M_VOLUME_R, raw);
-		if (l != want || r != want)
+		if (l != ae7_dac_vol(chip, want) || r != ae7_dac_vol(chip, want))
 			why = "volume read-back differs";
 	}
+	/* the AE-5 in DSP mode: the level is converter 0x02's (the read in
+	 * the warning below is then the converter's, left/right) */
+	if (!why && ae7_level_on_conv(chip))
+		why = ae7_conv02_check(chip, &l, &r);
 	/* Direct Mode: the DAC locked to the input it was switched to (48/40
-	 * bit 0); read, not required, in sync mode */
+	 * bit 0); read, not required, in sync mode and on the AE-5 (Windows'
+	 * AE-5 never reads it) */
 	if (!why && chip->ae7.direct) {
 		sync = chip->ae7.dac0a >= 0 && (chip->ae7.dac0a & K2M_SYNC_MODE);
+		no_lock = sync || ae9_is_ae5(chip);
 		chip->ae7.dac40 = creative_dsp_ca0113_read_checked(chip, AE7_DAC, K2M_CHIP_ID, raw);
-		if (chip->ae7.dac40 >= 0 && !sync && !(chip->ae7.dac40 & K2M_LOCKED) &&
+		if (chip->ae7.dac40 >= 0 && !no_lock && !(chip->ae7.dac40 & K2M_LOCKED) &&
 		    ae7_lock_waiting(chip))
 			return -EAGAIN;
-		if (chip->ae7.dac40 < 0 || (!sync && !(chip->ae7.dac40 & K2M_LOCKED))) {
+		if (chip->ae7.dac40 < 0 || (!no_lock && !(chip->ae7.dac40 & K2M_LOCKED))) {
 			why = chip->ae7.lock_wait ? "DAC not locked to its input (48/40 bit 0) after the lock wait" :
 			      "DAC not locked to its input (48/40 bit 0)";
 			/* the wait ran out: counted once (its first refusal) */
@@ -861,7 +1022,7 @@ int creative_ae7_unmute(struct creative_chip *chip)
 	if (why) {
 		chip->ae7.gate_blocks++;
 		if (chip->ae7.gate_fails++ < 3)
-			dev_warn(chip->dev, "AE-7: DAC left muted: %s (want 0x%02x, sent %s, read %s/%s)\n",
+			ae7_warn(chip, "DAC left muted: %s (want 0x%02x, sent %s, read %s/%s)\n",
 				 why, want, ae7_hexb(s, sizeof(s), chip->ae7.att_sent),
 				 ae7_hexb(rl, sizeof(rl), l), ae7_hexb(rr, sizeof(rr), r));
 		return -EIO;
@@ -869,15 +1030,22 @@ int creative_ae7_unmute(struct creative_chip *chip)
 	chip->ae7.unmuted = true;
 	chip->ae7.gate_fails = 0;
 	if (ae7_conv_levels(chip))
-		dev_warn(chip->dev, "AE-7: the Rear/C-Sub converters' level not answered: left muted\n");
+		ae7_warn(chip, "the Rear/C-Sub converters' level not answered: left muted\n");
 	if (sync)
-		dev_info(chip->dev, "AE-7: DAC unmuted (volume 0x%02x read back on both channels; sync mode: 48/40 0x%02x, its lock bit not required)\n",
+		ae7_info(chip, "DAC unmuted (volume 0x%02x read back on both channels; sync mode: 48/40 0x%02x, its lock bit not required)\n",
 			 want, chip->ae7.dac40 & 0xff);
+	else if (no_lock)
+		dev_info(chip->dev, "AE-5: DAC unmuted (volume 0x%02x read back on both channels; 48/40 0x%02x, %s: the lock bit not required, as Windows' AE-5)\n",
+			 want, chip->ae7.dac40 & 0xff,
+			 chip->ae7.dac40 & K2M_LOCKED ? "locked" : "not locked");
 	else if (chip->ae7.direct && chip->ae7.lock_wait)
-		dev_info(chip->dev, "AE-7: DAC unmuted (volume 0x%02x read back on both channels; locked %u ms after the path)\n",
+		ae7_info(chip, "DAC unmuted (volume 0x%02x read back on both channels; locked %u ms after the path)\n",
 			 want, chip->ae7.lock_ms = jiffies_to_msecs(jiffies - chip->ae7.lock_from));
+	else if (ae7_level_on_conv(chip))
+		dev_info(chip->dev, "AE-5: DAC unmuted (at 0 dB, read back on both channels; the level 0x%02x on converter 0x02, read back, and the DSP)\n",
+			 want);
 	else
-		dev_info(chip->dev, "AE-7: DAC unmuted (volume 0x%02x read back on both channels)\n", want);
+		ae7_info(chip, "DAC unmuted (volume 0x%02x read back on both channels)\n", want);
 	chip->ae7.lock_wait = false;
 	return 0;
 }
@@ -981,19 +1149,44 @@ static int ae7_blk_xram(struct ae9_blk *b, u16 addr)
  * Unlike the AE-9's, pin 0 here is the headphone amp, not the DAC's reset:
  * the DAC keeps answering after it (both AE-7 captures acknowledge the
  * last 48/07), so nothing here is an expected NACK.
+ * The AE-5's (its Windows capture's power-off, 22:39:33): no generic
+ * stream 0x0c stop before ASI 0 (the board's loop stops it); the switch
+ * chip's 0x2b and then 0x2d = 0 after GPIO pin 1, before pin 0 (not 0x2b
+ * before the PMU bit); the rest as the AE-7's.
+ * Ours adds, on the AE-5 and (0.15) the AE-7, only after a 44.1/88.2 kHz
+ * Direct (or DSD) start this session wrote them: the S/PDIF transmitter's words back
+ * to their cold values (0x18a020 = 0x02, 0x18a024 = 0x02100000, 0x18a028 =
+ * 0xdb; own card's cold read, own1/router-own-boot.tsv), after the DAC is
+ * muted. Windows never does: its 44.1/88.2 kHz rows are the only writes to
+ * them, neither an I2S rate, DSP mode, Direct Mode off nor its shutdown
+ * writes them back (own card capture 2026-12-19, cold run: 01:58:14 last,
+ * shutdown 02:03:50), and its next cold boot resets them by power. But the
+ * in-tree ca0132 driver never writes them, so after our 88.2 kHz Direct
+ * start and a hand-back to it the card kept 0x43 / 0x08101204 / 0x7b (own
+ * card USE read 2026-12-20). The AE-7 runs the same set-up (same rows,
+ * same words: capture Bw, ae7_rate_clock()) and its Windows doesn't put
+ * them back either, so after ours the next driver (the in-tree one, or
+ * Windows after a warm restart) found them at the last S/PDIF rate's:
+ * the same restore there (0.15). The cold values are the codec chip's
+ * (the AE-9 reads the same after a cold boot); the AE-7's own cold read
+ * of these three words is not on record.
  */
 void creative_ae7_power_down(struct creative_chip *chip, bool cold)
 {
-	const char *what = cold ? "AE-7: shutdown (D3cold)" : "AE-7: shutdown (D3hot)";
+	bool ae5 = ae9_is_ae5(chip);
+	const char *what = ae5 ? (cold ? "AE-5: shutdown (D3cold)" : "AE-5: shutdown (D3hot)") :
+			   cold ? "AE-7: shutdown (D3cold)" : "AE-7: shutdown (D3hot)";
 	struct ae9_blk b;
 	unsigned int n;
 	int a18 = 0, a0c = 0;
 
 	blk_begin(&b, chip);
-	blk_ctl_param(&b, CONTROL_PARAM_STREAM_ID, AE7_STREAM_DSP_PROC);
-	blk_send(&b, WIDGET_CHIP_CTRL, VENDOR_CHIPIO_PARAM_GET, CONTROL_PARAM_STREAM_CONTROL);
-	blk_ctl_param(&b, CONTROL_PARAM_STREAM_ID, AE7_STREAM_DSP_PROC);
-	blk_stream_stop(&b);
+	if (!ae5) {
+		blk_ctl_param(&b, CONTROL_PARAM_STREAM_ID, AE7_STREAM_DSP_PROC);
+		blk_send(&b, WIDGET_CHIP_CTRL, VENDOR_CHIPIO_PARAM_GET, CONTROL_PARAM_STREAM_CONTROL);
+		blk_ctl_param(&b, CONTROL_PARAM_STREAM_ID, AE7_STREAM_DSP_PROC);
+		blk_stream_stop(&b);
+	}
 	blk_ctl_param(&b, CONTROL_PARAM_ASI, 0);
 	for (n = 0; n < 8; n++) {
 		a18 = ae7_blk_xram(&b, AE9_XRAM_STREAM_ACTIVE(AE9_STREAM_DSP_OUT));
@@ -1011,9 +1204,10 @@ void creative_ae7_power_down(struct creative_chip *chip, bool cold)
 	}
 	blk_end(&b, what);
 	if (a18 != 0 || a0c != 0)
-		dev_warn(chip->dev, "%s: streams 0x18/0x0c still counted (%d/%d)\n", what, a18, a0c);
+		dev_warn(chip->dev, "%s%s: streams 0x18/0x0c still counted (%d/%d)\n", AE9_LBL(chip, what), a18, a0c);
 
-	ae7_dac(chip, AE7_SW, SW_DSD, 0);
+	if (!ae5)
+		ae7_dac(chip, AE7_SW, SW_DSD, 0);
 	blk_begin(&b, chip);
 	blk_send(&b, WIDGET_CHIP_CTRL, AE9_VERB_CHIPIO_PMU_BIT, 0x83);
 	blk_end(&b, what);
@@ -1021,9 +1215,23 @@ void creative_ae7_power_down(struct creative_chip *chip, bool cold)
 	creative_ae7_conv_mute(chip);
 	ae7_dac07(chip, 0, K2M_MUTE);
 	ae7_dac07(chip, 0, K2M_MUTE);
+	if (chip->ae7.tx_used) {
+		blk_begin(&b, chip);
+		blk_chipio_write(&b, AE9_SRC_CTL, AE7_SRC_CTL_COLD);
+		blk_chipio_write(&b, AE9_SRC_CFG, AE7_SRC_CFG_COLD);
+		blk_chipio_write(&b, AE9_SRC_DIV, AE7_SRC_DIV_COLD);
+		blk_end(&b, ae5 ? "AE-5: S/PDIF transmitter back to its cold values" :
+			"AE-7: S/PDIF transmitter back to its cold values");
+		chip->ae7.tx_ctl = -1;
+	}
+	chip->ae7.tx_used = false;
 	ae7_dac(chip, AE7_SW, SW_HP, 0);
 	ae7_dac(chip, AE7_SW, SW_FRONT, 0);
 	ae7_gpio(chip, AE7_GPIO_LED, false);
+	if (ae5) {
+		ae7_dac(chip, AE7_SW, SW_DSD, 0);
+		ae7_dac(chip, AE7_SW, SW_2D, 0);
+	}
 	ae7_gpio(chip, AE7_GPIO_AMP, false);
 
 	msleep(750);	/* Windows: 0.74 s from the GPIO to the generic part (C2B1) */
@@ -1064,7 +1272,7 @@ void creative_ae7_power_down(struct creative_chip *chip, bool cold)
 	chip->ae7.path_rate = 0;
 	chip->ae7.spdif_reclock = false;
 	chip->ae7.s14 = false;
-	dev_info(chip->dev, "%s: done\n", what);
+	dev_info(chip->dev, "%s%s: done\n", AE9_LBL(chip, what));
 }
 
 /* ------------------------------------------------------------------ */
@@ -1081,7 +1289,8 @@ void creative_ae7_power_down(struct creative_chip *chip, bool cold)
  * - the 48 kHz family on I2S: the clock descriptors 0x189000/04 and the
  *   rate descriptor 0x189024, the DAC on its I2S input (48/01 = 0x80),
  *   register 10 = 0x05, the ASI rate class 0x81; 384 kHz with 48/0a = 0x15
- *   (the K2M's sync mode) and class 0x80, the link at 192 kHz with 4
+ *   (the K2M's sync mode; the AE-5 keeps 0x05, ae7_row_dac0a()) and class
+ *   0x80, the link at 192 kHz with 4
  *   channels (creative_ae9_stream_format()), stream 0x05's connection
  *   point at 192 kHz;
  * - the 44.1 kHz family through the CA0132's S/PDIF transmitter (its
@@ -1107,6 +1316,17 @@ static const struct ae7_rate ae7_rates[] = {
 	{ 192000, false, 0x0e, 0x81, K2M_CLK_SLAVE,  8, 0x0001f102, 0x00022003 },
 	{ 384000, false, 0x0e, 0x80, K2M_CLK_SYNC,  16, 0x0001f103, 0x00031002 },
 };
+
+/*
+ * Register 10 (48/0a) for the row on this board: the AE-5 keeps the
+ * K2M's slave mode (0x05) at every rate, 384 kHz too (Windows' AE-5,
+ * cruise B 20:00:18.320, and the decompile's "48/0a = 5 at every rate");
+ * the AE-7's 384 kHz row has its sync mode (0x15)
+ */
+static u8 ae7_row_dac0a(struct creative_chip *chip, const struct ae7_rate *row)
+{
+	return ae9_is_ae5(chip) ? K2M_CLK_SLAVE : row->dac0a;
+}
 
 static const struct ae7_rate *ae7_rate_find(unsigned int rate)
 {
@@ -1211,7 +1431,7 @@ static void ae7_blk_asi_class(struct ae9_blk *b, u8 cls)
 	if ((r & 0xff) != cls) {
 		b->errs++;
 		chip->ae7.asi_class = 0;
-		dev_warn(chip->dev, "AE-7: ASI rate class reads 0x%02x, not 0x%02x\n", r & 0xff, cls);
+		ae7_warn(chip, "ASI rate class reads 0x%02x, not 0x%02x\n", r & 0xff, cls);
 		return;
 	}
 	chip->ae7.asi_class = cls;
@@ -1339,7 +1559,10 @@ int creative_ae7_dsd_route(struct creative_chip *chip, const struct ae7_rate *ro
  *   start whose transmitter didn't enable (ae7.spdif_reclock,
  *   creative_ae7_direct_on()).
  * Captured on the AE-7 at every rate, verb for verb (capture Bw: the first
- * start after each rate change; a same-rate start sends none of it).
+ * start after each rate change; a same-rate start sends none of it). The
+ * AE-5 sends the DAC's input (48/01, and 48/0b on S/PDIF) before the block
+ * instead of after it (cruises A / B / D, own card 2026-12-20); the rest
+ * is the same at all six rates.
  * The DAC is muted (the callers' creative_ae7_mute_checked()) through all
  * of it: between the pin and the DAC's input the DAC reads the wrong kind
  * of signal. Returns the verbs not answered plus the DAC commands not
@@ -1357,6 +1580,18 @@ static int ae7_rate_clock(struct creative_chip *chip, const struct ae7_rate *row
 	if (chip->ae7.path_rate == row->rate)
 		return 0;
 	chip->ae7.path_rate = 0;	/* unknown until all of it went through */
+	/* the AE-5: the DAC's input first, before the clock block: I2S
+	 * before ASI 4 (Windows' AE-5, cruise A A12 / A17 and its start-up),
+	 * the S/PDIF input and DATA2 (48/01 = 0x81, 48/0b = 0x12) before the
+	 * rate class and the transmitter (own card 2026-12-20, 01:56:57.074 /
+	 * .080, then 0x725 at .093) */
+	bad = 0;
+	if (ae9_is_ae5(chip) && !dsd && !row->spdif) {
+		bad += ae7_dac(chip, AE7_DAC, K2M_INPUT, K2M_IN_I2S);
+	} else if (ae9_is_ae5(chip) && !dsd) {
+		bad += ae7_dac(chip, AE7_DAC, K2M_INPUT, K2M_IN_SPDIF);
+		bad += ae7_dac(chip, AE7_DAC, K2M_SPDIF_SRC, K2M_SPDIF_DATA2);
+	}
 	blk_begin(&b, chip);
 	if (row->spdif) {
 		u32 p04;
@@ -1367,8 +1602,9 @@ static int ae7_rate_clock(struct creative_chip *chip, const struct ae7_rate *row
 			blk_chipio_write(&b, AE7_I2S_CLK + 4, AE9_I2S_CLK_48K);
 			blk_chipio_write(&b, AE7_I2S_RATE, AE9_I2S_RATE_48K);
 			blk_chipio_write(&b, AE7_I2S_28, 0x0002000f);
-			dev_info(chip->dev, "AE-7: the I2S re-clocked to 48 kHz before the S/PDIF transmitter (it didn't enable last time)\n");
+			ae7_info(chip, "the I2S re-clocked to 48 kHz before the S/PDIF transmitter (it didn't enable last time)\n");
 		}
+		chip->ae7.tx_used = true;
 		ae7_blk_asi_class(&b, row->asi_class);
 		blk_chipio_write(&b, AE9_SRC_CTL, 0x02);
 		blk_pll_pmu_write(&b, 0x01, 0x17);
@@ -1390,16 +1626,17 @@ static int ae7_rate_clock(struct creative_chip *chip, const struct ae7_rate *row
 		blk_chipio_write(&b, AE7_I2S_28, 0x0002000f);
 	}
 	blk_end(&b, row->spdif ? "AE-7: S/PDIF transmitter clock" : "AE-7: I2S clock");
-	bad = b.errs;
-	if (dsd) {
-		/* DSD: the DAC's input is the SetFormat's (0x83) */
+	bad += b.errs;
+	if (dsd || ae9_is_ae5(chip)) {
+		/* DSD: the DAC's input is the SetFormat's (0x83); the AE-5:
+		 * sent before the block */
 	} else if (row->spdif) {
 		bad += ae7_dac(chip, AE7_DAC, K2M_INPUT, K2M_IN_SPDIF);
 		bad += ae7_dac(chip, AE7_DAC, K2M_SPDIF_SRC, K2M_SPDIF_DATA2);
 	} else {
 		bad += ae7_dac(chip, AE7_DAC, K2M_INPUT, K2M_IN_I2S);
 	}
-	bad += ae7_dac(chip, AE7_DAC, K2M_CLOCK, row->dac0a);
+	bad += ae7_dac(chip, AE7_DAC, K2M_CLOCK, ae7_row_dac0a(chip, row));
 	if (!bad)
 		chip->ae7.path_rate = row->rate;
 	return bad;
@@ -1456,7 +1693,7 @@ static int ae7_stage3_end(struct creative_chip *chip, const struct ae7_rate *row
 	if (tx_off) {
 		chip->ae7.path_rate = 0;
 		chip->ae7.spdif_reclock = true;
-		dev_warn(chip->dev, "AE-7: S/PDIF transmitter not enabled (0x18a020 reads 0x%02x, wrote 0x%02x): the DAC stays muted; the next start re-clocks the I2S first\n",
+		ae7_warn(chip, "S/PDIF transmitter not enabled (0x18a020 reads 0x%02x, wrote 0x%02x): the DAC stays muted; the next start re-clocks the I2S first\n",
 			 v & 0xff, row->src[3]);
 	} else if (row->spdif) {
 		chip->ae7.spdif_reclock = false;
@@ -1531,13 +1768,16 @@ int creative_ae7_dsp_path(struct creative_chip *chip)
 	bad = b.errs;
 	bad += creative_ae7_rate_clock(chip, ae7_rate_find(AE7_DSP_RATE));
 	blk_begin(&b, chip);
-	blk_pll_pmu_write(&b, 0x41, 0xc8);
-	blk_pll_pmu_write(&b, 0x45, 0xcc);
-	blk_pll_pmu_write(&b, 0x40, 0xcb);
-	blk_pll_pmu_write(&b, 0x43, 0xc7);
-	blk_pll_pmu_write(&b, 0x51, 0x8d);
+	if (!ae9_is_ae5(chip)) {	/* the AE-5: no pin group (cruise A A17) */
+		blk_pll_pmu_write(&b, 0x41, 0xc8);
+		blk_pll_pmu_write(&b, 0x45, 0xcc);
+		blk_pll_pmu_write(&b, 0x40, 0xcb);
+		blk_pll_pmu_write(&b, 0x43, 0xc7);
+		blk_pll_pmu_write(&b, 0x51, 0x8d);
+	}
 	blk_ctl_param(&b, CONTROL_PARAM_ASI, 7);
-	blk_end(&b, "AE-7: Direct Mode off: the pin group, ASI 7");
+	blk_end(&b, ae9_is_ae5(chip) ? "AE-5: Direct Mode off: ASI 7" :
+		"AE-7: Direct Mode off: the pin group, ASI 7");
 	return bad + b.errs;
 }
 
@@ -1586,7 +1826,7 @@ static int ae7_blk_pll_check(struct ae9_blk *b, u8 reg, u8 want)
  * The path read back after a switch or a start (ours; Windows doesn't
  * look), row NULL = the DSP path (96 kHz): the DAC's input and clock
  * register, 48/01 = 0x80 (I2S) or 0x81 (S/PDIF, with 48/0b = 0x12), 48/0a
- * as the rate wants (0x15, sync mode, at 384 kHz); the CA0132's side
+ * as the rate wants (0x15, sync mode, at 384 kHz on the AE-7); the CA0132's side
  * (R2's C4/C6): the DAC's data pin (PLL/PMU 0x43: 0xc7 on I2S, 0x06 to
  * the transmitter: the one state the DAC's lock can't catch is I2S on the
  * DAC with the transmitter still on its pin, full-scale noise, locked) and
@@ -1605,7 +1845,7 @@ int creative_ae7_path_check(struct creative_chip *chip, const struct ae7_rate *r
 	chip->ae7.dac01 = creative_dsp_ca0113_read_checked(chip, AE7_DAC, K2M_INPUT, raw);
 	bad += chip->ae7.dac01 != (row->spdif ? K2M_IN_SPDIF : K2M_IN_I2S);
 	chip->ae7.dac0a = creative_dsp_ca0113_read_checked(chip, AE7_DAC, K2M_CLOCK, raw);
-	bad += chip->ae7.dac0a != row->dac0a;
+	bad += chip->ae7.dac0a != ae7_row_dac0a(chip, row);
 	chip->ae7.dac0b = -1;
 	if (row->spdif) {
 		chip->ae7.dac0b = creative_dsp_ca0113_read_checked(chip, AE7_DAC, K2M_SPDIF_SRC, raw);
@@ -1641,7 +1881,7 @@ int creative_ae7_dsd_check(struct creative_chip *chip, const struct ae7_rate *ro
 	chip->ae7.dac01 = creative_dsp_ca0113_read_checked(chip, AE7_DAC, K2M_INPUT, raw);
 	chip->ae7.dac0a = creative_dsp_ca0113_read_checked(chip, AE7_DAC, K2M_CLOCK, raw);
 	chip->ae7.dac0b = -1;
-	n = (chip->ae7.dac01 != K2M_IN_DSD) + (chip->ae7.dac0a != row->dac0a);
+	n = (chip->ae7.dac01 != K2M_IN_DSD) + (chip->ae7.dac0a != ae7_row_dac0a(chip, row));
 	blk_begin(&b, chip);
 	chip->ae7.pin43 = ae7_blk_pll_check(&b, AE7_PLL_DAC_PIN, AE7_PIN_SPDIF);
 	blk_end(&b, "AE-7: DSD64, the path read back (PLL/PMU 0x43)");
@@ -1677,7 +1917,7 @@ int creative_ae7_spdif_src_send(struct creative_chip *chip, bool on, u32 *was_ou
 	blk_end(&b, on ? "AE-7: optical mirror on (ChipIO SPDIF1_SOURCE = 1)" :
 		"AE-7: optical mirror off (ChipIO SPDIF1_SOURCE = 0)");
 	if (now != on) {
-		dev_warn(chip->dev, "AE-7: optical mirror %s: SPDIF1_SOURCE reads 0x%x (was 0x%x), not %d\n",
+		ae7_warn(chip, "optical mirror %s: SPDIF1_SOURCE reads 0x%x (was 0x%x), not %d\n",
 			 on ? "on" : "off", now, was, on);
 		return -EIO;
 	}

@@ -62,5 +62,5 @@ AE-7 test options, `ae7_test` (the test kits' narrower levels) and
 `ae7_lanes` (the Rear and C/Sub channel map), described in the same
 section. A release build (a plain `make`, DKMS, the packages) has none of
 these options nor their code (since 0.12.15; the AE-7's since 0.13.0):
-`modinfo -p` lists 23 options there (0.14.2: with `ae7` and `ae7_dsd`),
-30 in a test build.
+`modinfo -p` lists 24 options there (0.15.0: with `ae7`, `ae7_dsd` and
+`ae5`), 31 in a test build.

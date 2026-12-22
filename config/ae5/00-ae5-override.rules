@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (c) 2026 3xHelix
+# Sound BlasterX AE-5 / AE-5 Plus (experimental, opt-in): hand
+# the AE-5 (PCI 1102:0012, subsystem 1102:0051) and the AE-5 Plus
+# (subsystem 1102:0191) to snd-hda-codec-creative-ae9 instead of
+# snd_hda_intel. The match is the PCI subsystem, never 1102:0012 alone: the
+# Recon3D, Z and ZxR share that device ID (their subsystems differ), and
+# the driver checks the card's own IDs (BAR2+0x4, codec 1's subsystem)
+# again before it runs it. Shipped inactive in /usr/share/creative-ae9/ae5/;
+# "sudo ae9-ae5-enable" copies it to /etc/udev/rules.d/ together with
+# ae5-override.conf (the driver takes an AE-5 only with ae5=1), and
+# "sudo ae9-ae5-enable --disable" removes both: the in-tree driver
+# (snd_hda_intel + ca0132) runs the card again. Reboot after either.
+# As 00-ae7-override.rules: a driver already registered isn't offered a
+# device whose driver_override is set later, so the rule then asks for a
+# probe (a bound card is left as it is).
+ACTION=="add", SUBSYSTEM=="pci", ATTR{vendor}=="0x1102", ATTR{device}=="0x0012", ATTR{subsystem_vendor}=="0x1102", ATTR{subsystem_device}=="0x0051|0x0191", ATTR{driver_override}="snd-hda-codec-creative-ae9", RUN+="/bin/sh -c 'echo $kernel > /sys/bus/pci/drivers_probe'"

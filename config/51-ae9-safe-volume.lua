@@ -11,7 +11,7 @@
 -- the output, or, for an output it has none for, its default (-24 dB).
 --
 -- WirePlumber 0.4 can't set that default for one card, only for all of
--- them (the AE-7, experimental, too): with this file, ANY output
+-- them (the AE-7 and AE-5, experimental, too): with this file, ANY output
 -- WirePlumber has no saved volume for starts at -36 dB instead of -24 dB
 -- (quieter, never louder). Volumes you set are still saved and restored
 -- as usual. Don't want it? Delete it, or override it with your own
