@@ -99,23 +99,17 @@ static int ae7_pcm_ready(struct creative_chip *chip)
  * DMA fencing (s3boun3t's AE-7 driver): a stream descriptor that doesn't
  * stop could still fetch from the buffer ALSA is about to free or reuse.
  * Then bus mastering goes off and the card counts as stopped answering,
- * before the pages go (a reload brings it back). The card counts as
- * stopped first, under chip->lock: from then on no stream starts
- * (creative_ae9_stream_start() looks under the same lock), so none can
+ * before the pages go (a reload brings it back). The fence itself is
+ * pcm.c's ae9_dma_fence() since 0.15.1 (the AE-9's failure paths use it
+ * too): the card marked stopped under chip->lock first, so no stream can
  * report a start after bus mastering went off (review s3boun3t
  * 2026-12-01, #5).
  */
 static int ae7_pcm_fence(struct creative_chip *chip, const char *why)
 {
-	unsigned long flags;
-
 	if (chip->card_gone || ae9_sd_wait_stopped(chip, chip->playback_stream_base, why))
 		return 0;
-	spin_lock_irqsave(&chip->lock, flags);
-	WRITE_ONCE(chip->card_hung, true);
-	spin_unlock_irqrestore(&chip->lock, flags);
-	pci_clear_master(chip->pci);
-	creative_ae9_dead_notify(chip);
+	ae9_dma_fence(chip);
 	ae7_err(chip, "playback DMA didn't stop (%s): bus mastering off; reload the driver\n",
 		why);
 	return -EIO;
@@ -626,7 +620,11 @@ static int ae7_cap_input(struct creative_chip *chip)
  * chip->cap_adc: the start, the bind and the stop use it): Microphone ADC
  * 0x07 (the AE-9's capture, CrystalVoice's 48 kHz rule), Line-In ADC 0x08
  * (W6.4; Windows' Line-In formats: 16-96 kHz, W6 screenshot; no
- * CrystalVoice: it is the mic's voice processor).
+ * CrystalVoice: it is the mic's voice processor). The AE-5: ADC 0x07 for
+ * all three of its inputs (ae5_input(): Line-In is the mic's converter in
+ * line mode, Front Microphone the mic's with the header's jack), cap_adc
+ * left 0; Line-In's formats as the AE-7's (16-96 kHz), no CrystalVoice
+ * (AE9_CV_WANT() is false with it picked).
  */
 static int creative_ae7_cap_open(struct snd_pcm_substream *substream)
 {
@@ -647,7 +645,7 @@ static int creative_ae7_cap_open(struct snd_pcm_substream *substream)
 	line = chip->ae7.input == AE7_IN_LINE;
 	err = creative_ae9_cap_open(substream);
 	if (!err)
-		chip->cap_adc = line ? AE7_NID_LINE_ADC : 0;
+		chip->cap_adc = line && !ae9_is_ae5(chip) ? AE7_NID_LINE_ADC : 0;
 	mutex_unlock(&chip->ae7.path_mutex);
 	if (err < 0 || (!line && AE9_CV_WANT(chip)))
 		return err;
@@ -682,7 +680,9 @@ static int creative_ae7_cap_close(struct snd_pcm_substream *substream)
  * (creative_ae7_select() from the heartbeat, which holds it). The prepare:
  * the AE-9's (its start block once per open), with the DSP up; a Line-In
  * recording first puts Line-In back on a card that came up since in Mic (a
- * resume: the heartbeat doesn't switch under an open recording).
+ * resume: the heartbeat doesn't switch under an open recording). The AE-5
+ * checks at every prepare (its Line-In and Front Microphone keep cap_adc
+ * 0): nothing is sent when the card holds the mode.
  */
 static int creative_ae7_cap_prepare(struct snd_pcm_substream *substream)
 {
@@ -692,7 +692,7 @@ static int creative_ae7_cap_prepare(struct snd_pcm_substream *substream)
 	if (err < 0)
 		return err;
 	mutex_lock(&chip->ae7.path_mutex);
-	err = chip->cap_adc ? ae7_cap_input(chip) : 0;
+	err = chip->cap_adc || ae9_is_ae5(chip) ? ae7_cap_input(chip) : 0;
 	if (!err)
 		err = creative_ae9_cap_prepare(substream);
 	mutex_unlock(&chip->ae7.path_mutex);
@@ -921,7 +921,7 @@ int creative_ae7_pcm_init(struct creative_chip *chip)
 		creative_ae9_opt_new(chip);
 	}
 	if (ae9_is_ae5(chip)) {
-		dev_info(chip->dev, "AE-5: PCM device 0: recording from Mic In / Line In (as a mic: ADC 0x07) at 44.1/48/96 kHz; playback, 2 or 6 channels, DSP mode at 44.1/48/88.2/96 kHz; Direct Mode (stereo) at 48/96/192/384 kHz\n");
+		dev_info(chip->dev, "AE-5: PCM device 0: recording from Mic In / Line In (as a mic: ADC 0x07) at 44.1/48/96 kHz; playback, 2 or 6 channels, DSP mode at 44.1/48/88.2/96 kHz; Direct Mode (stereo) at 44.1/48/88.2/96/192/384 kHz\n");
 		creative_ae7_wuh_new(chip);
 		if (ae9_has(chip, AE9_CAP_OPTICAL))
 			dev_info(chip->dev, "AE-5: PCM device 4: optical out (converter 0x05 -> pin 0x0c, codec 1) at 44.1-96 kHz, 16/24-bit, IEC958 non-audio; mirror of the DSP's mix (ChipIO SPDIF1_SOURCE) %s\n",

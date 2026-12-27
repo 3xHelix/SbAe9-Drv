@@ -81,9 +81,16 @@
  * as the AE-9's (AE9_CAP_AE9_MIC: the AE-5 Plus's pin 0x12 reads the AE-9's
  * amp caps 0x00270300, 0-30 dB; the AE-7's stop at +20). The DSP's mic
  * monitor (AE9_CAP_MIC_MON: 0x80/0x0d, which Windows' AE-5 start-up sends
- * = 0 as the AE-9's; ADC 0x07 is the AE-5's mic too). Not yet: native
- * DSD64 (Windows offers none on the AE-5), the front-panel header, the
- * LEDs (docs/dev/AE5.md)
+ * = 0 as the AE-9's; ADC 0x07 is the AE-5's mic too). The Multipurpose
+ * Input Select (Microphone, Line-In, Front Microphone: all three on pin
+ * 0x12 / ADC 0x07, the switch chip's 30/28 picking the card's jack or the
+ * front-panel header's mic; creative_ae7_run.c's ae5_input()). The
+ * front-panel header: its presence bit read at the start-up (30/f0 bit 2,
+ * logged), its headphone jack's plug report (pin 0x10, the fifth jack:
+ * creative_ae7_core.c's ae7_jacks[]); its headphones play from the
+ * headphone path already (the output select's 30/32 = 0 and pin 0x10).
+ * Not yet: native DSD64 (Windows offers none on the AE-5), the LEDs
+ * (docs/dev/AE5.md)
  */
 #define AE5_BOARD_CAPS		(AE9_CAP_SBX | AE9_CAP_INPUTS | AE9_CAP_CV | AE9_CAP_SPK_SETUP | \
 				 AE9_CAP_EQ_ALONE | AE9_CAP_OPTICAL | AE9_CAP_AE9_MIC | AE9_CAP_MIC_MON)
@@ -98,6 +105,7 @@ struct snd_kcontrol;
 #define CREATIVE_SUBSYS_AE5	0x0051
 #define CREATIVE_SUBSYS_AE5_PLUS	0x0191
 #define AE7_PLUGS		4	/* the AE-7's jacks that sense a plug (struct ae7_state) */
+#define AE7_PLUGS_MAX		5	/* and the AE-5's front-panel headphone (ae7_plugs()) */
 
 /*
  * A board's ops: NULL (the table or a member) = the AE-9 code. Each hook
@@ -220,9 +228,11 @@ struct ae7_state {
 				 * Virtualization, chip->lo_virt; creative_ae7_lov_want()) */
 	int gain_sent;		/* gain whose trim the DAC holds (headphones), -1 none */
 	int filter_sent;	/* filter last written, -1 none */
-	u8 input;		/* "Multipurpose Input Select": AE7_IN_MIC, AE7_IN_LINE (W5/W6) */
+	u8 input;		/* "Multipurpose Input Select": AE7_IN_MIC, AE7_IN_LINE (W5/W6);
+				 * the AE-5's AE5_IN_MIC, AE5_IN_LINE, AE5_IN_FRONT_MIC */
 	int input_sent;		/* the mode the card holds (the start-up's: Mic), -1 unknown */
-	u8 line_level;		/* "Line-In Capture Volume" (ADC 0x08 + the DSP's mic 2, W6):
+	u8 line_level;		/* "Line-In Capture Volume" (ADC 0x08 + the DSP's mic 2, W6;
+				 * the AE-5: ADC 0x07 + the DSP's mic 1, as the mic's):
 				 * 0 mute, 1..99 = -89..+9 dB; the mic's is chip->mic_level */
 	int att_sent;		/* attenuation last acknowledged, 0xff mute, -1 none */
 	bool att_new;		/* "Master Playback Volume" written (hu_att), not yet taken into
@@ -320,7 +330,30 @@ struct ae7_state {
 	u8 plugs_read;		/* read at least once since load (bit per jack) */
 	unsigned int plug_events, plug_reads;	/* since load: jack events, sense reads */
 	u32 plug_last;		/* the last jack event's response word */
-	struct snd_kcontrol *plug_ctl[AE7_PLUGS];
+	struct snd_kcontrol *plug_ctl[AE7_PLUGS_MAX];
+	/*
+	 * The AE-5: the switch chip's 30/f0 as the last start-up read it (bit 2
+	 * clear: the case's front-panel cable on the card's header, Windows'
+	 * reading); < 0 not read (or not an AE-5)
+	 */
+	int sw_status;
+	/*
+	 * The AE-5's on-card LEDs (option ae5_led=1; creative_ae7_core.c
+	 * "AE-5 on-card LEDs"): five APA102s on GPIO pins 2 (data) and 3
+	 * (clock). The controls' state under led_mutex; led_work sends it.
+	 * led_inited: the controls are in (an AE-5 with ae5_led=1), the mutex
+	 * and the work set up. led_set: a control changed since load, so the
+	 * driver owns the LEDs (until then it never writes pins 2/3: the card
+	 * keeps its power-on colour or the one Windows left). led_owed: the
+	 * state isn't on the LEDs yet (a put, or a bring-up after one: the
+	 * card may have lost power).
+	 */
+	struct mutex led_mutex;
+	struct delayed_work led_work;
+	bool led_inited, led_set, led_owed, led_on, led_logged, led_oe_warned;
+	u8 led_pct;		/* "LED Brightness", 0-100 % */
+	u8 led_rgb[15];		/* "AE-5 On-Card LEDs": R, G, B per LED, LED 0 first */
+	unsigned int led_frames, led_skips;	/* since load: frames sent, sends put off */
 };
 
 /* a chip without a board (tools/tablesc's AE-9 tests) is an AE-9 */
@@ -338,6 +371,29 @@ struct ae7_state {
 #define ae9_has(chip, cap)	(!(chip)->board || ((chip)->board->caps & (cap)) != 0)
 /* an AE-5 / AE-5 Plus (its board runs the AE-7's code with its own constants) */
 #define ae9_is_ae5(chip)	((chip)->board && (chip)->board->ae5)
+/* the jacks the AE-7 code reports (creative_ae7_core.c, ae7_jacks[]): the
+ * AE-7's four; the AE-5 also its front-panel header's headphone jack */
+#define ae7_plugs(chip)		(ae9_is_ae5(chip) ? AE7_PLUGS_MAX : AE7_PLUGS)
+/*
+ * The AE-5's "Multipurpose Input Select" items (the AE-7's two, AE7_IN_MIC
+ * and AE7_IN_LINE in creative_ae7.h, have the same numbers). All three
+ * record on pin 0x12 and ADC 0x07 (creative_ae7_run.c, ae5_input()).
+ */
+#define AE5_IN_MIC		0	/* Microphone: the card's Mic In / Line In jack */
+#define AE5_IN_LINE		1	/* Line-In: the same jack, in line mode */
+#define AE5_IN_FRONT_MIC	2	/* Front Microphone: the front-panel header's mic */
+/*
+ * The AE-5 with Line-In picked (the control's value: the card follows at the
+ * heartbeat's switch, or at a recording's open). The mic's converter records
+ * the line then: Mic Gain held at 0 dB (AE9_MIC_BOOST(): "Mic Gain Capture
+ * Volume" keeps its value for the switch back), Line-In's own recording
+ * level ("Line-In Capture Volume": AE9_CAP_LEVEL()), no voice processor and
+ * the DSP's mic 1 in line mode (AE9_CV_WANT(), dsp.c's cv_conns()). Always
+ * false on the AE-9 and the AE-7.
+ */
+#define ae9_ae5_line(chip)	(ae9_is_ae5(chip) && (chip)->ae7.input == AE5_IN_LINE)
+#define AE9_MIC_BOOST(chip)	(ae9_ae5_line(chip) ? 0U : (chip)->mic_boost)
+#define AE9_CAP_LEVEL(chip)	(ae9_ae5_line(chip) ? (chip)->ae7.line_level : (chip)->mic_level)
 /*
  * A block / router-wait text the AE-7's code passes on ("AE-7: volume")
  * as two "%s%s" arguments: on an AE-5 (which runs that code) it prints

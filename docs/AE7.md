@@ -71,7 +71,7 @@ so):
   on s3boun3t's receiver in DSP mode and in Direct Mode (48 and 44.1 kHz),
   and device 4 took over and handed back. Once, after a suspend, the mirror
   was silent: 0.14.1 has a fix for that, in a test round now, not yet
-  confirmed on a card. Dolby Digital / DTS through `ae9-optical-passthrough`
+  confirmed on a card. Dolby Digital / DTS through `ae-optical-passthrough`
   (0.14.1; with only an AE-7 in the PC it plays to `hw:AE7,4` by default) is
   not tested on a receiver yet.
 - **Volume:** "Master Playback Volume", 0 to 180 = -90 to 0 dB in 0.5 dB
@@ -97,7 +97,7 @@ so):
   software offers on the AE-7. The separate switch put the card in a state
   no Windows capture showed.
 - **Headphone profiles**, Creative's and your own made with
-  `ae9-hp-profile` (as on the AE-9; pick one with
+  `ae-hp-profile` (as on the AE-9; pick one with
   `amixer -c AE7 cset name='Headphone Profile' '...'` or in SbAe9-SBC).
   Tested on Kyr's card.
 - **CrystalVoice:** Voice Clarity, echo cancellation, noise reduction, mic
@@ -154,7 +154,7 @@ that driver (not tried with this project). The script's messages call it
 
 To see which bridge your AE-7 has:
 
-- `ae9-ae7-enable --status` names it, for example
+- `ae-ae7-enable --status` names it, for example
   `bridge: 0000:06:00.0, 1b21:1080 (ASMedia)`.
 - Or, without the driver, this prints the bridge right above each AE-7:
   `[1b21:1080]` is ASMedia, `[10e3:8111]` is Tsi381 (bash, sh or dash;
@@ -171,7 +171,7 @@ So turning the AE-7 support off never hands an AE-7 with an ASMedia
 bridge, or a bridge the script doesn't know, back to the kernel's driver:
 it **parks** the card instead, and the card gets no driver at all
 ([Going back](#going-back)). Installing the driver alone changes nothing:
-until you run `ae9-ae7-enable`, the AE-7 stays with the kernel's driver.
+until you run `ae-ae7-enable`, the AE-7 stays with the kernel's driver.
 
 **If the PC already hangs at boot:**
 
@@ -182,13 +182,13 @@ until you run `ae9-ae7-enable`, the AE-7 stays with the kernel's driver.
    end, and press Enter.
 2. That lasts for that one boot, and it also turns off every other HD-Audio
    device for it (the onboard sound, a graphics card's HDMI sound).
-3. Then install the driver and turn the AE-7 on (`sudo ae9-ae7-enable`,
-   below), or park it (`sudo ae9-ae7-enable --disable`), and reboot
+3. Then install the driver and turn the AE-7 on (`sudo ae-ae7-enable`,
+   below), or park it (`sudo ae-ae7-enable --disable`), and reboot
    normally. Parking needs no driver: from a copy of the source,
-   `sudo bash scripts/ae9-ae7-enable --disable` writes the park files too.
+   `sudo bash scripts/ae-ae7-enable --disable` writes the park files too.
 
 To set up before fitting a new AE-7: install the driver and the firmware,
-run `sudo ae9-ae7-enable --force` (it installs the files without an AE-7 in
+run `sudo ae-ae7-enable --force` (it installs the files without an AE-7 in
 the PC), shut down, and fit the card. Otherwise `--disable` parks only a
 card it can see, or one set up here with `--force`.
 
@@ -212,20 +212,20 @@ no saved volume for them. Turn up slowly from there.
 2. **Install the firmware.** The AE-7 uses the AE-9's DSP firmware, so the
    steps are the same as in the [README](../README.md#firmware):
    ```sh
-   sudo ae9-get-firmware ~/Downloads/AECMDMasterInstaller_3.4.92.00.exe
+   sudo ae-get-firmware ~/Downloads/AECMDMasterInstaller_3.4.92.00.exe
    ```
    Creative's installer for the AE-9 is a free download from Creative's AE-9
    support page. If you have Windows with the AE-7's driver installed,
-   `ae9-get-firmware` also takes its `CtxHda.sys`
+   `ae-get-firmware` also takes its `CtxHda.sys`
    (`C:\Windows\System32\drivers\CtxHda.sys`). Either way, the image is
    checked against the one this driver is tested with; if it says your
    `CtxHda.sys` is a different one, use the AE-9 installer instead.
-   `ae9-get-firmware --check` must say `ok` for both files. (Don't use the
+   `ae-get-firmware --check` must say `ok` for both files. (Don't use the
    `ctefx-desktop.bin` from linux-firmware: it's a different image, for the
    kernel's own driver.)
 3. **Turn the AE-7 on:**
    ```sh
-   sudo ae9-ae7-enable
+   sudo ae-ae7-enable
    ```
    It copies two files into place, `/etc/udev/rules.d/00-ae7-override.rules`
    (hands the AE-7 to this driver) and `/etc/modprobe.d/ae7-override.conf`
@@ -249,7 +249,7 @@ in the kernel log (see
   AE-7: DAC unmuted (volume 0x48 read back on both channels)
   ```
   (the number is the volume: 0x48 is -36 dB).
-- `ae9-ae7-enable --status` shows what's installed, whether an AE-7 is in
+- `ae-ae7-enable --status` shows what's installed, whether an AE-7 is in
   the PC, its bridge and whether this driver has it.
 - `amixer -c AE7 cget iface=CARD,name='Card Model'` says
   `Sound Blaster AE-7`.
@@ -265,10 +265,10 @@ versions are made for the AE-9.
 If you ran one of the AE-7 test kits:
 
 1. Install the driver and the firmware, as above (steps 1 and 2).
-2. Remove the kit's files **before** turning the AE-7 on (`ae9-ae7-enable`
+2. Remove the kit's files **before** turning the AE-7 on (`ae-ae7-enable`
    refuses while they're still there):
    ```sh
-   sudo ae9-ae7-enable --remove-kit-files
+   sudo ae-ae7-enable --remove-kit-files
    ```
    It finds the kit's files (`/etc/modprobe.d/ae7-kit.conf`, the
    `ae7-kit` udev rules, the boot-load file and the kit's safe-volume files)
@@ -277,7 +277,7 @@ If you ran one of the AE-7 test kits:
    `modinfo -n snd-hda-codec-creative-ae9` should point at the package's or
    DKMS's copy (one install method per machine:
    [INSTALL-FROM-SOURCE.md](INSTALL-FROM-SOURCE.md#one-install-method-per-machine)).
-3. Turn the AE-7 on: `sudo ae9-ae7-enable` (step 3 above).
+3. Turn the AE-7 on: `sudo ae-ae7-enable` (step 3 above).
 4. Reboot.
 
 A kit's `ae7=2` to `ae7=5` left somewhere still works: 0.13.0 treats it as
@@ -288,7 +288,7 @@ A kit's `ae7=2` to `ae7=5` left somewhere still works: 0.13.0 treats it as
 Other projects make the kernel's own driver work on an ASMedia AE-7, for
 example [craciunoiuc/sound-blaster-ae7-linux](https://github.com/craciunoiuc/sound-blaster-ae7-linux)
 (the `ae7-hda` DKMS package). What they install stays when you add this
-driver. `ae9-ae7-enable --status` lists what it finds and changes none of
+driver. `ae-ae7-enable --status` lists what it finds and changes none of
 it:
 
 - **A WirePlumber rule with `api.alsa.disable-mixer-path`**
@@ -314,7 +314,7 @@ the hand-over fallback must read `works`.
 
 ## Going back
 
-- **Turn the AE-7 support off:** `sudo ae9-ae7-enable --disable`, then
+- **Turn the AE-7 support off:** `sudo ae-ae7-enable --disable`, then
   reboot. What happens next depends on the card's bridge
   ([above](#the-asmedia-bridge-and-the-kernels-driver)):
   - **ASMedia, or a bridge the script doesn't know:** the AE-7 is
@@ -329,7 +329,7 @@ the hand-over fallback must read `works`.
     ca0132 driver, which has AE-7 support of its own.
   - **No AE-7 to be seen, but the support is on** (set up with `--force`,
     or the card is out of the PC for now): parked too, to be safe.
-- **To the kernel's own driver anyway:** `sudo ae9-ae7-enable --disable
+- **To the kernel's own driver anyway:** `sudo ae-ae7-enable --disable
   --stock`, then reboot. Use it for a Tsi381 card the script didn't
   recognise, or a kernel known to run your card. On an AE-7 with an ASMedia
   bridge this hangs the PC at boot.
@@ -342,11 +342,11 @@ the hand-over fallback must read `works`.
   opt-in files and any test kit leftovers; an ASMedia AE-7 is parked
   (`restore-stock-audio.sh --stock` hands it to the kernel's driver).
 - **Un-parking:** the park files are yours, not the package's, so they stay
-  when the driver is removed (also with `apt purge`). `sudo ae9-ae7-enable`
+  when the driver is removed (also with `apt purge`). `sudo ae-ae7-enable`
   replaces them (this driver runs the AE-7);
-  `sudo ae9-ae7-enable --disable --stock` removes them (the kernel's driver
+  `sudo ae-ae7-enable --disable --stock` removes them (the kernel's driver
   takes it). Without the driver installed, run
-  `sudo bash scripts/ae9-ae7-enable --disable --stock` from a copy of the
+  `sudo bash scripts/ae-ae7-enable --disable --stock` from a copy of the
   source, or delete them by hand and reboot:
   ```sh
   sudo rm /etc/udev/rules.d/00-ae7-park.rules /etc/modprobe.d/ae7-park.conf
@@ -356,12 +356,12 @@ the hand-over fallback must read `works`.
 
 ## Reporting a problem
 
-`ae9-full-dump --report` works on the AE-7 too: it saves a read-only report
+`ae-full-dump --report` works on the AE-7 too: it saves a read-only report
 in `~/ae9-dumps/` and one `.tar.gz` of it to attach to an
 [issue](https://github.com/3xHelix/SbAe9-Drv/issues). It reads everything
 while audio plays too, so take it while the problem is audible if you can.
 Put "AE-7" in the issue's title, and say what you did right before it went
-wrong, and whether a reload (`ae9-reload`) or a power-off fixed it. More in
+wrong, and whether a reload (`ae-reload`) or a power-off fixed it. More in
 [TROUBLESHOOTING.md](TROUBLESHOOTING.md#reporting-a-problem).
 
 ## Known limits
@@ -377,7 +377,7 @@ wrong, and whether a reload (`ae9-reload`) or a power-off fixed it. More in
   `iommu=pt` seemed to make it rarer but didn't stop it, so it isn't a fix.
   The cause is under investigation. Reported by
   [craciunoiuc](https://github.com/craciunoiuc). If it happens to you,
-  `ae9-full-dump --report` while it's frozen helps. 0.15 cuts every DMA
+  `ae-full-dump --report` while it's frozen helps. 0.15 cuts every DMA
   descriptor at 4 KiB, as Windows and the kernel's own driver do for this
   chip: a likely cause, not yet proven. If it still freezes on 0.15,
   please report it.
@@ -408,13 +408,13 @@ wrong, and whether a reload (`ae9-reload`) or a power-off fixed it. More in
 - **Switching between the packages turns the AE-7 support off.** Replacing
   one package with another (for example `dnf swap creative-ae9
   creative-ae9-dkms`) removes the old one, which turns the support off and
-  parks an ASMedia AE-7. Run `sudo ae9-ae7-enable` again afterwards.
+  parks an ASMedia AE-7. Run `sudo ae-ae7-enable` again afterwards.
 - **A softdep on `snd_hda_intel`** (a line like
   `softdep snd_hda_intel pre: vfio-pci` in `/etc/modprobe.d/`, common in
   GPU-passthrough setups) switches off the `install snd_hda_intel` line that
   the AE-7 support and the parking use as their fallback: modprobe ignores
   it. Only the udev rule is left to keep the AE-7 from `snd_hda_intel`, and
-  it can lose that race at boot. `ae9-ae7-enable` warns, and `--status`
+  it can lose that race at boot. `ae-ae7-enable` warns, and `--status`
   shows the line. If you don't need it, remove it and rebuild the initramfs.
   If you need `vfio-pci` loaded early, load it from the initramfs instead
   (your distribution's `vfio-pci` early-load setting), then check that

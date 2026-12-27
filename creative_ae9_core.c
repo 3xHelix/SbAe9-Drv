@@ -1610,8 +1610,19 @@ static void creative_ae9_router_front_dsp(struct creative_chip *chip, bool judge
 	if (ins)
 		dev_warn(chip->dev, "SBX: router repaired: %d input feed%s (bad layout from the 8051)\n",
 			 ins, ins == 1 ? "" : "s");
-	if (!inputs)
+	/*
+	 * Only once DSP mode is fully up (judge). The pass that rebinds a
+	 * running stream inside dsp_mode(true) (judge false) can read the
+	 * router before the 8051 has the stream's DSP feeds in: 0 there was a
+	 * false alarm every time it showed (0.12.9 to 0.15.0-rc1, at the
+	 * deferred switch to DSP mode; audio fine, What U Hear level-exact).
+	 * dsp_mode(true) walks the router again right after, judged, and
+	 * that pass warns if the path is still missing.
+	 */
+	if (!inputs && judge)
 		dev_warn(chip->dev, "SBX: the DSP's input path is not active in the router: no audio in DSP mode (try Direct Mode, or a PSU cold boot)\n");
+	else if (!inputs)
+		ae9_dbg(chip, "SBX: router: no DSP input entries yet (DSP mode still coming up; checked again once it is)\n");
 }
 
 /*
@@ -1933,6 +1944,13 @@ void creative_ae9_dsp_mode(struct creative_chip *chip, bool dsp)
 
 	if (!chip->corb_buf || !chip->dsp_done)
 		return;
+	/*
+	 * Either way the DAC's data pin ends on the I2S (DSP mode's clocks,
+	 * or the next Direct start's): no S/PDIF transmitter known to run.
+	 * Its route block clears it too; this also covers a 44.1 kHz-family
+	 * start that set it between two of that start's blocks.
+	 */
+	chip->spdif_clock_rate = 0;
 	if (!dsp) {
 		/* Windows' Direct Mode on (seq 11794-11812): node 0x02 unbound, stream 0x18 off */
 		creative_ae9_dsp_route_off(chip);
@@ -2040,7 +2058,7 @@ static void creative_ae9_dsp_switch_work(struct work_struct *w)
 	chip->dsp_switch_pending = false;
 	dev_info(chip->dev, "SBX: switching the running stream to DSP mode (after %u ms)\n",
 		 AE9_DSP_SWITCH_MS);
-	creative_ae9_fx_restore(chip);	/* DSP mode + the SBX profile */
+	creative_ae9_fx_restore(chip);	/* the SBX profile, then DSP mode */
 }
 
 /*
@@ -2230,6 +2248,188 @@ static void creative_ae9_dsp_health(struct creative_chip *chip, u32 dbgcntl)
 }
 
 /*
+ * The DSP's six speaker volumes after a start-up (issue #5: one output
+ * silent with Direct Mode off until a reload, while Direct Mode, What U
+ * Hear and every setting still carried it).
+ *
+ * The DSP's speaker tuning (module 0x8d, after What U Hear's tap) has a
+ * volume per output (FL FR C LFE RL RR, in dB) that the driver never sets
+ * itself: the router chip sets it from the converters' output amps
+ * (converter 0x02 = FL/FR, 0x03 = C/LFE, 0x04 = RL/RR). For each amp write
+ * that changes the amp it sends the DSP that output's level, -200 dB for a
+ * mute. The start-up sends each converter's first level as Windows does
+ * (seq.c, tail_stream_start()): muted at 0 dB, then 0 dB, twelve messages
+ * close together, the rear right's unmute the last. The router chip's
+ * messages wait in a 19-word queue in the DSP's memory, which the DSP
+ * empties once per 1.3 ms block; one that doesn't fit is dropped, and no
+ * one is told. A dropped unmute after a delivered mute leaves that output
+ * at -200 dB: the router chip has the amp at 0 dB, so later 0 dB writes
+ * aren't changes and send nothing, and nothing else of ours touches those
+ * volumes. Only the next DSP download (a reload) set them back.
+ *
+ * So, after the start-up's last router chip job: the six volumes read
+ * (applied and requested; two agreeing reads each, read-only), all six set
+ * to 0 dB with one DSP message (module 0x96 request 0x39: module 0x8d's
+ * six volumes at once; Windows doesn't send it; with every volume at 0 dB,
+ * as the converters are, it changes nothing), and read again. One found
+ * off 0 dB is logged and counted (debugfs state).
+ *
+ * Where they are (the DSP image's layout, desk work for issue #5; read
+ * back on an AE-9 at the failure and after a reload): module 0x8d's
+ * record at X 0xe2a7, its header (+3, the module ID in bits 16:8) at
+ * ChipIO 0x3caa8, its state address (+9, an X word) at 0x3cac0; in the
+ * state, the applied volumes at +0x02..+0x07, the requested ones at
+ * +0x28..+0x2d (float, dB).
+ */
+#define AE9_SPKVOL_REC_HDR	0x3caa8	/* X 0xe2aa: module 0x8d's record header */
+#define AE9_SPKVOL_REC_STATE	0x3cac0	/* X 0xe2b0: its state address (an X word) */
+#define AE9_SPKVOL_MID		0x8d
+#define AE9_SPKVOL_SPAN		0x81	/* state words */
+#define AE9_SPKVOL_APPLIED	0x02	/* the applied volumes, FL .. RR */
+#define AE9_SPKVOL_REQUESTED	0x28	/* the requested volumes, FL .. RR */
+#define AE9_SPKVOL_ALL_REQ	0x39	/* module 0x96: 0x8d's six volumes at once (dB) */
+#define AE9_SPKVOL_MINUS_200	0xc3480000	/* -200.0: the router chip's mute */
+
+static const char *const ae9_spkvol_ch[6] = { "FL", "FR", "C", "LFE", "RL", "RR" };
+
+/* one DSP word, two reads alike (three tries) */
+static int ae9_spkvol_rd(struct creative_chip *chip, u32 addr, u32 *v)
+{
+	u32 a = 0, b = 0;
+	int i, ret;
+
+	for (i = 0; i < 3; i++) {
+		ret = creative_dsp_chipio_read(chip, addr, &a);
+		if (!ret)
+			ret = creative_dsp_chipio_read(chip, addr, &b);
+		if (ret)
+			return ret;
+		if (a == b) {
+			*v = a;
+			return 0;
+		}
+	}
+	return -EIO;
+}
+
+/* the six volumes, applied and requested (float bits): 0, or why not */
+static int ae9_spkvol_read(struct creative_chip *chip, u32 *applied, u32 *req)
+{
+	u32 hdr = 0, st = 0;
+	unsigned int ch;
+	int ret;
+
+	ret = ae9_spkvol_rd(chip, AE9_SPKVOL_REC_HDR, &hdr);
+	if (ret)
+		return ret;
+	if (((hdr >> 8) & 0x1ff) != AE9_SPKVOL_MID)
+		return -ENODEV;		/* not the layout expected */
+	ret = ae9_spkvol_rd(chip, AE9_SPKVOL_REC_STATE, &st);
+	if (ret)
+		return ret;
+	if (!st || st + AE9_SPKVOL_SPAN > 0xe000)
+		return -ENODEV;		/* not set up, or not in X memory */
+	for (ch = 0; ch < ARRAY_SIZE(ae9_spkvol_ch); ch++) {
+		ret = ae9_spkvol_rd(chip, 4 * (st + AE9_SPKVOL_APPLIED + ch), &applied[ch]);
+		if (!ret)
+			ret = ae9_spkvol_rd(chip, 4 * (st + AE9_SPKVOL_REQUESTED + ch), &req[ch]);
+		if (ret)
+			return ret;
+	}
+	return 0;
+}
+
+/* the channels whose volume (applied or requested) isn't 0 dB (+0 or -0) */
+static u8 ae9_spkvol_off(const u32 *applied, const u32 *req)
+{
+	unsigned int ch;
+	u8 off = 0;
+
+	for (ch = 0; ch < ARRAY_SIZE(ae9_spkvol_ch); ch++)
+		if ((applied[ch] | req[ch]) & 0x7fffffff)
+			off |= BIT(ch);
+	return off;
+}
+
+/* "RR -200 dB" / "RL 0xc1200000", the channels in off */
+static void ae9_spkvol_names(u8 off, const u32 *req, char *buf, size_t len)
+{
+	size_t at = 0;
+	unsigned int ch;
+
+	buf[0] = '\0';
+	for (ch = 0; ch < ARRAY_SIZE(ae9_spkvol_ch); ch++) {
+		if (!(off & BIT(ch)))
+			continue;
+		if (req[ch] == AE9_SPKVOL_MINUS_200)
+			at += scnprintf(buf + at, len - at, "%s%s -200 dB", at ? ", " : "",
+					ae9_spkvol_ch[ch]);
+		else
+			at += scnprintf(buf + at, len - at, "%s%s 0x%08x", at ? ", " : "",
+					ae9_spkvol_ch[ch], req[ch]);
+	}
+}
+
+/* after the start-up's last router chip job (post_fw): read, set 0 dB, read again */
+static void ae9_spkvol_fix(struct creative_chip *chip)
+{
+	u32 a[6] = { 0 }, r[6] = { 0 }, zero = 0;
+	char names[96];
+	int ret, sret;
+	u8 off = 0;
+
+	if (!ae9_has(chip, AE9_CAP_AE9_DIAG) || creative_ae9_dead(chip))
+		return;
+	/* the router chip's jobs done (its DSP messages queued), then a few
+	 * of the DSP's 1.3 ms blocks for it to take them */
+	ae9_8051_wait_idle_q(chip, "before the DSP speaker volume check", true);
+	msleep(10);
+	ret = ae9_spkvol_read(chip, a, r);
+	if (!ret)
+		off = ae9_spkvol_off(a, r);
+	sret = creative_dsp_scp_send(chip, 1 << 27 | AE9_SPKVOL_ALL_REQ << 17 | 0x20 << 8 | 0x96,
+				     &zero, 1);
+	if (ret) {
+		chip->spkvol_unread++;
+		dev_info(chip->dev, "DSP speaker volumes: not read (%d); all six set to 0 dB (%d)\n",
+			 ret, sret);
+		return;
+	}
+	if (!off) {
+		ae9_dbg(chip, "DSP speaker volumes: all six at 0 dB (0 dB sent again: %d)\n", sret);
+		return;
+	}
+	chip->spkvol_fixed++;
+	chip->spkvol_last = off;
+	ae9_spkvol_names(off, r, names, sizeof(names));
+	msleep(10);
+	memset(a, 0, sizeof(a));
+	memset(r, 0, sizeof(r));
+	ret = ae9_spkvol_read(chip, a, r);
+	dev_warn(chip->dev, "AE-9: the DSP's speaker volume of %s after the start-up (the card lost the unmute of its own converter mute): set back to 0 dB (%d), %s\n",
+		 names, sret, ret ? "not read again" :
+		 ae9_spkvol_off(a, r) ? "STILL OFF: reload the driver (ae-reload)" : "now 0 dB");
+}
+
+/* debugfs state: the check's line (the AE-9 only) */
+static void ae9_spkvol_show(struct seq_file *m, struct creative_chip *chip)
+{
+	char names[48] = "";
+	unsigned int ch;
+	size_t at = 0;
+
+	if (!ae9_has(chip, AE9_CAP_AE9_DIAG))
+		return;
+	for (ch = 0; ch < ARRAY_SIZE(ae9_spkvol_ch); ch++)
+		if (chip->spkvol_last & BIT(ch))
+			at += scnprintf(names + at, sizeof(names) - at, "%s%s", at ? " " : "",
+					ae9_spkvol_ch[ch]);
+	seq_printf(m, "DSP speaker volumes after start-ups: found off 0 dB and set back %u times%s%s%s, not read %u\n",
+		   chip->spkvol_fixed, at ? " (last: " : "", names, at ? ")" : "",
+		   chip->spkvol_unread);
+}
+
+/*
  * After our firmware is running: the MASTERCONTROL boot handshake, then
  * Windows' set-up after its own (the start-up tail, creative_ae9_tail() in
  * creative_ae9_seq.c), the summary line, the failed DSP messages once more,
@@ -2277,6 +2477,10 @@ static void creative_ae9_post_fw(struct creative_chip *chip)
 		 "fw_split: tail replay done: %u SCP msgs (%u failed, %u skipped, %u dropped), %u verbs (%u failed); DBGCNTL 0x%08x\n",
 		 tail.msgs, tail.msg_err, tail.msg_skipped, tail.msg_dropped, tail.verbs,
 		 tail.verb_err, dbg);
+	if (chip->r51_tq_waited || chip->r51_tq_late || chip->r51_tq_err)
+		dev_info(chip->dev, "fw_split: the tail's 8 first levels: %u waited for the DSP to take the router chip's messages (longest %u us), %u went out after 20 ms without it%s\n",
+			 chip->r51_tq_waited, chip->r51_tq_max_us, chip->r51_tq_late,
+			 chip->r51_tq_err ? "; the router chip's queue wasn't readable, the rest went out without a wait" : "");
 	creative_ae9_dsp_health(chip, dbg);
 	creative_ae9_dsp_alive_log(chip, "boot");
 	creative_ae9_tail_resend(chip, &tail);
@@ -2332,6 +2536,11 @@ static void creative_ae9_post_fw(struct creative_chip *chip)
 		dev_info(chip->dev, "router: after the start-up tail: 0xd0 cfg %d, 0xd1 cfg %d, DAC groups %d; stream 0x18 drained to %d, now 0xd1 cfg %d, DAC groups %d (router chip param verbs since load: %u waited for it to be idle, %u refused and resent, %u lost)\n",
 			 d0, d1, g, refs, d1a, ga, chip->r51_waited, chip->r51_refused, chip->r51_lost);
 	}
+
+	/* the DSP's six speaker volumes, which the router chip sets from the
+	 * converters' amps: one whose unmute it lost during the tail back to
+	 * 0 dB (issue #5) */
+	ae9_spkvol_fix(chip);
 
 	/* Windows' post-boot BAR2 activity: CA0113 commands, head-unit SPI
 	 * frames (incl. the "-SP-" speaker label), GPIO writes */
@@ -3072,8 +3281,9 @@ static int creative_dbg_state_show(struct seq_file *m, void *v)
 		   chip->xcap[0].substream ? "open" : "-",
 		   chip->xcap[1].substream ? "open" : "-",
 		   chip->xcap[2].substream ? "open" : "-");
-	seq_printf(m, "start: rate %u fmt 0x%04x, DAC key 0x%x, stream 0x05 channels %u\n",
+	seq_printf(m, "start: rate %u fmt 0x%04x, DAC key 0x%x (output 0x%x, input 0x%x), stream 0x05 channels %u\n",
 		   chip->pcm_start_rate, chip->pcm_start_fmt, chip->dac_start_key,
+		   chip->dac_out_key, chip->dac_rate_key,
 		   chip->in05_ch);
 	creative_ae9_pcm_fifo_show(m, chip);	/* pcm.c: SDnFIFOS */
 	seq_printf(m, "output: %s, headphone profile %u (DSP holds %u), Voice Clarity %s, monitor %s\n",
@@ -3095,6 +3305,7 @@ static int creative_dbg_state_show(struct seq_file *m, void *v)
 			   chip->hung_verb);
 	seq_printf(m, "DSP output unmute: resent %u, stayed muted %u\n",
 		   chip->unmute_resends, chip->unmute_stuck);
+	ae9_spkvol_show(m, chip);	/* the AE-9 only */
 	creative_ae9_dac_i2c_show(m, chip);
 	seq_printf(m, "RIRB entries that landed late: %u (longest wait %u us), never landed %u, other codec %u, unreadable write pointer %u\n",
 		   chip->rirb_late, chip->rirb_late_max_us, chip->rirb_never, chip->rirb_stray,
@@ -3379,8 +3590,8 @@ DEFINE_SHOW_ATTRIBUTE(creative_dbg_state);
  * dumps on the AE-9, 8 on the AE-7, 2026-11-25/26: no verb timeout, no
  * unsteady read, nothing heard) were ~283 ChipIO reads (~1,400 verbs) and
  * no XRAM read, paced by the shell (one debugfs write each). XRAM stream
- * list reads while playing were only the driver's own walks (the
- * heartbeat's ~80 every 30 s, the starts' after a wait for the router
+ * list reads while playing were only the driver's own walks (on the AE-9
+ * the heartbeat's ~80 every 30 s, the starts' after a wait for the router
  * chip). The 2026-11-07 codec 1 loss during such a scan was a card whose
  * DSP already refused commands, before 0.12.10's RIRB fix, and a burst of
  * hundreds of reads. So while streams run each word waits
@@ -5057,14 +5268,17 @@ static int mic_boost_get(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
 	return 0;
 }
 
+/* the AE-5 with Line-In picked: 0 dB, the control's value kept for the
+ * switch back (AE9_MIC_BOOST(); creative_ae7_run.c, ae5_input()) */
 static void creative_ae9_mic_boost_apply(struct creative_chip *chip)
 {
+	unsigned int v = AE9_MIC_BOOST(chip);
 	u32 resp;
 
 	if (!chip->corb_buf)
 		return;
-	creative_ae9_corb_send_verb_sync(chip, 0x11236000 | chip->mic_boost, &resp);
-	creative_ae9_corb_send_verb_sync(chip, 0x11235000 | chip->mic_boost, &resp);
+	creative_ae9_corb_send_verb_sync(chip, 0x11236000 | v, &resp);
+	creative_ae9_corb_send_verb_sync(chip, 0x11235000 | v, &resp);
 }
 
 static int mic_boost_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
@@ -5078,7 +5292,8 @@ static int mic_boost_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
 	if (v == chip->mic_boost)
 		return 0;
 	chip->mic_boost = v;
-	creative_ae9_mic_boost_apply(chip);
+	if (!ae9_ae5_line(chip))	/* else stored: Line-In holds 0 dB */
+		creative_ae9_mic_boost_apply(chip);
 	return 1;
 }
 
@@ -5100,7 +5315,9 @@ static const struct snd_kcontrol_new mic_boost_control = {
  * The 0x797/0x798 verb before each amp write carries the fraction of a dB
  * in 1/64 steps (0 here, whole dB). 0 = mute, 1..99 = -89..+9 dB. The
  * capture level and playback start blocks set +9 dB, so this is re-applied
- * after them.
+ * after them. The AE-5 with Line-In picked: Line-In's own level ("Line-In
+ * Capture Volume", AE9_CAP_LEVEL()) on the same converter and DSP level;
+ * "Capture Volume" is stored for the switch back.
  */
 static const DECLARE_TLV_DB_SCALE(mic_level_tlv, -9000, 100, 1);
 
@@ -5118,9 +5335,10 @@ static u32 ae9_int_f32(int v)
 
 void creative_ae9_mic_level_apply(struct creative_chip *chip)
 {
-	int db = (int)chip->mic_level - 90;
-	u32 amp = chip->mic_level ? chip->mic_level : 0x80;
-	u32 resp, f = ae9_int_f32(chip->mic_level ? db : -90), zero = 0;
+	unsigned int level = AE9_CAP_LEVEL(chip);
+	int db = (int)level - 90;
+	u32 amp = level ? level : 0x80;
+	u32 resp, f = ae9_int_f32(level ? db : -90), zero = 0;
 
 	if (!chip->corb_buf || !chip->dsp_done)
 		return;
@@ -5164,7 +5382,8 @@ static int mic_level_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
 	if (v == chip->mic_level)
 		return 0;
 	chip->mic_level = v;
-	creative_ae9_mic_level_apply(chip);
+	if (!ae9_ae5_line(chip))	/* else stored: Line-In has its own level */
+		creative_ae9_mic_level_apply(chip);
 	return 1;
 }
 
@@ -5343,10 +5562,14 @@ static const struct snd_kcontrol_new hu_out_control = {
  */
 /*
  * Router slots in no router-chip list (ae9_rt_list_map, about 80 XRAM
- * reads): measured by the heartbeat at most every 30 s, or by debugfs
- * (force); the "Driver Health" read only returns the cached value (no card
- * I/O in a control read). -1 until measured; a failed walk keeps the old
- * value and its age, so the next heartbeat tries again.
+ * reads): on the AE-9 measured by the heartbeat at most every 30 s, and on
+ * every card by a debugfs `state` read (force); the "Driver Health" read
+ * only returns the cached value (no card I/O in a control read). The AE-7
+ * and AE-5 heartbeat is their board's tick op (AE9_HOOK in
+ * creative_ae9_hb_work() returns before this), so there the value stays -1
+ * until a debugfs `state` read measures it, and then keeps that value
+ * until the next such read. -1 until measured; a failed walk keeps the old
+ * value and its age, so the next heartbeat (AE-9) tries again.
  */
 static int ae9_rt_true_free(struct creative_chip *chip, bool force)
 {
@@ -5382,8 +5605,10 @@ static int ae9_rt_true_free(struct creative_chip *chip, bool force)
  * write pointer, [4] BDLs kept (stream didn't stop) — all 0 on a healthy
  * card, a change event when one moves; [5] RIRB entries that landed late,
  * [6] the longest wait for one (us) — information, no events; [7] router
- * slots in no router-chip list (-1 = not measured; the heartbeat measures
- * it every 30 s, an event when it changes); [8] DAC writes the DAC didn't
+ * slots in no router-chip list (-1 = not measured; on the AE-9 the
+ * heartbeat measures it every 30 s; on the AE-7/AE-5 only a debugfs
+ * `state` read does, and the value then stays until the next one; an
+ * event when it changes); [8] DAC writes the DAC didn't
  * acknowledge after the bring-up (I2C NACK, dac_i2c.late; dsp.c: each
  * counted once, whether its resend got through or not): 0 on a healthy
  * card, an event when it rises (0.12.17; AudioMon 0.4.11+ takes 8 or more
@@ -5410,7 +5635,7 @@ static int health_get(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
 	v[4] = atomic_read(&chip->bdl_leaks);
 	v[5] = chip->rirb_late;
 	v[6] = chip->rirb_late_max_us;
-	v[7] = READ_ONCE(chip->rt_free_true);	/* the heartbeat measures it */
+	v[7] = READ_ONCE(chip->rt_free_true);	/* AE-9: the heartbeat measures it */
 	v[8] = READ_ONCE(chip->dac_i2c.late);
 	return 0;
 }
@@ -5728,7 +5953,8 @@ static void creative_ae9_hb_work(struct work_struct *work)
 	if (READ_ONCE(chip->unloading))
 		return;
 	AE9_HOOK(chip, tick, chip);
-	/* "Driver Health" [7]: at most every 30 s (cheap no-op otherwise) */
+	/* "Driver Health" [7]: at most every 30 s (cheap no-op otherwise); AE-9
+	 * only: the AE-7/AE-5 tick above returned (ae9_rt_true_free()) */
 	if (chip->dsp_done && (!chip->rt_free_at ||
 			       time_after(jiffies, chip->rt_free_at + 30 * HZ)))
 		ae9_rt_true_free(chip, false);
@@ -6080,7 +6306,8 @@ static int creative_ae9_hw_bringup(struct creative_chip *chip)
 	}
 	creative_ae9_log_state(chip, "before bring-up");
 	chip->card_gone = false;
-	chip->card_hung = false;
+	/* fenced (pcm.c ae9_dma_fence()): stopped answering until the bus reset below */
+	chip->card_hung = chip->dma_fenced;
 	chip->corb_to_run = 0;
 	chip->hu_unattached = false;
 	chip->hu_reattach_try = 0;
@@ -6148,6 +6375,23 @@ static int creative_ae9_hw_bringup(struct creative_chip *chip)
 		dev_info(&pdev->dev, "secondary bus reset via %s: %d, ready after %d ms (id 0x%08x)\n",
 			 pci_name(bridge), rret, waited, id);
 		creative_ae9_log_state(chip, "after bus reset");
+		/* the reset stopped the engine the fence was for (and any
+		 * other): bus mastering is on again (above), the card usable */
+		if (chip->dma_fenced) {
+			chip->dma_fenced = false;
+			chip->card_hung = false;
+			dev_info(&pdev->dev, "the bus reset ended the DMA fence: bus mastering on again\n");
+		}
+	}
+	/*
+	 * Fenced, and no bus reset: a stream engine that didn't stop may still
+	 * run (a controller reset alone isn't known to stop one that ignored
+	 * its RUN bit), so bus mastering stays off and the card dead until the
+	 * driver is reloaded (s3boun3t's fault-path report of 0.15.0)
+	 */
+	if (chip->dma_fenced) {
+		dev_err(&pdev->dev, "bus mastering is off since a stream's DMA didn't stop; reload the driver\n");
+		return -EIO;
 	}
 
 	/*
@@ -6685,6 +6929,12 @@ err_hw:
 		creative_ae9_corb_free(chip);
 	creative_ae9_stop_works(chip);	/* anything win_shutdown queued */
 	chip->suspended = true;		/* IRQ handler: hands off */
+	/* bus mastering off before devres frees the command rings (and the
+	 * stream engines' memory): it runs only after this returns, and the
+	 * device's disable (pcim_enable_device()'s release) after those
+	 * frees. remove() does the same at its end (s3boun3t's fault-path
+	 * report of 0.15.0) */
+	pci_clear_master(pdev);
 	return ret;
 }
 
@@ -6817,9 +7067,11 @@ static void creative_ae9_win_shutdown(struct creative_chip *chip, const char *wh
 	 * power-down. A card that answers again (a test's hung_inject, or a
 	 * hang that cleared) still gets its full power-down: unloaded without
 	 * it, with streams running (uv60: 5 open for AudioMon's meters), the
-	 * next load found the DSP busy for good, until a power-off.
+	 * next load found the DSP busy for good, until a power-off. Not once
+	 * fenced (pcm.c ae9_dma_fence()): without bus mastering the command
+	 * ring can't run, the ask could only time out.
 	 */
-	if (chip->card_hung && !chip->card_gone && chip->corb_buf) {
+	if (chip->card_hung && !chip->card_gone && chip->corb_buf && !chip->dma_fenced) {
 		u32 id = 0;
 
 		chip->card_hung = false;
@@ -7049,6 +7301,9 @@ static void creative_ae9_resume_work(struct work_struct *work)
 
 	chip->dac_start_key = 0;	/* the card lost power */
 	chip->spdif_tx_used = false;	/* so the S/PDIF transmitter is at its cold words */
+	chip->spdif_clock_rate = 0;	/* and set up again at the next 44.1 kHz-family start */
+	chip->dac_out_key = chip->dac_rate_key = 0;	/* dac_start_win: the DAC was reset */
+	chip->pb_i2s_clk = 0;
 	chip->spdif_out_sent = 0;	/* and the boot replay reset 0x05 */
 	chip->cv.route_on = false;	/* the bring-up came back with the plain route */
 	chip->cv.sent_voicefx = chip->cv.sent_miceq = -1;	/* and the DSP's defaults */

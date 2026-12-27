@@ -61,7 +61,7 @@ static inline void ae9_writel(u32 v, volatile void __iomem *a)
 #define writel(v, a)	ae9_writel((v), (a))
 
 #define CREATIVE_AE9_DRV_NAME		"snd-hda-codec-creative-ae9"
-#define CREATIVE_AE9_DRV_VERSION	"0.15.0"
+#define CREATIVE_AE9_DRV_VERSION	"0.15.1"
 #define CREATIVE_AE9_DRV_DESC		"Creative Sound Blaster AE-9 (and AE-7 and AE-5, experimental) HDA controller"
 
 /* ------------------------------------------------------------------ */
@@ -166,7 +166,7 @@ struct ae9_cap_pos {
 			 * is for (the pointer's, under the stream lock);
 			 * AE9_CAP_NEXT_FIRST after the reset: the first
 			 * period's end */
-	u32	blank;	/* the mic only (input stream 0, ae9_cap_blank()):
+	u32	blank;	/* the mic and What U Hear (ae9_cap_blank()):
 			 * frames of this start cleared so far |
 			 * AE9_CAP_BLANK_ON while some are left; 0 = done
 			 * (the trigger start sets it, the pointer clears) */
@@ -189,6 +189,8 @@ struct creative_chip {
 	bool			dma_dumped;	/* stream DMA dumped at the first command timeout */
 	bool			card_hung;	/* on the bus, but the codecs stopped
 						 * answering commands (corb.c) */
+	bool			dma_fenced;	/* bus mastering off: a stream's stop wasn't
+						 * confirmed (pcm.c ae9_dma_fence()) */
 	unsigned int		corb_to_run;	/* verb timeouts in a row */
 	bool			unloading;	/* remove/probe failure/power-off: no
 						 * dead_work or dead notice any more
@@ -266,7 +268,8 @@ struct creative_chip {
 	unsigned int		cap_start_sent;
 	u16			cap_format;	/* capture stream format for the start block */
 	u8			cap_adc;	/* the converter recording now: 0 = ADC 0x07 (the
-						 * mic, always on the AE-9); the AE-7's Line-In 0x08 */
+						 * mic, always on the AE-9; the AE-5's every
+						 * input); the AE-7's Line-In 0x08 */
 	struct ae9_cap_pos	cap_pos;	/* its reported position (ae9_cap_pos()) */
 	/* optical (codec 2's S/PDIF converters, creative_ae9_pcm.c) */
 	bool			spdif_out;	/* "Optical Out Playback Switch" */
@@ -430,6 +433,10 @@ struct creative_chip {
 	unsigned int		scp_stray_replies;	/* DSP replies nobody waited for (scp_mutex) */
 	unsigned int		unmute_resends;	/* DSP output unmutes resent: read back still muted (or the read failed) */
 	unsigned int		unmute_stuck;	/* times it stayed muted after 10 unmutes */
+	/* the DSP's six speaker volumes after a start-up (core.c, ae9_spkvol_fix()) */
+	unsigned int		spkvol_fixed;	/* start-ups that found one off 0 dB (set back) */
+	unsigned int		spkvol_unread;	/* start-ups that couldn't read them (set to 0 dB anyway) */
+	u8			spkvol_last;	/* the channels found last time (bit 0 FL .. 5 RR) */
 	unsigned int		rirb_late;	/* RIRB entries read again: RIRBWP was ahead of the entry in memory */
 	unsigned int		rirb_late_max_us;	/* the longest wait for one */
 	unsigned int		rirb_never;	/* entries that hadn't landed after RIRB_LATE_US */
@@ -493,11 +500,29 @@ struct creative_chip {
 	u32			dac_start_key;	/* rate row + output the DAC start commands
 						 * were last sent for; 0 = unknown (any DAC
 						 * command or a resume clears it) */
+	u32			dac_out_key;	/* dac_start_win: the output the DAC's output
+						 * group (48/1d, 0d, 11-14, 16-19) was last sent
+						 * for; 0 = unknown (a write to one of those or
+						 * an unknown DAC register, e.g. the power-down's
+						 * 48/0e; board D0's DAC reset, a resume, the
+						 * Direct Mode switch clear it) */
+	u32			dac_rate_key;	/* dac_start_win: the rate row the DAC's input
+						 * and sync (48/01, 0b, 0a) were last sent for;
+						 * 0 = unknown (as dac_out_key) */
+	u32			pb_i2s_clk;	/* the I2S clock descriptor the last playback
+						 * start (or DSP mode, DSD64) set; 0 = unknown:
+						 * after the load or a resume (the bring-up's own
+						 * I2S set-up, 0x1f101, doesn't set it) */
 	bool			spdif_tx_used;	/* the AE-9: the S/PDIF transmitter's words
 						 * (0x18a020/24/28) written since the bring-up
 						 * (44.1 kHz family, DSD64): the cold values back
 						 * at power-down (seq_run.c; the AE-7 / AE-5:
 						 * ae7.tx_used) */
+	u32			spdif_clock_rate; /* the AE-9: the 44.1 kHz-family rate the
+						 * S/PDIF transmitter and the DAC's data pin
+						 * were last set up for; 0 = unknown (any I2S
+						 * clock or pin write, a power-down or a resume
+						 * clears it; seq_run.c ae9_pb_start_block()) */
 	unsigned int		in05_ch;	/* DSP input stream 0x05 channels (DSP-mode bind), 0 = off */
 	bool			dsp_primed;
 	bool			dsp_active;	/* DSP mode routing is up */	/* a full start block ran since bring-up */
@@ -676,6 +701,30 @@ struct creative_chip {
 	u32			dac_1d_failed;
 	u32			dac_1d_resent;
 	u32			dac_1d_asked;
+	/*
+	 * The last start-up tail's waits for the router chip's DSP queue
+	 * before each first level (seq.c, tl_r51_dspq_wait(); issue #5): the
+	 * levels that waited, the longest wait, the levels sent after 20 ms
+	 * without the queue drained, the waits whose reads failed. Set by the
+	 * AE-9's tail only. Last, so no field above moves.
+	 */
+	unsigned int		r51_tq_waited;
+	unsigned int		r51_tq_max_us;
+	unsigned int		r51_tq_late;
+	unsigned int		r51_tq_err;
+#ifdef AE9_TEST
+	/*
+	 * debugfs readahead's DMA position buffer (pcm.c): one page, made on
+	 * the first read and kept until the driver lets go of the card (dmam:
+	 * freed after remove()'s pci_clear_master()), so once a read has set
+	 * the controller's position address it never points at freed memory
+	 * or 0. ra_slot: the 256-byte part of it the last read used. Last, so
+	 * no field above moves.
+	 */
+	__le32			*ra_posbuf;
+	dma_addr_t		ra_posbuf_dma;
+	unsigned int		ra_slot;
+#endif
 };
 
 /*
@@ -896,13 +945,16 @@ void creative_ae9_cv_route(struct creative_chip *chip, bool on);
 void creative_ae9_cv_down(struct creative_chip *chip);
 int creative_ae9_cv_controls_add(struct creative_chip *chip);
 void creative_ae9_mic_monitor_apply(struct creative_chip *chip);
+int creative_ae9_cv_mic_mode(struct creative_chip *chip);
 /* Windows routes the voice processor in only while an effect is on; the
  * Voice Clarity master alone is UI-only (cap4: master on, nothing on ->
- * conns 96 kHz, no route) */
+ * conns 96 kHz, no route). Never with the AE-5's Line-In picked
+ * (ae9_ae5_line(): the mic's converter records the line, stereo) */
 #define CREATIVE_CAP_STREAM_TAG	1	/* mic capture stream tag (ADC 0x07 bind) */
 #define CREATIVE_PCM_STREAM_TAG	1	/* playback stream tag (converter 0x02 bind) */
 #define AE9_CV_WANT(c)	((c)->cv.on && ((c)->cv.fx[0] || (c)->cv.fx[1] || \
-			 (c)->cv.fx[2] || (c)->cv.miceq || (c)->cv.voicefx))
+			 (c)->cv.fx[2] || (c)->cv.miceq || (c)->cv.voicefx) && \
+			 !ae9_ae5_line(c))
 void creative_ae9_fx_restore(struct creative_chip *chip);
 void creative_ae9_fx_defer(struct creative_chip *chip);
 void creative_ae9_fx_dsp_reset(struct creative_chip *chip);

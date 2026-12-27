@@ -1114,8 +1114,19 @@ void creative_ae9_fx_dsp_reset(struct creative_chip *chip)
 	chip->scp_quiet_until = jiffies;
 }
 
-/* After a bring-up (probe or resume) the DSP is back at its startup state:
- * effects off, speaker config 8. Only SBX on needs sending again. */
+/*
+ * After a bring-up (probe or resume) the DSP is back at its startup state:
+ * effects off, speaker config 8. Only SBX on needs sending again.
+ *
+ * Called by the deferred switch of a running direct stream to DSP mode
+ * (core.c creative_ae9_dsp_switch_work()). The profile goes first, while
+ * the stream still plays direct: its mute ... unmute bracket (0x96/0x3a)
+ * mutes only the DSP's output, which no DAC hears before the routing
+ * below. Sent after the routing, as until 0.15.1-rc2, the bracket cut the
+ * now DSP-routed stream for ~190 ms (loop recording 2026-12-24: a
+ * second drop ~350 ms after the routing's own). Windows sends its
+ * Direct Mode off the same way: the profile, then the routing.
+ */
 void creative_ae9_fx_restore(struct creative_chip *chip)
 {
 	chip->fx.dead = chip->dsp_halted;	/* halted itself in the startup tail */
@@ -1124,8 +1135,31 @@ void creative_ae9_fx_restore(struct creative_chip *chip)
 	creative_ae9_fx_hp_reset(chip);
 	if (chip->fx.direct)
 		return;
-	creative_ae9_dsp_mode(chip, true);
 	fx_apply_all(chip);
+	/*
+	 * The profile takes ~0.2 s, longer with a headphone profile upload,
+	 * and the controls aren't held meanwhile. Direct Mode on in that time
+	 * found DSP mode not started and left it so (fx_put): keep it that
+	 * way; Direct Mode off again routed it already. A stream released by
+	 * now (one that was stopping as the switch began: its stop block held
+	 * the profile back) leaves nothing to switch: wait for the next one,
+	 * as after a bring-up (its start block runs direct).
+	 */
+	if (READ_ONCE(chip->fx.direct) || chip->dsp_active) {
+		dev_info(chip->dev, "SBX: Direct Mode %s during the switch's profile: no routing here\n",
+			 chip->fx.direct ? "went on" : "off routed DSP mode");
+		return;
+	}
+	if (!READ_ONCE(chip->pcm_start_sent)) {
+		chip->dsp_switch_pending = true;
+		dev_info(chip->dev, "SBX: the stream was released before the switch's routing: DSP mode starts with the next stream\n");
+		return;
+	}
+	creative_ae9_dsp_mode(chip, true);
+	/* the running stream was bound again (dsp_mode): unmute the DSP's
+	 * output as every DSP-mode start does (seq_run.c ae9_pb_start), and
+	 * as Windows ends its Direct Mode off routing */
+	creative_ae9_fx_unmute(chip);
 }
 
 /*
@@ -1424,6 +1458,14 @@ static int fx_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
 			struct snd_pcm_substream *ss = READ_ONCE(chip->playback_substream);
 
 			chip->dsp_switch_pending = false;
+			/* Windows sends the DAC's output group and its input
+			 * and sync at the Direct Mode switch: the next start
+			 * sends both (seq_run.c dac_start_win) */
+			chip->dac_out_key = chip->dac_rate_key = 0;
+			/* and DSP mode moved the DAC's data pin to the I2S:
+			 * the next 44.1 kHz-family start sets the S/PDIF
+			 * transmitter up again (seq_run.c spdif_clock_rate) */
+			chip->spdif_clock_rate = 0;
 			/* effects off (speaker config 8), then route direct */
 			fx_apply_all(chip);
 			creative_ae9_dsp_mode(chip, false);
@@ -1636,16 +1678,29 @@ void creative_ae9_fx_spk_follow_work(struct work_struct *w)
 {
 	struct creative_chip *chip = container_of(to_delayed_work(w),
 						  struct creative_chip, spk_follow_work);
-	struct snd_pcm_substream *ss = chip->playback_substream;
+	struct snd_pcm_substream *ss;
+	bool run;
 
-	if (READ_ONCE(chip->unloading))
+	if (READ_ONCE(chip->unloading) || !chip->pcm)
 		return;
 
-	/* only a stream that's still there and running */
-	if (!ss || !ss->runtime || ss->runtime->state != SNDRV_PCM_STATE_RUNNING ||
-	    ss->runtime->channels != chip->spk_follow_ch)
-		return;
-	creative_ae9_fx_spk_follow(chip, chip->spk_follow_ch);
+	/*
+	 * only a stream that's still there and running. Its runtime is read
+	 * under the PCM's open_mutex, which close and the runtime's free
+	 * (snd_pcm_detach_substream()) run under: read without it, a close
+	 * landing between the checks read freed memory (s3boun3t's fault-path
+	 * report of 0.15.0, #4). pb_restart_work's and dead_work's way: this
+	 * work is cancelled (ae9_cancel_timed_works(): remove, shutdown,
+	 * suspend, a failed probe) only with open_mutex not held, and nothing
+	 * else is taken under it here; the effects send comes after the unlock.
+	 */
+	mutex_lock(&chip->pcm->open_mutex);
+	ss = chip->playback_substream;
+	run = ss && ss->runtime && ss->runtime->state == SNDRV_PCM_STATE_RUNNING &&
+	      ss->runtime->channels == chip->spk_follow_ch;
+	mutex_unlock(&chip->pcm->open_mutex);
+	if (run)
+		creative_ae9_fx_spk_follow(chip, chip->spk_follow_ch);
 }
 
 void creative_ae9_fx_spk_follow(struct creative_chip *chip, unsigned int channels)

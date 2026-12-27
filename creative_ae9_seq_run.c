@@ -252,7 +252,7 @@ void creative_ae9_cap_start(struct creative_chip *chip, bool route_vc)
 	if (!chip->cap_level_sent && !chip->cap_adc) {
 		ae9_cap_level_block(chip);
 		chip->cap_level_sent = true;
-		if (chip->mic_level != 99)
+		if (AE9_CAP_LEVEL(chip) != 99)	/* the AE-5's Line-In: its own */
 			creative_ae9_mic_level_apply(chip);
 	}
 	ae9_cap_start_block(chip, format);
@@ -346,17 +346,51 @@ static const struct ae9_pcm_rate {
 
 
 /*
- * Windows reprograms the ES9038 DAC at every stream start (12 commands,
- * including its input setup 48/01 and master mode 48/0a), and the DAC
- * re-locks: a brief hiccup ~0.5 s into each stream (heard in VLC, 2026-11-
- * 05: 2 of 2 starts with the commands, 0 of 2 without). So they're sent
- * only when the rate or output changed, or anything else touched the DAC
- * (any CA0113 command or a resume clears dac_start_key). 0 = send them at
- * every start, as Windows does.
+ * The ES9038 DAC's start commands (its output settings, and its input
+ * setup 48/01 and master mode 48/0a) make it re-lock, and a slow start
+ * makes some players glitch ~0.5 s in (VLC, 2026-11-05: 2 of 2 starts with
+ * the commands, 0 of 2 without). Windows sends them only when the rate or
+ * output changed (a capture once looked like every start: it was the first
+ * stream after a cold boot), and so does this: they're sent only when the
+ * rate or output changed, or anything else touched the DAC (any CA0113
+ * command or a resume clears the keys). 0 = send them at every start (a
+ * test setting). Which commands go out then: dac_start_win.
  */
 static bool dac_start_skip = true;
 module_param(dac_start_skip, bool, 0644);
-MODULE_PARM_DESC(dac_start_skip, "Skip the DAC start commands when rate and output are unchanged (1 = yes, default; 0 = every start, as Windows)");
+MODULE_PARM_DESC(dac_start_skip, "Skip the DAC start commands when rate and output are unchanged, as Windows (1 = yes, default; 0 = every start)");
+
+/*
+ * dac_start_win: the DAC commands of a Direct Mode start sent as Windows
+ * sends them (its captures 2026-11-03 to 2026-11-09, 216 starts, and the
+ * Direct Mode run of 2026-12-23, start by start):
+ * - the output group (48/1d, the THD set-up 48/0d and 48/16-19, the master
+ *   trim 48/11-14): when the output is selected, i.e. at the output switch
+ *   (ours sends it there too: sw_to_hp(), sw_to_sp()), at the Direct Mode
+ *   switch and at the first start after the bring-up; never at a rate
+ *   change. Here: when the output differs from the one it was last sent for
+ *   (chip->dac_out_key);
+ * - the input and sync (48/01, for the 44.1 kHz family 48/0b too, 48/0a):
+ *   only when the clock changes, and after it: for the 48 kHz family after
+ *   the I2S descriptors, for the 44.1 kHz family after the S/PDIF
+ *   transmitter is on (2026-12-23 at 44.1 kHz: the transmitter on, 48/01 =
+ *   0xc1 0.7 ms later, 48/0b, 48/0a, the transmitter's control read and
+ *   written back, the stream's RUN 78 ms after the transmitter came on).
+ *   Here: when the rate row differs from the one they were last sent for
+ *   (chip->dac_rate_key), or the transmitter was set up;
+ * - at the same rate and output: none.
+ * The 44.1 kHz family's set-up also leaves out the I2S re-clock in front of
+ * the transmitter (the DAC's data pin to the I2S and back): Windows has
+ * none; ours stays after a 384 kHz stream (the 2026-11-06 trap) and when
+ * the transmitter doesn't read enabled after its set-up.
+ * 0: the whole list (12 commands, 13 for the 44.1 kHz family, ~250-300 ms)
+ * before the start block at a change of rate or output or after any DAC
+ * command, as until 0.15.1; dac_start_skip applies to both ways (0 = all
+ * of it at every start).
+ */
+static bool dac_start_win = true;
+module_param(dac_start_win, bool, 0644);
+MODULE_PARM_DESC(dac_start_win, "Direct Mode: the DAC's output set-up only when the output changed, its input and sync only at a rate change and after the new clock, as Windows (1 = yes, default; 0 = all DAC start commands before the start block, and the I2S re-clock before the S/PDIF transmitter)");
 
 /* 8051 address, as cold_8051_addr() (mainline chipio_8051_set_address()) */
 static void blk_8051_addr(struct ae9_blk *b, u16 addr)
@@ -492,6 +526,8 @@ static void pb_stream_setup(struct ae9_blk *b, const struct ae9_pcm_rate *row, u
  */
 static void pb_i2s_clocks(struct ae9_blk *b, u32 clk, u32 rate)
 {
+	b->chip->spdif_clock_rate = 0;	/* pin 0 back on the I2S */
+	b->chip->pb_i2s_clk = clk;
 	blk_ctl_param(b, CONTROL_PARAM_ASI, 8);
 	blk_pll_pmu_write(b, 0x40, 0xc7);
 	blk_pll_pmu_write(b, 0x42, 0xcd);
@@ -523,6 +559,34 @@ static void pb_src_setup(struct ae9_blk *b, const struct ae9_pcm_rate *row)
 	blk_chipio_write(b, AE9_SRC_CFG, row->src[2]);
 	blk_chipio_write(b, AE9_SRC_DIV, row->src[3]);
 	blk_chipio_write(b, AE9_SRC_CTL, row->src[4]);
+}
+
+/*
+ * A 44.1 kHz-family start at the rate the S/PDIF transmitter already runs
+ * at (chip->spdif_clock_rate): what Windows does at such a start. Windows
+ * sets the clocks up only when the rate differs from the one it last set
+ * (its AE-9 and AE-7 alike; capture Bw on the AE-7: a same-rate start sends
+ * none of it); at every 44.1 kHz-family start it reads the transmitter's
+ * control word and writes its low byte back. Every set-up here switches the
+ * DAC's data pin (PLL/PMU 0x40) to the I2S and back and turns the
+ * transmitter off and on (pb_i2s_clocks(), pb_src_setup()), so the DAC
+ * lost its S/PDIF input and stayed silent ~0.7-0.85 s into every such
+ * stream while it locked again, also with the DAC commands skipped (loop
+ * cable test 2026-12-23: P3-5, the first 0.84 s of a 44.1 kHz tone lost).
+ * The control word is checked: not enabled (its low byte not the row's
+ * last value; the 384 kHz trap reads 0x02) = false, and the caller sets
+ * everything up as before.
+ */
+static bool pb_src_rearm(struct ae9_blk *b, const struct ae9_pcm_rate *row)
+{
+	unsigned int v;
+
+	creative_dsp_chipio_addr_invalidate();
+	if (creative_dsp_chipio_read(b->chip, AE9_SRC_CTL, &v) < 0 ||
+	    (v & 0xff) != row->src[4])
+		return false;
+	blk_chipio_write(b, AE9_SRC_CTL, v & 0xff);
+	return true;
 }
 
 /*
@@ -590,23 +654,30 @@ static void pb_levels(struct ae9_blk *b, unsigned int mic_boost)
  *   (0x1f103) and the converter's enable didn't take: silent until a 48
  *   kHz-family stream re-clocked it, 2026-11-06; Windows' own I2S table
  *   has a 44.1 kHz entry with the 48 kHz values), the converter in place
- *   of the router section, stream 0x14 on, the levels.
+ *   of the router section, stream 0x14 on, the levels; at the rate the
+ *   transmitter already runs at, only its re-enable (pb_src_rearm()), as
+ *   Windows, so the DAC keeps its S/PDIF input between streams.
+ * Returns true when the transmitter was kept (not set up again).
  * The block's captured values patched: converter 0x02's format, stream
  * 0x05's destination and rate, the I2S clocks, 6 channels for a 5.1
  * stream, the port map for headphones, the Mic Gain.
  */
-static void ae9_pb_start_block(struct creative_chip *chip, const struct ae9_pcm_rate *row,
+static bool ae9_pb_start_block(struct creative_chip *chip, const struct ae9_pcm_rate *row,
 			       u16 format, bool six, bool hp)
 {
 	const char *what = hp ? "pcm_windows: playback start block (headphones)" :
 				"pcm_windows: playback start block";
+	bool held = false;
 	struct ae9_blk b;
 
 	blk_begin(&b, chip);
 	pb_stream_setup(&b, row, format, six, hp);
 	if (row->route == AE9_ROUTE_SRC) {
-		pb_i2s_clocks(&b, AE9_I2S_CLK_48K, AE9_I2S_RATE_48K);
-		pb_src_setup(&b, row);
+		held = chip->spdif_clock_rate == row->rate && pb_src_rearm(&b, row);
+		if (!held) {
+			pb_i2s_clocks(&b, AE9_I2S_CLK_48K, AE9_I2S_RATE_48K);
+			pb_src_setup(&b, row);
+		}
 	} else {
 		pb_i2s_clocks(&b, row->i2s_clk, row->i2s_rate);
 		blk_end(&b, what);
@@ -617,7 +688,14 @@ static void ae9_pb_start_block(struct creative_chip *chip, const struct ae9_pcm_
 	}
 	pb_stream_on(&b);
 	pb_levels(&b, chip->mic_boost);
+	/* inside the block: under replay_mutex, as the clears are */
+	if (!held && row->route == AE9_ROUTE_SRC && !b.errs)
+		chip->spdif_clock_rate = row->rate;
 	blk_end(&b, what);
+	if (held)
+		ae9_dbg(chip, "pcm_rates: S/PDIF transmitter already at %u Hz: only re-enabled (the DAC keeps its input)\n",
+			row->rate);
+	return held;
 }
 
 /*
@@ -633,6 +711,10 @@ static void ae9_pb_start_block(struct creative_chip *chip, const struct ae9_pcm_
 #define ES9038_THD_C2		0x16	/* 0x16/0x17: THD compensation C2, low byte first */
 #define ES9038_THD_C3		0x18	/* 0x18/0x19: C3 */
 #define ES9038_GPIO_INVERT	0x1d	/* bit 7: GPIO2 (mutes the card's RCA out), bit 6: GPIO1 */
+/* read only: bits 7:2 chip ID, bit 0 lock_status (0x71 read on the AE-9,
+ * dsp.c; the AE-7's K2M_LOCKED is the same bit) */
+#define ES9038_STATUS		0x40
+#define ES9038_LOCKED		0x01
 
 static void pb_dac(u8 (*cmds)[3], unsigned int *n, u8 reg, u8 val)
 {
@@ -666,30 +748,198 @@ static void pb_dac(u8 (*cmds)[3], unsigned int *n, u8 reg, u8 val)
  * 48/1d and 48/19 as the switch last set them (creative_dsp_ca0113_out()),
  * the same as these outside a switch.
  */
-static int ae9_pb_dac_start(struct creative_chip *chip, bool hp, bool fam441, u8 sync)
+/* the output group: 48/1d, Windows' per-output THD table (5 bytes), the master trim at 0 dB */
+static void pb_dac_output(struct creative_chip *chip, bool hp, u8 (*cmds)[3], unsigned int *n)
 {
 	bool hp_mode = hp && !chip->lo_virt_phys;
+
+	pb_dac(cmds, n, ES9038_GPIO_INVERT, hp_mode ? 0x80 : 0x40);
+	pb_dac(cmds, n, ES9038_THD_BYPASS, 0x00);
+	pb_dac(cmds, n, ES9038_THD_C2, 0x00);
+	pb_dac(cmds, n, ES9038_THD_C2 + 1, 0x00);
+	pb_dac(cmds, n, ES9038_THD_C3, 0x00);
+	pb_dac(cmds, n, ES9038_THD_C3 + 1, hp_mode ? 0x01 : 0x00);
+	pb_dac(cmds, n, ES9038_MASTER_TRIM, 0xff);
+	pb_dac(cmds, n, ES9038_MASTER_TRIM + 1, 0xff);
+	pb_dac(cmds, n, ES9038_MASTER_TRIM + 2, 0xff);
+	pb_dac(cmds, n, ES9038_MASTER_TRIM + 3, 0x7f);
+}
+
+/* the input and sync: 48/01, 48/0b for the S/PDIF input, 48/0a */
+static void pb_dac_input(u8 (*cmds)[3], unsigned int *n, bool fam441, u8 sync)
+{
+	pb_dac(cmds, n, ES9038_INPUT_SELECT, fam441 ? 0xc1 : 0xc0);
+	if (fam441)
+		pb_dac(cmds, n, ES9038_SPDIF_SELECT, 0x20);
+	pb_dac(cmds, n, ES9038_SYNC_CONFIG, sync);
+}
+
+static int ae9_pb_dac_start(struct creative_chip *chip, bool hp, bool fam441, u8 sync)
+{
 	u8 cmds[13][3];	/* 12, 13 for the 44.1 kHz family */
 	unsigned int n = 0;
 
-	pb_dac(cmds, &n, ES9038_GPIO_INVERT, hp_mode ? 0x80 : 0x40);
-	/* Windows' per-output THD table, 5 bytes */
-	pb_dac(cmds, &n, ES9038_THD_BYPASS, 0x00);
-	pb_dac(cmds, &n, ES9038_THD_C2, 0x00);
-	pb_dac(cmds, &n, ES9038_THD_C2 + 1, 0x00);
-	pb_dac(cmds, &n, ES9038_THD_C3, 0x00);
-	pb_dac(cmds, &n, ES9038_THD_C3 + 1, hp_mode ? 0x01 : 0x00);
-	pb_dac(cmds, &n, ES9038_MASTER_TRIM, 0xff);
-	pb_dac(cmds, &n, ES9038_MASTER_TRIM + 1, 0xff);
-	pb_dac(cmds, &n, ES9038_MASTER_TRIM + 2, 0xff);
-	pb_dac(cmds, &n, ES9038_MASTER_TRIM + 3, 0x7f);
-	pb_dac(cmds, &n, ES9038_INPUT_SELECT, fam441 ? 0xc1 : 0xc0);
-	if (fam441)
-		pb_dac(cmds, &n, ES9038_SPDIF_SELECT, 0x20);
-	pb_dac(cmds, &n, ES9038_SYNC_CONFIG, sync);
+	pb_dac_output(chip, hp, cmds, &n);
+	pb_dac_input(cmds, &n, fam441, sync);
 	return creative_dsp_ca0113_list_out(chip, cmds, n,
 					    fam441 ? "playback-start commands (44.1 kHz family)" :
 						     "playback-start commands");
+}
+
+/* dac_start_win: the output group alone (48/1d and 48/19 as dac_1d says, as in the whole list) */
+static int ae9_pb_dac_out_group(struct creative_chip *chip, bool hp)
+{
+	u8 cmds[10][3];
+	unsigned int n = 0;
+
+	pb_dac_output(chip, hp, cmds, &n);
+	return creative_dsp_ca0113_list_out(chip, cmds, n, "playback-start output group");
+}
+
+/*
+ * dac_start_win: the input and sync alone, after the new clock. Windows
+ * reads 48/0b before it writes it (the answer is 0x20 already after the
+ * first 44.1 kHz stream: 2026-12-23 23:00:58.415); the read isn't sent.
+ */
+static int ae9_pb_dac_in(struct creative_chip *chip, const struct ae9_pcm_rate *row)
+{
+	bool fam441 = row->route == AE9_ROUTE_SRC;
+	u8 cmds[3][3];
+	unsigned int n = 0;
+
+	pb_dac_input(cmds, &n, fam441, row->dac0a);
+	ae9_dbg(chip, "dac_start_win: DAC input + lock after the re-clock at %u Hz (48/01 0x%02x%s, 48/0a 0x%02x)\n",
+		row->rate, cmds[0][2], fam441 ? ", 48/0b 0x20" : "", row->dac0a);
+	return creative_dsp_ca0113_list(chip, cmds, n,
+					fam441 ? "playback-start input and sync (44.1 kHz family)" :
+						 "playback-start input and sync");
+}
+
+/* the I2S clock descriptor at 384 kHz (ae9_pcm_rates) */
+#define AE9_I2S_CLK_384K	0x0001f103
+
+/*
+ * The S/PDIF transmitter's control word read inside a block (as
+ * creative_ae9_dsd_rearm_block()): its low byte, or -1 when the read
+ * failed
+ */
+static int pb_src_ctl_read(struct ae9_blk *b)
+{
+	unsigned int v;
+
+	creative_dsp_chipio_addr_invalidate();
+	if (creative_dsp_chipio_read(b->chip, AE9_SRC_CTL, &v) < 0)
+		return -1;
+	return v & 0xff;
+}
+
+/*
+ * dac_start_win's start block (ae9_pb_start_block()'s, in Windows' order
+ * around the DAC's input and sync; see dac_start_win):
+ * - the 48 kHz family: the stream set-up and the I2S clocks; the DAC's
+ *   input and sync when in_dac; the router walk; the second block;
+ * - the 44.1 kHz family: the stream set-up and, unless the transmitter
+ *   already runs at this rate (chip->spdif_clock_rate), its set-up and on
+ *   (pb_src_setup()) without the I2S re-clock in front, except after a 384
+ *   kHz stream (the 2026-11-06 trap: the transmitter didn't enable on the
+ *   384 kHz clock); then the DAC's input and sync (when in_dac, and always
+ *   after a set-up); then a second block: the transmitter's control word
+ *   read and its low byte written back (Windows, at every such start); if it
+ *   doesn't read enabled, the set-up again, now with the I2S re-clock (the
+ *   0.15.1 way), and read once more; stream 0x14 on, the levels.
+ * *in_sent: the DAC's input and sync went out. Returns true when the
+ * transmitter was kept (not set up again).
+ */
+static bool ae9_pb_start_block_win(struct creative_chip *chip, const struct ae9_pcm_rate *row,
+				   unsigned int r, u16 format, bool six, bool hp, bool in_dac,
+				   bool *in_sent)
+{
+	const char *what = hp ? "pcm_windows: playback start block (headphones)" :
+				"pcm_windows: playback start block";
+	bool held = false, reclock = false, again = false;
+	unsigned int errs;
+	int v = -1, v2 = -1;
+	struct ae9_blk b;
+
+	*in_sent = false;
+	blk_begin(&b, chip);
+	pb_stream_setup(&b, row, format, six, hp);
+	if (row->route == AE9_ROUTE_DIRECT) {
+		pb_i2s_clocks(&b, row->i2s_clk, row->i2s_rate);
+		blk_end(&b, what);
+		if (in_dac) {
+			if (!ae9_pb_dac_in(chip, row))
+				chip->dac_rate_key = r + 1;
+			*in_sent = true;
+		}
+		creative_ae9_rt_direct_walk(chip, six ? 3 * row->ports : row->ports, six);
+		blk_begin(&b, chip);
+		blk_chipio_write(&b, AE9_RT_APPLY, 1);
+		pb_stream_on(&b);
+		pb_levels(&b, chip->mic_boost);
+		blk_end(&b, "pcm_windows: playback start block, after the router");
+		return false;
+	}
+	held = chip->spdif_clock_rate == row->rate;
+	if (!held) {
+		chip->spdif_clock_rate = 0;	/* until it reads enabled */
+		reclock = chip->pb_i2s_clk == AE9_I2S_CLK_384K;
+		if (reclock)
+			pb_i2s_clocks(&b, AE9_I2S_CLK_48K, AE9_I2S_RATE_48K);
+		pb_src_setup(&b, row);
+	}
+	errs = b.errs;
+	blk_end(&b, held ? "pcm_windows: playback start block (S/PDIF transmitter kept)" :
+		    "pcm_windows: playback start block (S/PDIF transmitter set up)");
+	if (in_dac || !held) {
+		if (!ae9_pb_dac_in(chip, row))
+			chip->dac_rate_key = r + 1;
+		*in_sent = true;
+	}
+	blk_begin(&b, chip);
+	v = pb_src_ctl_read(&b);
+	if (v == row->src[4]) {
+		blk_chipio_write(&b, AE9_SRC_CTL, v);
+	} else if (v >= 0 || held) {
+		/* not enabled (the 384 kHz trap reads 0x02), or kept unread */
+		again = true;
+		pb_i2s_clocks(&b, AE9_I2S_CLK_48K, AE9_I2S_RATE_48K);
+		pb_src_setup(&b, row);
+		v2 = pb_src_ctl_read(&b);
+		if (v2 >= 0)
+			blk_chipio_write(&b, AE9_SRC_CTL, v2);
+	} else {
+		/* a fresh set-up, its read failed: what the set-up left */
+		blk_chipio_write(&b, AE9_SRC_CTL, row->src[4]);
+	}
+	pb_stream_on(&b);
+	pb_levels(&b, chip->mic_boost);
+	/*
+	 * The rate it runs at, set inside the block: under replay_mutex, as
+	 * every clear of it is (pb_i2s_clocks(), blk_i2s_pins()), so a DSP
+	 * mode switch can't clear it between this block's end and the set
+	 */
+	if (again ? v2 == row->src[4] && !b.errs :
+		    !held && !errs && !b.errs && v == row->src[4])
+		chip->spdif_clock_rate = row->rate;
+	blk_end(&b, what);
+	if (reclock)
+		dev_info(chip->dev, "pcm_rates: I2S re-clocked to 48 kHz before the S/PDIF transmitter (after a 384 kHz stream)\n");
+	if (again) {
+		dev_warn(chip->dev, "pcm_rates: S/PDIF transmitter %s at %u Hz (0x18a020 read %s, expected 0x%02x): set up again after an I2S re-clock, now 0x%02x%s\n",
+			 held ? "kept but not enabled" : "not enabled after its set-up", row->rate,
+			 v >= 0 ? "back" : "failed", row->src[4], v2 >= 0 ? v2 : 0,
+			 v2 == row->src[4] ? "" : " (still not enabled)");
+		held = false;
+	} else if (held) {
+		ae9_dbg(chip, "pcm_rates: S/PDIF transmitter already at %u Hz: only re-enabled (the DAC keeps its input)\n",
+			row->rate);
+	} else {
+		ae9_dbg(chip, "pcm_rates: S/PDIF transmitter set up at %u Hz%s, read back 0x%02x\n",
+			row->rate, reclock ? " after an I2S re-clock" : " (the DAC's data pin left on it)",
+			v >= 0 ? v : 0);
+	}
+	return held;
 }
 
 /*
@@ -720,6 +970,63 @@ static void ae9_pb_stop_block(struct creative_chip *chip)
 }
 
 /*
+ * The DAC's lock on its input, waited for at prepare (ours, not Windows':
+ * Windows starts the stream straight away). After a change of the DAC's
+ * input or rate (the start commands sent) or a set-up of the S/PDIF
+ * transmitter, the ES9038 is silent until it has locked on its input: loop
+ * cable test 2026-12-23, Direct Mode, the first 0.73-0.84 s of a 44.1 kHz
+ * stream lost (onset a step, the stream's end on time: played into a muted
+ * DAC), 40-60 ms at a change between 48 and 96 kHz or from 44.1 to 48. The
+ * stream's DMA starts only after prepare, so waiting here for 48/40 bit 0
+ * (one read ~26 ms: dsp.c ca0113_read_once()) turns the lost start into a
+ * later one. Up to dac_lock_wait_ms, at most AE9_LOCK_WAIT_MAX_MS (the
+ * wait holds the stream's prepare: a DAC that never locks mustn't hang the
+ * player); not locked by then = a warning and the stream starts anyway
+ * (as before). A read the DAC didn't acknowledge
+ * is tried again until the time is up; a card off the bus ends the wait.
+ * In its 128 fs sync mode (384 kHz) the DAC's DPLL is bypassed and the bit
+ * reads 1 (the ES9038Q2M's datasheet; the AE-7's note at its gate).
+ */
+#define AE9_LOCK_WAIT_MAX_MS	2000
+static unsigned int dac_lock_wait_ms = 1000;
+module_param(dac_lock_wait_ms, uint, 0644);
+MODULE_PARM_DESC(dac_lock_wait_ms, "Direct Mode: after the DAC's input or rate changed, wait up to this many ms at prepare for the DAC to lock before the stream starts (default 1000, at most 2000; 0 = don't wait)");
+
+static void ae9_pb_lock_wait(struct creative_chip *chip, const struct ae9_pcm_rate *row,
+			     const char *why)
+{
+	unsigned int limit = min_t(unsigned int, dac_lock_wait_ms, AE9_LOCK_WAIT_MAX_MS);
+	unsigned long t0 = jiffies;
+	unsigned int reads = 0, ms;
+	int v = -EIO;
+	u32 raw[2];
+
+	for (;;) {
+		v = creative_dsp_ca0113_read_checked(chip, AE9_DAC_FRONT, ES9038_STATUS, raw);
+		reads++;
+		ms = jiffies_to_msecs(jiffies - t0);
+		if (v == -ENODEV)
+			return;
+		if (v >= 0 && (v & ES9038_LOCKED))
+			break;
+		if (ms >= limit || chip->card_gone)
+			break;
+		msleep(10);
+	}
+	if (v >= 0 && (v & ES9038_LOCKED)) {
+		if (reads > 1)
+			dev_info(chip->dev, "pcm_rates: DAC locked at %u Hz %u ms after the start block (%s; 48/40 0x%02x, %u reads)\n",
+				 row->rate, ms, why, v, reads);
+		else
+			ae9_dbg(chip, "pcm_rates: DAC locked at %u Hz on the first read (%s; 48/40 0x%02x)\n",
+				row->rate, why, v);
+		return;
+	}
+	dev_warn(chip->dev, "pcm_rates: DAC not locked at %u Hz %u ms after the start block (%s; 48/40 %s, %u reads): starting anyway\n",
+		 row->rate, ms, why, v >= 0 ? "unlocked" : "not read", reads);
+}
+
+/*
  * A playback start at prepare (pcm.c, once per open, rate or format):
  * - rate: its row of ae9_pcm_rates (none: the 48 kHz one, the block as
  *   captured, with a warning);
@@ -727,11 +1034,18 @@ static void ae9_pb_stop_block(struct creative_chip *chip)
  *   mode pending): Windows' start is only converter 0x02's format and bind
  *   (creative_ae9_dsp_mode_start(), core.c), and the DSP's output unmute;
  * - the DAC commands, unless rate and output are what they were last sent
- *   for (dac_start_skip);
+ *   for (dac_start_skip); with dac_start_win only the output group here,
+ *   when the output changed, and the input and sync inside the start block
+ *   after the new clock, when the rate changed;
  * - Direct Mode, the first start since the load or the last DSP mode: no
  *   DSP route may feed a DAC port (the router keeps an earlier load's
  *   until power-off): swept (core.c);
- * - the start block (ae9_pb_start_block()); a 5.1 stream in Direct Mode up
+ * - the start block (ae9_pb_start_block(); with dac_start_win
+ *   ae9_pb_start_block_win());
+ * - after DAC commands or an S/PDIF transmitter set-up (and at every 44.1
+ *   kHz-family start: one read when already locked), the wait for the
+ *   DAC's lock (ae9_pb_lock_wait());
+ * - a 5.1 stream in Direct Mode up
  *   to 192 kHz gets 6 channels and its router slots (not for the DSP-mode
  *   lead-in: one started that way left the DSP with only the front pair
  *   after the switch, 2026-11-04; this said up to 96 kHz until 2026-11-05,
@@ -748,8 +1062,8 @@ static void ae9_pb_start(struct creative_chip *chip, unsigned int rate, u16 form
 	bool hp = chip->hu_output;
 	unsigned int r = 1;	/* the 48 kHz row: the block as captured */
 	const struct ae9_pcm_rate *row;
+	bool six, held, dac_sent = false, in_dac = false;
 	unsigned int i;
-	bool six;
 
 	for (i = 0; i < ARRAY_SIZE(ae9_pcm_rates); i++)
 		if (ae9_pcm_rates[i].rate == rate)
@@ -762,7 +1076,22 @@ static void ae9_pb_start(struct creative_chip *chip, unsigned int rate, u16 form
 		creative_ae9_fx_unmute(chip);	/* Windows: at every stream start */
 		return;
 	}
-	if (dac_start_skip && chip->dac_start_key == ((r + 1) | hp << 8)) {
+	if (dac_start_win) {
+		u32 okey = 1 | (hp && !chip->lo_virt_phys) << 1;
+
+		/* the output group before the block, when the output changed */
+		if (!dac_start_skip || chip->dac_out_key != okey) {
+			if (!ae9_pb_dac_out_group(chip, hp))
+				chip->dac_out_key = okey;
+			ae9_dbg(chip, "dac_start_win: DAC output group sent (%s)\n",
+				okey & 2 ? "headphones" : "speakers");
+		}
+		/* the input and sync in the block, when the rate changed */
+		in_dac = !dac_start_skip || chip->dac_rate_key != r + 1;
+		if (!in_dac)
+			ae9_dbg(chip, "dac_start_win: I2S clock unchanged at %u Hz: DAC input and sync not sent (unless the S/PDIF transmitter is set up)\n",
+				row->rate);
+	} else if (dac_start_skip && chip->dac_start_key == ((r + 1) | hp << 8)) {
 		ae9_dbg(chip, "dac_start_skip: DAC already set for %u Hz, start commands skipped\n",
 			row->rate);
 	} else {
@@ -773,6 +1102,7 @@ static void ae9_pb_start(struct creative_chip *chip, unsigned int rate, u16 form
 		 * old output during a switch doesn't match the next start's */
 		if (!ae9_pb_dac_start(chip, hp, row->route == AE9_ROUTE_SRC, row->dac0a))
 			chip->dac_start_key = (r + 1) | hp << 8;
+		dac_sent = true;
 	}
 	six = (format & 0xf) == 5 && row->ports <= 8 && chip->fx.direct;
 	if (chip->fx.direct && !chip->rt_direct_swept) {
@@ -784,7 +1114,14 @@ static void ae9_pb_start(struct creative_chip *chip, unsigned int rate, u16 form
 			 row->rate, format,
 			 row->route == AE9_ROUTE_SRC ? "via the S/PDIF transmitter" : "direct",
 			 row->cp_code);
-	ae9_pb_start_block(chip, row, format, six, hp);
+	if (dac_start_win)
+		held = ae9_pb_start_block_win(chip, row, r, format, six, hp, in_dac, &dac_sent);
+	else
+		held = ae9_pb_start_block(chip, row, format, six, hp);
+	if (dac_lock_wait_ms && (dac_sent || row->route == AE9_ROUTE_SRC))
+		ae9_pb_lock_wait(chip, row, dac_sent ? (dac_start_win ? "DAC input and sync sent" :
+							"DAC commands sent") :
+				 held ? "S/PDIF transmitter kept" : "S/PDIF transmitter set up");
 	chip->dsp_primed = true;
 	if (!chip->fx.direct)
 		chip->dsp_switch_pending = true;
@@ -857,6 +1194,7 @@ static void blk_stream_stop(struct ae9_blk *b)
  */
 static void blk_i2s_pins(struct ae9_blk *b)
 {
+	b->chip->spdif_clock_rate = 0;	/* pin 0 back on the I2S */
 	blk_pll_pmu_write(b, 0x44, 0xc8);
 	blk_pll_pmu_write(b, 0x43, 0xcc);
 	blk_pll_pmu_write(b, 0x45, 0xcb);
@@ -1567,6 +1905,7 @@ void creative_ae9_power_down(struct creative_chip *chip, bool cold)
 		pd_stream_0c_off(chip);
 	pd_power_down(chip);
 	pd_src_cold(chip);
+	chip->spdif_clock_rate = 0;
 	msleep(1100);	/* Windows: >= 1.08 s between the two halves */
 	pd_codecs_d3(chip, cold);
 }

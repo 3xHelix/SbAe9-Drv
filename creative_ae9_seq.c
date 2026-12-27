@@ -534,6 +534,7 @@ static void creative_ae9_board_d0(struct creative_chip *chip)
 	creative_ext_writeb(chip, 0x304, 0xff);
 	creative_ext_writew(chip, 0x320, 0x0105);	/* pin 5 = 1: head-unit power */
 	creative_ext_writew(chip, 0x320, 0x0000);	/* pin 0 = 0 */
+	chip->dac_out_key = chip->dac_rate_key = 0;	/* the DACs reset (seq_run.c dac_start_win) */
 	msleep(16);	/* Windows' 1 ms wait comes out at ~16 ms (its timer tick) */
 	creative_ext_writew(chip, 0x320, 0x0100);	/* pin 0 = 1 */
 	/*
@@ -1919,6 +1920,7 @@ static void tl_stream_on(struct ae9_cold *c, u8 sid)
  */
 static void tl_i2s_pins(struct ae9_cold *c)
 {
+	c->chip->spdif_clock_rate = 0;	/* pin 0 back on the I2S (seq_run.c) */
 	cold_pll_pmu_write(c, 0x44, 0xc8);
 	cold_pll_pmu_write(c, 0x43, 0xcc);
 	cold_pll_pmu_write(c, 0x45, 0xcb);
@@ -2172,6 +2174,79 @@ static void tail_engine_routes(struct ae9_cold *c)
 /* ---- A stream's start and stop, with its levels ---- */
 
 /*
+ * The router chip's own messages to the DSP: each change of a converter's
+ * amp becomes a level in the DSP (the output converters' the speaker
+ * volume of their outputs, ADC 0x07's the DSP's capture level), -200 dB
+ * for a mute. They wait in a 19-word queue in the DSP's memory (X words
+ * 0x01-0x13; write index X 0x14, the router chip's; read index X 0x15, the
+ * DSP's), which the DSP empties once per 1.3 ms block, and the router chip
+ * drops a message that doesn't fit, without a word. A first level below
+ * is two messages a channel (muted at 0 dB, then 0 dB); sent back to back,
+ * the start-up's twelve could overflow the queue and lose an unmute after
+ * its mute, leaving that output at -200 dB until the next DSP download
+ * (issue #5). So before each one: wait until the router chip has no job
+ * left (its queue depth, ChipIO 0xf04) and the DSP has taken every message
+ * (the two indexes alike), at most AE9_R51_DSPQ_WAIT_MS, then on as before
+ * (counted, logged after the tail). The indexes are only read while the
+ * router chip has no job. A read that fails, or an index outside the ring,
+ * ends the waits for the rest of this tail (on as before, counted). Reads
+ * only: the verbs are Windows' as before, and the waits' reads are not
+ * counted as the tail's verbs.
+ */
+#define AE9_R51_DSPQ_WR		0x50	/* ChipIO address of X 0x14 */
+#define AE9_R51_DSPQ_RD		0x54	/* ChipIO address of X 0x15 */
+#define AE9_R51_DSPQ_LEN	19	/* the ring's words: indexes 0-18 */
+#define AE9_R51_DSPQ_WAIT_MS	20
+
+static void tl_r51_dspq_wait(struct ae9_tl *tl)
+{
+	struct creative_chip *chip = tl->c.chip;
+	ktime_t t0 = ktime_get(), end = ktime_add_us(t0, AE9_R51_DSPQ_WAIT_MS * 1000);
+	unsigned int polls = 0, us;
+	u32 depth, wr, rd;
+
+	if (chip->r51_tq_err || creative_ae9_dead(chip))
+		return;				/* can't tell: on as before */
+	for (;; polls++) {
+		depth = 0;
+		wr = 0;
+		rd = 0;
+		if (creative_ae9_cold_verb(chip, creative_ae9_verb(AE9_CAD, WIDGET_CHIP_CTRL, 0xf04, 0),
+					   &depth) < 0)
+			goto unread;
+		if (!(depth & 0xff)) {
+			if (creative_dsp_chipio_read(chip, AE9_R51_DSPQ_WR, &wr) ||
+			    creative_dsp_chipio_read(chip, AE9_R51_DSPQ_RD, &rd) ||
+			    wr >= AE9_R51_DSPQ_LEN || rd >= AE9_R51_DSPQ_LEN)
+				goto unread;
+			if (wr == rd)
+				goto done;
+		}
+		if (ktime_after(ktime_get(), end))
+			break;
+		usleep_range(1000, 1200);
+	}
+	chip->r51_tq_late++;
+done:
+	if (polls) {
+		us = ktime_to_us(ktime_sub(ktime_get(), t0));
+		chip->r51_tq_waited++;
+		if (us > chip->r51_tq_max_us)
+			chip->r51_tq_max_us = us;
+	}
+	return;
+unread:
+	chip->r51_tq_err++;
+}
+
+/* a converter's first level, one channel (muted at 0 dB, then 0 dB), after that wait */
+static void tl_first_level(struct ae9_tl *tl, u8 nid, bool right)
+{
+	tl_r51_dspq_wait(tl);
+	tl_out_level(&tl->c, nid, right, true);
+}
+
+/*
  * The recording level, one channel (Windows' volume setter): ADC 0x07
  * unmuted at +3 dB, then again, each followed by the DSP's mic 1 level; the
  * XLR pin's gain
@@ -2205,13 +2280,15 @@ static void tail_stream_start(struct ae9_tl *tl)
 	cold_chipio_write(c, 0x18b008, 0x000000f0);
 	cold_send(c, AE9_NID_DAC, AC_VERB_SET_STREAM_FORMAT, 0x0035);
 	tl_ctl_param(c, AE9_CTL_PARAM_DAC2PORT, 0xa4);
-	tl_out_level(c, AE9_NID_DAC, false, true);
+	tl_first_level(tl, AE9_NID_DAC, false);
 	tl_spk_vol(tl, 0xc1e4b852, 0);			/* -28.59 dB */
-	tl_out_level(c, AE9_NID_DAC, true, true);
+	tl_first_level(tl, AE9_NID_DAC, true);
 	tl_spk_vol(tl, 0xc1e4b852, 0);
 	cold_send(c, AE9_NID_DAC, AC_VERB_SET_CHANNEL_STREAMID, 1 << 4);
-	tl_out_0db(c, 0x03, true);
-	tl_out_0db(c, 0x04, true);
+	tl_first_level(tl, 0x03, false);
+	tl_first_level(tl, 0x03, true);
+	tl_first_level(tl, 0x04, false);
+	tl_first_level(tl, 0x04, true);
 }
 
 /*
@@ -2564,12 +2641,18 @@ void creative_ae9_tail(struct creative_chip *chip, struct ae9_tail *t)
 	*t = (struct ae9_tail){
 		.retry = kcalloc(AE9_TAIL_RETRY_MAX, sizeof(*t->retry), GFP_KERNEL),
 	};
+	chip->r51_tq_waited = 0;
+	chip->r51_tq_max_us = 0;
+	chip->r51_tq_late = 0;
+	chip->r51_tq_err = 0;
 	tail_dsp_settings(&tl);
 	tail_engine_start(&tl.c);
 	tail_engine_streams(&tl.c);
 	tail_engine_i2s(&tl.c);
 	tail_engine_routes(&tl.c);
+	tl_r51_dspq_wait(&tl);		/* the AE-9's only (the AE-7 tail shares the mic levels) */
 	tail_mic_channel(&tl, false);	/* entries 192-221 */
+	tl_r51_dspq_wait(&tl);
 	tail_mic_channel(&tl, true);	/* entries 222-251 */
 	tail_stream_start(&tl);
 	tail_stream_levels(&tl);

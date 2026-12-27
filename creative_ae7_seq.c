@@ -628,19 +628,42 @@ static void ae7_codec1_jacks(struct ae9_cold *c)
 }
 
 /*
+ * The jacks' unsolicited tags again, after a recovery cycle: its pin steps
+ * are the AE-9's and leave pins 0x0b, 0x0f and 0x10 on tag 3 and pin 0x13
+ * on tag 2, while plug_work knows this card's jacks by the tags
+ * ae7_codec1_jacks() gives (ae7_jacks[]: 0x0b, 0x0f and the AE-5's
+ * front-panel 0x10 on tag 5). Without this, a plug on those jacks would go
+ * unreported until the next start-up. The pins' controls need nothing
+ * here: the output select writes 0x0b/0x0f/0x10 again (pins_state -1),
+ * and the cycle leaves 0x11, 0x12 and 0x13 as ae7_codec1_jacks() does.
+ */
+static void ae7_jack_tags(struct ae9_cold *c)
+{
+	cold_send(c, 0x12, AC_VERB_SET_UNSOLICITED_ENABLE, AC_USRSP_EN | 1);
+	cold_send(c, 0x11, AC_VERB_SET_UNSOLICITED_ENABLE, AC_USRSP_EN | 2);
+	cold_send(c, 0x13, AC_VERB_SET_UNSOLICITED_ENABLE, AC_USRSP_EN | 3);
+	cold_send(c, 0x0b, AC_VERB_SET_UNSOLICITED_ENABLE, AC_USRSP_EN | 5);
+	cold_send(c, 0x0f, AC_VERB_SET_UNSOLICITED_ENABLE, AC_USRSP_EN | 5);
+	cold_send(c, 0x10, AC_VERB_SET_UNSOLICITED_ENABLE, AC_USRSP_EN | 5);
+}
+
+/*
  * Windows' AE-7 start-up up to its firmware download (C2B1: codec_enum to
  * dl_prefix), with its waits and checks: codec 1's wake (Windows' AFG
  * power check: 705 D0 + 2 s when it isn't in D0), the DSP_INIT busy retry,
  * the 1.5 s timer, the ramp checks and the recovery cycle (the AE-9's: the
- * same generic code in Windows; never seen on an AE-7). The AE-9 steps are
- * called as they are where C2B1 has them byte for byte (pre_codec1_start,
- * pre_codec1_reset, pre_8051_setup, pre_codec1_chip, ae9_dsp_init,
- * cold_ramp_read, pre_dl_prefix).
+ * same generic code in Windows, which reads the same 7 ramp bytes on the
+ * AE-5 (7 captures, all 0); never seen on an AE-7; ours ran it twice on an
+ * AE-5, PortG's byte 04, clear after one pass, the card fine). The AE-9
+ * steps are called as they are where C2B1 has them byte for byte
+ * (pre_codec1_start, pre_codec1_reset, pre_8051_setup, pre_codec1_chip,
+ * ae9_dsp_init, cold_ramp_read, pre_dl_prefix).
  */
 void creative_ae7_predownload(struct creative_chip *chip)
 {
 	struct ae9_cold c = { .chip = chip };
 	int ramp[AE9_RAMP_N];
+	bool recover;
 	u32 f05;
 
 	ae7_codecs_found(&c);
@@ -668,9 +691,12 @@ void creative_ae7_predownload(struct creative_chip *chip)
 
 	msleep(1500);		/* Windows' 1.5 s timer (C2B1: 1.475 s) */
 	cold_ramp_read(&c, ramp);
-	if (ae9_ramp_failed(ramp))
+	recover = ae9_ramp_failed(ramp);
+	if (recover)
 		chip->ae7.pins_state = -1;	/* the recovery cycle sets the AE-9's pins */
 	ae9_recovery(chip, f05, ramp);
+	if (recover)
+		ae7_jack_tags(&c);
 
 	pre_dl_prefix(&c);
 	creative_dsp_chipio_addr_invalidate();
@@ -947,7 +973,8 @@ unsigned int creative_ae7_ports_off(struct creative_chip *chip, u8 src_lo, u8 sr
  * The AE-5 (its Windows capture, post_dsp): no stream 0x0c start and no
  * remap walk here (stream 0x0c's slots stay the 8051's own: nothing for the
  * gate to wait for, remapped counts as done); the switch chip's status
- * (0xf0) read before the input select; after mic 1's configuration (no
+ * (0xf0) read before the input select (kept: bit 2 is the front-panel
+ * header's presence, logged at the start-up's end); after mic 1's configuration (no
  * mic 2 there), the mic block's 0x18b098 / 0x18b09c read, their low five
  * bits set to the INF's PcHMicGain 0x0c (Windows' generic input select,
  * FUN_00018398, for a microphone input: the field replaced, the rest
@@ -985,8 +1012,12 @@ static void ae7_dsp_loaded(struct ae9_tl *tl)
 	tl_set(tl, AE9_MID_FX_OUT, 0x3c, 0);
 	tl_set(tl, 0x31, 0x00, AE9_F_TWO);
 	tl_set(tl, AE9_MID_SPK_VOL, 0x00, AE9_F_TWO);
-	if (ae5 && creative_dsp_ca0113_read_checked(chip, AE7_SW, SW_STATUS, raw) < 0)
-		c->errs++;
+	if (ae5) {
+		/* kept: bit 2 clear = the front-panel cable on the card's header */
+		chip->ae7.sw_status = creative_dsp_ca0113_read_checked(chip, AE7_SW, SW_STATUS, raw);
+		if (chip->ae7.sw_status < 0)
+			c->errs++;
+	}
 	ae7_dac(chip, AE7_SW, SW_INPUT, 0);
 	tail_mic1_config(tl);
 	if (ae5) {
@@ -1187,6 +1218,7 @@ static void ae7_routing(struct ae9_tl *tl)
 	ae7_dac_init(chip);
 	if (creative_ae7_amp_on(chip) < 0)
 		c->errs++;
+	/* pin 1 high (the AE-5 too: no LED line there, creative_ae7.h) */
 	creative_ae9_gpio_set(chip, AE7_GPIO_LED, true);
 	cold_chipio_write(c, 0x18b03c, ae7_chipio_value(c, 0x18b03c, 0) & ~0x80U);
 	ae7_routes(c);

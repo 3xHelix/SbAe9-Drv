@@ -198,6 +198,7 @@ static void creative_ae7_defaults(struct creative_chip *chip)
 	chip->ae7.line_level = AE7_LINE_0DB;		/* W6's first Line-In switch: 0 dB */
 	chip->ae7.att_sent = -1;
 	chip->ae7.pins_state = -1;
+	chip->ae7.sw_status = -ENODATA;			/* the AE-5's 30/f0: not read yet */
 	memcpy(chip->ae7.lane_port, ae7_lane_win, sizeof(chip->ae7.lane_port));
 }
 
@@ -384,17 +385,44 @@ static int creative_ae5_codecs_check(struct creative_chip *chip)
  * Headphone / Headset-out, its mic lead into Line-in / Mic-in; its own
  * jacks are passive). Their controls are "... Plugged", never "... Jack":
  * PipeWire switches outputs on those.
+ * The AE-5 (ae7_plugs()) also reports the front-panel header's headphone
+ * jack: pin 0x10 senses it (an AE-5 Plus tester's plug test; tag-5 events
+ * on each front plug on the developer's card, 2026-12-24; the kernel's
+ * ca0132 and Windows watch pin 0x10 for it too). The rear C/Sub jack
+ * doesn't sense on the AE-5 either (a plug there gave no event, 2026-12-24).
+ * A report only, as the others: no output switch, no GPIO change (Windows
+ * drives the headphone amp's GPIO from this plug; ours keeps it on the
+ * output select).
+ * The AE-5's pin 0x11 jack has its own Creative name: the AE-5 guide calls
+ * it the "Headphone Jack" (no headset), the AE-7's "Headphone /
+ * Headset-out": ae5_name / ae5_ctl, used on an AE-5 when set (the
+ * control without "Jack", as all of them).
  */
 static const struct {
 	u8 nid, tag;
+	const char *where;	/* the log line's: "card " for the card's own jacks */
 	const char *name;	/* the log's and debugfs state's */
 	const char *ctl;	/* its read-only control */
-} ae7_jacks[AE7_PLUGS] = {
-	{ 0x0b, 5, "Front", "Card Front Plugged" },
-	{ 0x0f, 5, "Rear", "Card Rear Plugged" },
-	{ 0x11, 2, "Headphone / Headset-out", "Card Headphone Headset-out Plugged" },
-	{ 0x12, 1, "Line-in / Mic-in", "Card Line-in Mic-in Plugged" },
+	const char *ae5_name, *ae5_ctl;	/* the AE-5's, when it differs */
+} ae7_jacks[AE7_PLUGS_MAX] = {
+	{ 0x0b, 5, "card ", "Front", "Card Front Plugged" },
+	{ 0x0f, 5, "card ", "Rear", "Card Rear Plugged" },
+	{ 0x11, 2, "card ", "Headphone / Headset-out", "Card Headphone Headset-out Plugged",
+	  "Headphone", "Card Headphone Plugged" },
+	{ 0x12, 1, "card ", "Line-in / Mic-in", "Card Line-in Mic-in Plugged" },
+	{ AE5_NID_FP_HP, 5, "", "front-panel headphone", "Front Panel Headphone Plugged" },	/* the AE-5 */
 };
+
+/* a jack's name (log, debugfs state) and its control's, by the board */
+static const char *ae7_jack_name(const struct creative_chip *chip, unsigned int i)
+{
+	return ae9_is_ae5(chip) && ae7_jacks[i].ae5_name ? ae7_jacks[i].ae5_name : ae7_jacks[i].name;
+}
+
+static const char *ae7_jack_ctl(const struct creative_chip *chip, unsigned int i)
+{
+	return ae9_is_ae5(chip) && ae7_jacks[i].ae5_ctl ? ae7_jacks[i].ae5_ctl : ae7_jacks[i].ctl;
+}
 
 /* plug_work in AE7_PLUG_MS, while armed (from the start-up's end to a cancel) */
 static void ae7_plug_kick(struct creative_chip *chip)
@@ -514,6 +542,172 @@ static void creative_ae7_spdif_src_recheck(struct creative_chip *chip)
 }
 
 /* ------------------------------------------------------------------ */
+/* AE-5 on-card LEDs (opt-in: ae5_led=1)				  */
+/* ------------------------------------------------------------------ */
+
+/*
+ * ae5_led= (read at probe): 0 = no LED controls and GPIO pins 2/3 never
+ * written (the default); 1 = the controls "AE-5 On-Card LEDs" (15 bytes:
+ * R, G, B per LED, LED 0 first; the kernel's ca0132 name and layout), "LED
+ * Switch" and "LED Brightness" (0-100 %), on the card interface. LED 0 is
+ * the one farthest from the bracket (the front-panel header's end), LED 4
+ * the one nearest it: the five sit behind the logo along the card's top
+ * edge, in order. Even then nothing is sent until one of the controls
+ * changes: the card keeps the colour it powered up with (red), or the one
+ * Windows left (the LEDs hold their colour while the card has power).
+ * alsactl restore writes the controls at boot, so a colour set once comes
+ * back at every boot; it is sent again after every bring-up (a resume: the
+ * card may have lost power). Nothing is sent at shutdown or unload, as
+ * Windows: a warm reboot keeps the colour. Card-tested on an AE-5 Plus.
+ */
+static bool ae5_led;
+module_param(ae5_led, bool, 0444);
+MODULE_PARM_DESC(ae5_led, "Sound BlasterX AE-5 / AE-5 Plus: the on-card LED controls (\"AE-5 On-Card LEDs\", \"LED Switch\", \"LED Brightness\"); 0 = none, the LEDs left alone (default), 1 = add them (the LEDs stay as they are until one is written)");
+
+/*
+ * ae5_led_global= (debug): the 5-bit global brightness in every LED word's
+ * header, 0-31. 31 (full) is the only value Windows sends: it dims by
+ * scaling the colours, as "LED Brightness" does. Read at each frame. The
+ * lower values work (1 = very dim, seen on an AE-5 Plus): a finer dimming
+ * below what scaling the colours gives.
+ */
+static int ae5_led_global = 31;
+module_param(ae5_led_global, int, 0644);
+MODULE_PARM_DESC(ae5_led_global, "AE-5 LEDs (ae5_led=1), debug: the LED words' 5-bit global brightness, 0-31 (default 31, Windows' value); read at each frame");
+
+/*
+ * One GPIO pin (a 0x320 write names its pin: the others keep their level),
+ * then the register read back: the write has landed and the level held
+ * about a microsecond before the next one (Windows reads it back three
+ * times after each write).
+ */
+static void ae5_led_pin(struct creative_chip *chip, u8 pin, bool on)
+{
+	writew((on ? 0x100 : 0) | pin, chip->ext_regs + AE5_BAR2_GPIO);
+	(void)readw(chip->ext_regs + AE5_BAR2_GPIO);
+}
+
+/* 32 bits, most significant first: the data pin, then a clock pulse (the
+ * APA102 takes the data at the clock's rising edge) */
+static void ae5_led_word(struct creative_chip *chip, u32 w)
+{
+	int i;
+
+	for (i = 31; i >= 0; i--) {
+		ae5_led_pin(chip, AE5_LED_DAT, (w >> i) & 1);
+		ae5_led_pin(chip, AE5_LED_CLK, true);
+		ae5_led_pin(chip, AE5_LED_CLK, false);
+	}
+}
+
+/* a colour byte at pct %, rounded (Windows dims this way, the header at 31) */
+static u32 ae5_led_scale(u8 c, unsigned int pct)
+{
+	return (c * pct + 50) / 100;
+}
+
+/*
+ * One frame, as Windows sends it (seen in a capture): 32 zero bits, the
+ * five LED words (0b111 and the 5-bit global brightness, then Blue, Green,
+ * Red; LED 0 first: the one farthest from the bracket), 32 zero bits (more
+ * than the 3 extra clocks five LEDs need, and zeros can never read as a
+ * sixth LED's header). "LED Switch" off sends black, as Windows' Lighting
+ * off does. Ends with both pins low (the last bit is a 0, the clock's last
+ * write low). 224 bits, 672 writes and as many reads: a few ms, process
+ * context.
+ */
+static void ae5_led_frame(struct creative_chip *chip, const u8 *rgb, unsigned int pct, bool on)
+{
+	u32 hdr = AE5_LED_HDR | (u32)clamp_t(int, READ_ONCE(ae5_led_global), 0, 31) << 24;
+	unsigned int i, k = on ? pct : 0;
+
+	ae5_led_word(chip, 0);
+	for (i = 0; i < AE5_LEDS; i++)
+		ae5_led_word(chip, hdr | ae5_led_scale(rgb[3 * i + 2], k) << 16 |
+			     ae5_led_scale(rgb[3 * i + 1], k) << 8 | ae5_led_scale(rgb[3 * i], k));
+	ae5_led_word(chip, 0);
+}
+
+/*
+ * led_work's body: the controls' state on the LEDs, when it is owed and
+ * the card is up. Not while a bring-up runs or the card sleeps (dsp_done
+ * 0, suspended), is gone or unloading: left owed, and the next bring-up's
+ * end sends it (ae5_led_bringup(), then the heartbeat: ae5_led_tick()).
+ * Not either when pins 2/3 aren't outputs (BAR2 0x304, which the bring-up
+ * sets for every pin and nothing clears): read only, never written here,
+ * so this can't undo a bring-up's read-modify-write of it. No lock with
+ * the other GPIO writers (pin 0, the amp; pin 1): each write names its
+ * pin, so theirs can fall between these without moving pins 2/3. A
+ * bring-up or suspend that began during the frame leaves it owed again.
+ */
+static void ae5_led_run(struct creative_chip *chip)
+{
+	const u8 pins = BIT(AE5_LED_DAT) | BIT(AE5_LED_CLK);
+	u8 rgb[AE5_LED_BYTES], oe;
+	unsigned int pct;
+	bool on;
+
+	mutex_lock(&chip->ae7.led_mutex);
+	if (!chip->ae7.led_owed) {
+		mutex_unlock(&chip->ae7.led_mutex);
+		return;
+	}
+	if (!chip->dsp_done || READ_ONCE(chip->suspended) || READ_ONCE(chip->unloading) ||
+	    creative_ae9_dead(chip)) {
+		chip->ae7.led_skips++;
+		mutex_unlock(&chip->ae7.led_mutex);
+		return;
+	}
+	oe = readb(chip->ext_regs + AE5_BAR2_GPIO_OE);
+	if ((oe & pins) != pins) {
+		chip->ae7.led_skips++;
+		if (!chip->ae7.led_oe_warned)
+			ae7_warn(chip, "LEDs: GPIO pins 2/3 not outputs (BAR2 0x304 = 0x%02x); frame not sent, left for the next bring-up\n",
+				 oe);
+		chip->ae7.led_oe_warned = true;
+		mutex_unlock(&chip->ae7.led_mutex);
+		return;
+	}
+	chip->ae7.led_owed = false;
+	memcpy(rgb, chip->ae7.led_rgb, sizeof(rgb));
+	pct = chip->ae7.led_pct;
+	on = chip->ae7.led_on;
+	mutex_unlock(&chip->ae7.led_mutex);
+
+	ae5_led_frame(chip, rgb, pct, on);
+
+	mutex_lock(&chip->ae7.led_mutex);
+	chip->ae7.led_frames++;
+	if (!chip->dsp_done || READ_ONCE(chip->suspended) || creative_ae9_dead(chip))
+		chip->ae7.led_owed = true;
+	if (!chip->ae7.led_logged)
+		ae7_info(chip, "LEDs: the first frame sent (ae5_led=1): the controls drive the on-card LEDs from now on\n");
+	chip->ae7.led_logged = true;
+	dev_dbg(chip->dev, "AE-5: LEDs: frame %u, %s, %u%%, LED 0 %02x%02x%02x\n",
+		chip->ae7.led_frames, on ? "on" : "off", pct, rgb[0], rgb[1], rgb[2]);
+	mutex_unlock(&chip->ae7.led_mutex);
+}
+
+/* a bring-up's end (post_fw): the card may have lost power or been reset,
+ * so a state set by a control goes out again (the heartbeat sends it) */
+static void ae5_led_bringup(struct creative_chip *chip)
+{
+	if (!chip->ae7.led_inited)
+		return;
+	mutex_lock(&chip->ae7.led_mutex);
+	if (chip->ae7.led_set)
+		chip->ae7.led_owed = true;
+	mutex_unlock(&chip->ae7.led_mutex);
+}
+
+/* the heartbeat (card up): an owed frame to led_work */
+static void ae5_led_tick(struct creative_chip *chip)
+{
+	if (chip->ae7.led_inited && READ_ONCE(chip->ae7.led_owed) && !READ_ONCE(chip->unloading))
+		queue_delayed_work(chip->wq, &chip->ae7.led_work, 0);
+}
+
+/* ------------------------------------------------------------------ */
 /* After the firmware							  */
 /* ------------------------------------------------------------------ */
 
@@ -544,6 +738,7 @@ static void creative_ae7_post_fw(struct creative_chip *chip)
 	ae9_streams_drain(chip, ae9_is_ae5(chip) ? "before the AE-5 start-up, left by an earlier run" :
 			  "before the AE-7 start-up, left by an earlier run");
 	ae7_lanes_apply(chip);		/* ae7_lanes= for the start-up's walk */
+	chip->ae7.sw_status = -ENODATA;	/* the AE-5's 30/f0: this start-up's read */
 	creative_ae7_tail(chip, &tail);
 	creative_dsp_chipio_read(chip, 0x100e30, &dbg);
 	ae7_info(chip,
@@ -551,6 +746,14 @@ static void creative_ae7_post_fw(struct creative_chip *chip)
 		 tail.msgs, tail.msg_err, tail.msg_skipped, tail.verbs, tail.verb_err, dbg);
 	creative_ae9_dsp_health(chip, dbg);
 	creative_ae9_tail_resend(chip, &tail);
+	/* the AE-5's front-panel header, as the start-up read it (Windows reads
+	 * it once there; nothing else follows from it here) */
+	if (ae9_is_ae5(chip) && chip->ae7.sw_status < 0)
+		ae7_info(chip, "front-panel header: not read (30/f0 not answered)\n");
+	else if (ae9_is_ae5(chip))
+		ae7_info(chip, "front-panel header: %s (30/f0 0x%02x, bit 2 %s)\n",
+			 chip->ae7.sw_status & SW_STATUS_FP_ABSENT ? "not connected" : "connected",
+			 chip->ae7.sw_status, chip->ae7.sw_status & SW_STATUS_FP_ABSENT ? "set" : "clear");
 
 	/* the start-up's path: DSP mode at 96 kHz, as Windows' (phase 2's
 	 * switches start from here; a resume's bring-up too) */
@@ -596,9 +799,10 @@ static void creative_ae7_post_fw(struct creative_chip *chip)
 	/* the heartbeat applies whatever is still pending, and retries */
 	queue_delayed_work(chip->wq, &chip->hb_work, msecs_to_jiffies(200));
 	/* every jack read (at a resume: what changed while asleep), then on its events */
-	atomic_set(&chip->ae7.plug_pending, BIT(AE7_PLUGS) - 1);
+	atomic_set(&chip->ae7.plug_pending, BIT(ae7_plugs(chip)) - 1);
 	WRITE_ONCE(chip->ae7.plug_armed, true);
 	ae7_plug_kick(chip);
+	ae5_led_bringup(chip);	/* the AE-5's LEDs, if a control set them (ae5_led=1) */
 }
 
 /* ------------------------------------------------------------------ */
@@ -750,7 +954,9 @@ static void ae5_path_volume(struct creative_chip *chip)
  *   (-EIO: the prepare fails, nothing changed). The gate
  *   (creative_ae7_unmute(): at the start's end, ae7_gate_at_start(), else
  *   from the heartbeat) unmutes only after all of the below went through,
- *   read back, and the DAC reports lock (waited for: AE7_LOCK_WAIT_MS);
+ *   read back, and the DAC reports lock (waited for: AE7_LOCK_WAIT_MS;
+ *   its first dac_lock_wait_ms here, before the stream runs, after a
+ *   switch and at every 44.1 kHz-family start: creative_ae7_lock_wait());
  * - the generic stream start's first part: the DSP's output unmuted
  *   (Windows' parity), 0x18b008 (creative_ae7_hold_off());
  * - stage 2: the DSP's output stream 0x18 stopped where it runs (at every
@@ -848,8 +1054,12 @@ static int ae7_direct_start(struct creative_chip *chip, const struct ae7_rate *r
 		creative_ae7_fx_apply(chip);
 		ae5_path_volume(chip);
 	}
-	/* the DAC's lock is waited for from here (creative_ae7_unmute()) */
+	/* the DAC's lock is waited for from here: first at the prepare,
+	 * before the stream runs (dac_lock_wait_ms, creative_ae7_lock_wait()),
+	 * then by the gate for the rest of AE7_LOCK_WAIT_MS (creative_ae7_unmute()) */
 	chip->ae7.lock_from = jiffies;
+	if (chip->ae7.path_ok)
+		creative_ae7_lock_wait(chip, row, change);
 	ae7_gate_at_start(chip);
 	return 0;
 }
@@ -1495,6 +1705,7 @@ static void creative_ae7_tick(struct creative_chip *chip)
 {
 	if (!chip->dsp_done || chip->suspended || !chip->corb_buf || creative_ae9_dead(chip))
 		return;
+	ae5_led_tick(chip);
 	mutex_lock(&chip->ae7.path_mutex);
 	ae7_tick(chip);
 	mutex_unlock(&chip->ae7.path_mutex);
@@ -1726,13 +1937,17 @@ static int ae7_filter_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv
  * a recording is open: Windows stops the recording at every switch (W5
  * §2), and the two modes record from different converters (ADC 0x07 /
  * 0x08, W6). The heartbeat applies it (creative_ae7_input()), or a
- * recording's open first.
+ * recording's open first. The AE-5's has a third item, Front Microphone
+ * (the front-panel header's mic: Creative's AE-5 guide, and the kernel's
+ * ca0132 "Input Source" items), and all three record on ADC 0x07; the
+ * same rule while recording (the mic path changes under it).
  */
 static int ae7_input_info(struct snd_kcontrol *kc, struct snd_ctl_elem_info *ui)
 {
-	static const char * const names[] = { "Microphone", "Line-In" };
+	static const char * const names[] = { "Microphone", "Line-In", "Front Microphone" };
 
-	return snd_ctl_enum_info(ui, 1, ARRAY_SIZE(names), names);
+	return snd_ctl_enum_info(ui, 1, ae9_is_ae5((struct creative_chip *)snd_kcontrol_chip(kc)) ?
+				 3 : 2, names);
 }
 
 static int ae7_input_get(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
@@ -1749,7 +1964,7 @@ static int ae7_input_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
 
 	if (creative_ae9_dead(chip))
 		return -ENODEV;
-	if (v > AE7_IN_LINE)
+	if (v > (ae9_is_ae5(chip) ? AE5_IN_FRONT_MIC : AE7_IN_LINE))
 		return -EINVAL;
 	mutex_lock(&chip->ae7.path_mutex);
 	if (v == chip->ae7.input) {
@@ -1776,6 +1991,9 @@ static int ae7_input_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
  * 0 dB (Windows' first switch). Sent at once while the card holds Line-In,
  * else kept for the next switch to it (creative_ae7_input()); a refused one
  * has the heartbeat send the switch again. Under path_mutex, as the switch.
+ * The AE-5's Line-In records on the mic's converter: its level is ADC 0x07
+ * and the DSP's mic 1 level, the mic's own sender with this value
+ * (creative_ae9_mic_level_apply(), AE9_CAP_LEVEL()).
  *
  * Its own control, always Line-In's: 0.14.1's first take had "Capture
  * Volume" follow the input select, but alsactl saves one value per control
@@ -1809,7 +2027,9 @@ static int ae7_line_level_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value
 		ret = 0;
 	} else {
 		WRITE_ONCE(chip->ae7.line_level, v);
-		if (chip->ae7.input_sent == AE7_IN_LINE && creative_ae7_line_level(chip)) {
+		if (chip->ae7.input_sent == AE7_IN_LINE && ae9_is_ae5(chip)) {
+			creative_ae9_mic_level_apply(chip);
+		} else if (chip->ae7.input_sent == AE7_IN_LINE && creative_ae7_line_level(chip)) {
 			chip->ae7.input_sent = -1;
 			again = true;
 		}
@@ -1933,6 +2153,167 @@ static const struct snd_kcontrol_new ae7_lov_control = {
 	.put = ae7_lov_put,
 };
 
+/*
+ * The AE-5's LED controls (ae5_led=1; the section "AE-5 on-card LEDs"
+ * above). A put that changes the state marks it set and owed and queues
+ * led_work AE5_LED_DELAY_MS later, so alsactl restore's writes go out as
+ * one frame; a put that changes nothing returns 0 and sends nothing (a
+ * restore of never-touched defaults leaves the LEDs alone).
+ */
+static void ae5_led_changed(struct creative_chip *chip)
+{
+	lockdep_assert_held(&chip->ae7.led_mutex);
+	chip->ae7.led_set = true;
+	chip->ae7.led_owed = true;
+	if (!READ_ONCE(chip->unloading))
+		queue_delayed_work(chip->wq, &chip->ae7.led_work, msecs_to_jiffies(AE5_LED_DELAY_MS));
+}
+
+static int ae5_led_rgb_info(struct snd_kcontrol *kc, struct snd_ctl_elem_info *ui)
+{
+	ui->type = SNDRV_CTL_ELEM_TYPE_BYTES;
+	ui->count = AE5_LED_BYTES;
+	return 0;
+}
+
+static int ae5_led_rgb_get(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
+{
+	struct creative_chip *chip = snd_kcontrol_chip(kc);
+
+	mutex_lock(&chip->ae7.led_mutex);
+	memcpy(uv->value.bytes.data, chip->ae7.led_rgb, AE5_LED_BYTES);
+	mutex_unlock(&chip->ae7.led_mutex);
+	return 0;
+}
+
+static int ae5_led_rgb_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
+{
+	struct creative_chip *chip = snd_kcontrol_chip(kc);
+	int change;
+
+	if (creative_ae9_dead(chip))
+		return -ENODEV;
+	mutex_lock(&chip->ae7.led_mutex);
+	change = memcmp(chip->ae7.led_rgb, uv->value.bytes.data, AE5_LED_BYTES) != 0;
+	if (change) {
+		memcpy(chip->ae7.led_rgb, uv->value.bytes.data, AE5_LED_BYTES);
+		ae5_led_changed(chip);
+	}
+	mutex_unlock(&chip->ae7.led_mutex);
+	return change;
+}
+
+static int ae5_led_switch_get(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
+{
+	struct creative_chip *chip = snd_kcontrol_chip(kc);
+
+	uv->value.integer.value[0] = READ_ONCE(chip->ae7.led_on);
+	return 0;
+}
+
+static int ae5_led_switch_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
+{
+	struct creative_chip *chip = snd_kcontrol_chip(kc);
+	bool on = uv->value.integer.value[0];
+	int change;
+
+	if (creative_ae9_dead(chip))
+		return -ENODEV;
+	mutex_lock(&chip->ae7.led_mutex);
+	change = on != chip->ae7.led_on;
+	if (change) {
+		chip->ae7.led_on = on;
+		ae5_led_changed(chip);
+	}
+	mutex_unlock(&chip->ae7.led_mutex);
+	return change;
+}
+
+static int ae5_led_pct_info(struct snd_kcontrol *kc, struct snd_ctl_elem_info *ui)
+{
+	ui->type = SNDRV_CTL_ELEM_TYPE_INTEGER;
+	ui->count = 1;
+	ui->value.integer.min = 0;
+	ui->value.integer.max = 100;
+	ui->value.integer.step = 1;
+	return 0;
+}
+
+static int ae5_led_pct_get(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
+{
+	struct creative_chip *chip = snd_kcontrol_chip(kc);
+
+	uv->value.integer.value[0] = READ_ONCE(chip->ae7.led_pct);
+	return 0;
+}
+
+static int ae5_led_pct_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
+{
+	struct creative_chip *chip = snd_kcontrol_chip(kc);
+	long v = uv->value.integer.value[0];
+	int change;
+
+	if (creative_ae9_dead(chip))
+		return -ENODEV;
+	if (v < 0 || v > 100)
+		return -EINVAL;
+	mutex_lock(&chip->ae7.led_mutex);
+	change = v != chip->ae7.led_pct;
+	if (change) {
+		chip->ae7.led_pct = v;
+		ae5_led_changed(chip);
+	}
+	mutex_unlock(&chip->ae7.led_mutex);
+	return change;
+}
+
+static const struct snd_kcontrol_new ae5_led_controls[] = {
+	{
+		.iface = SNDRV_CTL_ELEM_IFACE_CARD,
+		.name = "AE-5 On-Card LEDs",
+		.info = ae5_led_rgb_info,
+		.get = ae5_led_rgb_get,
+		.put = ae5_led_rgb_put,
+	},
+	{
+		.iface = SNDRV_CTL_ELEM_IFACE_CARD,
+		.name = "LED Switch",
+		.info = snd_ctl_boolean_mono_info,
+		.get = ae5_led_switch_get,
+		.put = ae5_led_switch_put,
+	},
+	{
+		.iface = SNDRV_CTL_ELEM_IFACE_CARD,
+		.name = "LED Brightness",
+		.info = ae5_led_pct_info,
+		.get = ae5_led_pct_get,
+		.put = ae5_led_pct_put,
+	},
+};
+
+static void ae5_led_work(struct work_struct *w)
+{
+	ae5_led_run(container_of(to_delayed_work(w), struct creative_chip, ae7.led_work));
+}
+
+/* the AE-5's LED controls, with ae5_led=1 (creative_ae7_controls_add()):
+ * switch on, 100 %, the colours unknown (all 0) until written */
+static void ae5_led_controls_add(struct creative_chip *chip)
+{
+	unsigned int i;
+
+	if (!ae9_is_ae5(chip) || !ae5_led)
+		return;
+	mutex_init(&chip->ae7.led_mutex);
+	INIT_DELAYED_WORK(&chip->ae7.led_work, ae5_led_work);
+	chip->ae7.led_on = true;
+	chip->ae7.led_pct = 100;
+	chip->ae7.led_inited = true;
+	for (i = 0; i < ARRAY_SIZE(ae5_led_controls); i++)
+		snd_ctl_add(chip->card, snd_ctl_new1(&ae5_led_controls[i], chip));
+	ae7_info(chip, "LEDs: controls in (ae5_led=1); the LEDs stay as they are until one is written\n");
+}
+
 static const struct snd_kcontrol_new ae7_controls[] = {
 	{
 		.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
@@ -1996,17 +2377,17 @@ static void creative_ae7_controls_add(struct creative_chip *chip)
 	chip->ae7.out_ctl = kc[2];
 	chip->ae7.gain_ctl = kc[3];
 	chip->ae7.filter_ctl = kc[4];
-	/* Direct Mode (the AE-5: 48-384 kHz). Not on the AE-5: Multipurpose
-	 * Input Select (its 30/28 = 0x3f picks the front-panel mic, not a line
-	 * in: the AE-7's would be wrong there) */
+	/* Direct Mode (the AE-5: 48-384 kHz); the input select and Line-In's
+	 * level (the AE-5's own switch: its 30/28 = 0x3f picks the front-panel
+	 * mic, its Line-In is the mic's converter in line mode; ae5_input()) */
 	if (ae9_ae7_mode >= AE7_MODE_DIRECT) {
 		chip->ae7.direct_ctl = snd_ctl_new1(&ae7_direct_control, chip);
 		if (snd_ctl_add(chip->card, chip->ae7.direct_ctl) < 0)
 			chip->ae7.direct_ctl = NULL;
-		if (!ae9_is_ae5(chip))
-			ae7_line_in_controls_add(chip);
+		ae7_line_in_controls_add(chip);
 	}
 	snd_ctl_add(chip->card, snd_ctl_new1(&ae7_lov_control, chip));	/* the AE-5's, the AE-7's (0.15) */
+	ae5_led_controls_add(chip);	/* the AE-5 with ae5_led=1 */
 	chip->answer_ctl = snd_ctl_new1(&answer_control, chip);
 	if (snd_ctl_add(chip->card, chip->answer_ctl) < 0)
 		chip->answer_ctl = NULL;
@@ -2034,7 +2415,7 @@ static void creative_ae7_unsol(struct creative_chip *chip, u32 res, u32 fl)
 
 	if ((fl & 0xf) != 1)
 		return;
-	for (i = 0; i < AE7_PLUGS; i++)
+	for (i = 0; i < ae7_plugs(chip); i++)
 		if (ae7_jacks[i].tag == tag)
 			bits |= BIT(i);
 	if (!bits)
@@ -2068,7 +2449,7 @@ static void ae7_plugs_read(struct creative_chip *chip)
 {
 	unsigned int bits = atomic_xchg(&chip->ae7.plug_pending, 0), i;
 
-	for (i = 0; i < AE7_PLUGS; i++) {
+	for (i = 0; i < ae7_plugs(chip); i++) {
 		struct snd_kcontrol *kc;
 		bool now, first;
 		u32 r = 0;
@@ -2094,7 +2475,7 @@ static void ae7_plugs_read(struct creative_chip *chip)
 			chip->ae7.plugs |= BIT(i);
 		else
 			chip->ae7.plugs &= ~BIT(i);
-		ae7_info(chip, "card %s jack: %s\n", ae7_jacks[i].name,
+		ae7_info(chip, "%s%s jack: %s\n", ae7_jacks[i].where, ae7_jack_name(chip, i),
 			 first ? (now ? "plugged (at load)" : "empty (at load)") :
 			 now ? "plugged" : "unplugged");
 		kc = READ_ONCE(chip->ae7.plug_ctl[i]);
@@ -2126,6 +2507,10 @@ static void creative_ae7_cancel_works(struct creative_chip *chip)
 		return;
 	WRITE_ONCE(chip->ae7.plug_armed, false);
 	cancel_delayed_work_sync(&chip->ae7.plug_work);
+	/* after hb_work (ae9_cancel_timed_works()), whose tick queues it; a put
+	 * after this finds the card suspended or unloading and leaves it owed */
+	if (chip->ae7.led_inited)
+		cancel_delayed_work_sync(&chip->ae7.led_work);
 }
 
 /* "Card ... Plugged" (read-only): the jack's pin sensed a plug at the last read */
@@ -2141,10 +2526,10 @@ static void ae7_plug_controls_add(struct creative_chip *chip)
 {
 	unsigned int i;
 
-	for (i = 0; i < AE7_PLUGS; i++) {
+	for (i = 0; i < ae7_plugs(chip); i++) {
 		const struct snd_kcontrol_new kn = {
 			.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
-			.name = ae7_jacks[i].ctl,
+			.name = ae7_jack_ctl(chip, i),
 			.access = SNDRV_CTL_ELEM_ACCESS_READ | SNDRV_CTL_ELEM_ACCESS_VOLATILE,
 			.info = snd_ctl_boolean_mono_info,
 			.get = ae7_plug_get,
@@ -2163,12 +2548,14 @@ static void ae7_plugs_show(struct seq_file *m, struct creative_chip *chip)
 {
 	unsigned int i;
 
-	seq_puts(m, "AE-7 jacks:");
-	for (i = 0; i < AE7_PLUGS; i++)
-		seq_printf(m, "%s %s %s", i ? "," : "", ae7_jacks[i].name,
+	seq_printf(m, "%s jacks:", ae7_short(chip));
+	for (i = 0; i < ae7_plugs(chip); i++)
+		seq_printf(m, "%s %s %s", i ? "," : "", ae7_jack_name(chip, i),
 			   !(chip->ae7.plugs_read & BIT(i)) ? "not read" :
 			   chip->ae7.plugs & BIT(i) ? "plugged" : "empty");
-	seq_printf(m, " (Center / Subwoofer: no sense); %u jack events (last 0x%08x), %u reads%s\n",
+	seq_printf(m, " (%s); %u jack events (last 0x%08x), %u reads%s\n",
+		   ae9_is_ae5(chip) ? "pin 0x10 = the front-panel headphone sense; the C/Sub jack's sense untested" :
+		   "Center / Subwoofer: no sense",
 		   chip->ae7.plug_events, chip->ae7.plug_last, chip->ae7.plug_reads,
 		   chip->ae7.plug_armed ? "" : "; not armed");
 }
@@ -2256,7 +2643,9 @@ static void creative_ae7_quiesce(struct creative_chip *chip)
  * resume_work() after a good bring-up: the start already re-applied the
  * output side; the mic's boost and level as the AE-9's resume sends them
  * (the start-up set Windows' boot values: step 1, +3 dB; the next
- * recording's level block then ends at the user's level); kit 11:
+ * recording's level block then ends at the user's level; the AE-5 with
+ * Line-In picked: 0 dB and Line-In's level, then the heartbeat's switch
+ * puts the card, which came up in Mic, back in Line-In); kit 11:
  * CrystalVoice as the AE-9's resume (the start-up sent its boot table,
  * switches off; resume_work() marked the presets unsent and the route out);
  * the mic monitor (resume_work() marked ADC 0x07 unbound)
@@ -2264,7 +2653,7 @@ static void creative_ae7_quiesce(struct creative_chip *chip)
 static void creative_ae7_resumed(struct creative_chip *chip)
 {
 	creative_ae9_mic_boost_apply(chip);
-	if (chip->mic_level != 99)
+	if (AE9_CAP_LEVEL(chip) != 99)
 		creative_ae9_mic_level_apply(chip);
 	if (chip->cv.on)
 		creative_ae9_cv_apply(chip);	/* takes path_mutex (the fx_lock op) */
@@ -2408,6 +2797,25 @@ static void creative_ae7_state_show(struct seq_file *m, struct creative_chip *ch
 		   chip->ae7.mute_owed ? "mute NOT confirmed (the heartbeat sends it again)" :
 		   chip->ae7.unmuted ? "unmuted" : "MUTED", chip->ae7.gate_blocks,
 		   chip->ae7.amp_hold ? ", headphone amp HELD OFF" : "", chip->ae7.selects);
+	if (ae9_is_ae5(chip)) {
+		static const char * const in[] = { "Microphone", "Line-In", "Front Microphone" };
+
+		seq_printf(m, "AE-5 input: Multipurpose Input Select %s (card holds %s); Mic Gain step %u sent as %u, level %u (Line-In %u, mic %u)\n",
+			   in[chip->ae7.input % ARRAY_SIZE(in)],
+			   chip->ae7.input_sent < 0 ? "unknown: switched at the next heartbeat or recording" :
+			   in[chip->ae7.input_sent % ARRAY_SIZE(in)],
+			   chip->mic_boost, AE9_MIC_BOOST(chip), AE9_CAP_LEVEL(chip), chip->ae7.line_level,
+			   chip->mic_level);
+		if (chip->ae7.sw_status < 0)
+			seq_puts(m, "AE-5 front-panel header: not read at the last start-up (30/f0 not answered)");
+		else
+			seq_printf(m, "AE-5 front-panel header: %s at the last start-up (30/f0 0x%02x; bit 2 clear = connected, Windows' reading)",
+				   chip->ae7.sw_status & SW_STATUS_FP_ABSENT ? "not connected" : "connected",
+				   chip->ae7.sw_status);
+		seq_printf(m, "; its headphone jack %s; it plays with Headphones selected (30/32 0x00, pin 0x10 0xc0)\n",
+			   !(chip->ae7.plugs_read & BIT(AE7_PLUGS)) ? "not read" :
+			   chip->ae7.plugs & BIT(AE7_PLUGS) ? "plugged" : "empty");
+	}
 	seq_printf(m, "%s: Line Out Virtualization Switch %s (in effect: %s; selected: %s)\n",
 		   ae9_is_ae5(chip) ? "AE-5" : "AE-7",
 		   chip->lo_virt ? "on" : "off", creative_ae7_lov_want(chip) ? "yes" : "no",
@@ -2453,6 +2861,15 @@ static void creative_ae7_state_show(struct seq_file *m, struct creative_chip *ch
 	seq_printf(m, "AE-7 optical mirror: SPDIF1_SOURCE %s (card holds %d); sends %u, failed %u\n",
 		   chip->ae7.src_want ? "1 (the DSP's mix)" : "0 (converter 0x05)",
 		   chip->ae7.src_sent, chip->ae7.src_sends, chip->ae7.src_fails);
+	if (ae9_is_ae5(chip) && !chip->ae7.led_inited)
+		seq_puts(m, "AE-5 LEDs: left alone (ae5_led=0)\n");
+	else if (ae9_is_ae5(chip))
+		seq_printf(m, "AE-5 LEDs: %s; switch %s, brightness %u%%, LED 0 %02x%02x%02x (R G B); frames sent %u, put off %u%s; global %d\n",
+			   chip->ae7.led_set ? "set by the controls" : "untouched (no control written yet)",
+			   chip->ae7.led_on ? "on" : "off", chip->ae7.led_pct, chip->ae7.led_rgb[0],
+			   chip->ae7.led_rgb[1], chip->ae7.led_rgb[2], chip->ae7.led_frames,
+			   chip->ae7.led_skips, chip->ae7.led_owed ? ", a frame owed" : "",
+			   READ_ONCE(ae5_led_global));
 	creative_ae7_pins_show(m, chip);
 	ae7_plugs_show(m, chip);
 	creative_ae7_remap_show(m, chip);

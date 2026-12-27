@@ -2,7 +2,7 @@
 # Copyright (c) 2026 3xHelix
 # Give the Sound Blaster AE-7 its own PipeWire profile set (stereo, 5.1, mic,
 # What U Hear: config/creative-ae7.conf) when snd-hda-codec-creative-ae9
-# drives it (experimental, opt-in: ae9-ae7-enable). Installed for everyone
+# drives it (experimental, opt-in: ae-ae7-enable). Installed for everyone
 # next to 89-ae9-pipewire.rules: DRIVERS== keeps it off an AE-7 that the
 # in-tree driver (snd_hda_intel + ca0132) runs, whose devices differ.
 # ID_MODEL_FROM_DATABASE (78-sound-card.rules imports it from the hwdb)

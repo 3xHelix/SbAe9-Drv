@@ -12,10 +12,10 @@
 #   /etc/dracut.conf.d/ae9-omit.conf
 #   /etc/udev/rules.d/89-ae9-pipewire.rules and the PipeWire profile set
 #   /usr/share/alsa-card-profile/mixer/profile-sets/creative-ae9.conf
-#   the AE-7's opt-in (ae9-ae7-enable): /etc/udev/rules.d/00-ae7-override.rules,
+#   the AE-7's opt-in (ae-ae7-enable): /etc/udev/rules.d/00-ae7-override.rules,
 #   /etc/modprobe.d/ae7-override.conf, its PipeWire rule and profile set,
 #   and the AE-7 test kits' files
-#   the AE-5's opt-in (ae9-ae5-enable): /etc/udev/rules.d/00-ae5-override.rules,
+#   the AE-5's opt-in (ae-ae5-enable): /etc/udev/rules.d/00-ae5-override.rules,
 #   /etc/modprobe.d/ae5-override.conf, its PipeWire rule and profile set
 #   the native DSD option files: /etc/modprobe.d/ae9-dsd.conf (pcm_dsd) and
 #   /etc/modprobe.d/ae9-ae7-dsd.conf (ae7_dsd), from SbAe9-SBC's switches
@@ -29,12 +29,12 @@
 # An AE-7 behind a Tsi381 bridge goes back to the stock drivers (their
 # ca0132 AE-7 support). Any other AE-7 is parked instead: snd_hda_intel
 # hangs the PC at boot on an AE-7 with an ASMedia bridge. That's
-# "ae9-ae7-enable --disable", run from the copy next to this script, which
+# "ae-ae7-enable --disable", run from the copy next to this script, which
 # writes /etc/udev/rules.d/00-ae7-park.rules and /etc/modprobe.d/ae7-park.conf
 # (they stay: the card gets no driver). --stock hands it to the stock
 # drivers anyway (and removes park files left from before).
 # The firmware in /lib/firmware, this source tree and the tools in
-# /usr/local/bin (with the extractors ae9-get-firmware needs) are left alone;
+# /usr/local/bin (with the extractors ae-get-firmware needs) are left alone;
 # "scripts/dkms-install.sh --remove" takes those tools out.
 #
 # Usage: sudo ./restore-stock-audio.sh [--stock]
@@ -55,9 +55,9 @@ if [ "$(id -u)" != "0" ]; then
     exit 1
 fi
 
-# the AE-7's on/off/park logic lives in ae9-ae7-enable: this tree's copy
+# the AE-7's on/off/park logic lives in ae-ae7-enable: this tree's copy
 # (an installed one may be older, or gone with the driver)
-AE7_ENABLE=$(cd "$(dirname "$0")" && pwd)/ae9-ae7-enable
+AE7_ENABLE=$(cd "$(dirname "$0")" && pwd)/ae-ae7-enable
 if [ ! -f "$AE7_ENABLE" ] || ! grep -q 'ae7-park' "$AE7_ENABLE"; then
     echo "ERROR: $AE7_ENABLE is missing or too old to park an AE-7: run this from the driver's source tree"
     exit 1
@@ -83,7 +83,7 @@ FILES=(
     # switches write them): pcm_dsd (the AE-9's, both cards) and ae7_dsd
     /etc/modprobe.d/ae9-dsd.conf
     /etc/modprobe.d/ae9-ae7-dsd.conf
-    # the Sound Blaster AE-7 (experimental): the opt-in ae9-ae7-enable makes
+    # the Sound Blaster AE-7 (experimental): the opt-in ae-ae7-enable makes
     # and the AE-7's PipeWire files (a source install's copies)
     /etc/udev/rules.d/00-ae7-override.rules
     /etc/modprobe.d/ae7-override.conf
@@ -95,7 +95,7 @@ FILES=(
     /usr/local/share/creative-ae9/ae7/00-ae7-override.rules
     /usr/local/share/creative-ae9/ae7/ae7-override.conf
     # the Sound BlasterX AE-5 / AE-5 Plus (experimental): the opt-in
-    # ae9-ae5-enable makes, and a source install's copies of it (nothing
+    # ae-ae5-enable makes, and a source install's copies of it (nothing
     # parked: the in-tree driver runs the AE-5)
     /etc/udev/rules.d/00-ae5-override.rules
     /etc/modprobe.d/ae5-override.conf
@@ -127,7 +127,7 @@ AE7_ARGS=(--disable)
 AE7_OUT=$(bash "$AE7_ENABLE" "${AE7_ARGS[@]}" 2>&1); AE7_RC=$?
 printf '%s\n' "$AE7_OUT" | sed 's/^/  /'
 if [ "$AE7_RC" != 0 ]; then
-    echo "ERROR: ae9-ae7-enable ${AE7_ARGS[*]} failed (exit $AE7_RC); nothing else removed"
+    echo "ERROR: ae-ae7-enable ${AE7_ARGS[*]} failed (exit $AE7_RC); nothing else removed"
     exit 1
 fi
 PARKED=0

@@ -129,7 +129,7 @@ CA0113's own I2S to the ES9038, bypassing the DSP). On by default since
 echo "options snd-hda-codec-creative-ae9 pcm_dsd=0" | sudo tee /etc/modprobe.d/ae9-dsd.conf
 ```
 
-then `ae9-reload` (or `echo 0 | sudo tee
+then `ae-reload` (or `echo 0 | sudo tee
 /sys/module/snd_hda_codec_creative_ae9/parameters/pcm_dsd` for this session).
 An `/etc/modprobe.d/ae9-dsd.conf` with `pcm_dsd=1` (from SbAe9-SBC's switch
 or 0.12.14's instructions) keeps it on, as before. **Turned it off with
@@ -228,19 +228,19 @@ Two stages, as in Windows.
 - **Headphone Profile:** Sound Blaster Command's 32 headphone curves
   (ATH-M50, HD 280 Pro, ...), active with Direct Mode off, headphones out
   and a 48 kHz stream; off on speakers. The curves are Creative's:
-  `ae9-get-firmware` installs them from Creative's installer.
+  `ae-get-firmware` installs them from Creative's installer.
 - **Your own headphone profiles:** up to four, made from a published
-  measurement of your headphones by `ae9-hp-profile` (AutoEQ's corrections,
+  measurement of your headphones by `ae-hp-profile` (AutoEQ's corrections,
   thousands of models), listed under their own names:
-  `sudo ae9-hp-profile add "Beyerdynamic DT 990 Pro" DT990` fetches the
+  `sudo ae-hp-profile add "Beyerdynamic DT 990 Pro" DT990` fetches the
   correction, saves `/lib/firmware/creative-ae9/hp/DT990.bin`
   (`/etc/firmware/...` on Fedora Atomic) and lists it as "Beyerdynamic DT 990
   Pro" (in SbAe9-SBC too); empty slots show as "Custom 1" to "Custom 4". Pick
   it there or with
   `amixer -c AE9 cset name='Headphone Profile' 'Beyerdynamic DT 990 Pro'`.
-  `ae9-hp-profile list` shows the slots, `sudo ae9-hp-profile remove DT990`
+  `ae-hp-profile list` shows the slots, `sudo ae-hp-profile remove DT990`
   frees one; `fetch`, `make` and `install` do the steps one by one
-  (`ae9-hp-profile --help` explains them; your own CSV of frequency and gain
+  (`ae-hp-profile --help` explains them; your own CSV of frequency and gain
   works too). The slots live in `/etc/modprobe.d/creative-ae9-hp.conf`
   (`hp_custom`) and change in the running driver at once (names: up to 40
   bytes, so fewer letters with accents). A profile loads once nothing has
@@ -416,10 +416,10 @@ Both ways, stereo, on the card's optical jacks.
   mode and in Direct Mode (48 and 44.1 kHz). Once, after a suspend, it was
   silent: 0.14.1 has a fix for that, not yet confirmed on a card.
 - **Dolby Digital / DTS passthrough** to a receiver:
-  `ae9-optical-passthrough movie.mkv` (needs ffmpeg, alsa-utils and
+  `ae-optical-passthrough movie.mkv` (needs ffmpeg, alsa-utils and
   `flock`; it sets the S/PDIF "non-audio" bit while it plays: `iecset -c
   <card> audio off`, the "IEC958 Playback Default" control on device 4).
-  Another card: `ae9-optical-passthrough movie.mkv hw:AE7,4` (or `hw:AE5,4`,
+  Another card: `ae-optical-passthrough movie.mkv hw:AE7,4` (or `hw:AE5,4`,
   or its number, `hw:2,4`; with only an AE-7 or an AE-5 in the PC that's
   the default); only that
   card's "Optical Out" output is paused, one run per card. Ctrl-C ends it
@@ -511,7 +511,9 @@ column); 128 or more is fine.
   answers that never landed, answers from the wrong codec, unreadable ring
   pointer reads, DMA buffers kept because a stream didn't stop (all 0 on a
   healthy card), then late ring answers, the longest wait for one (µs) and
-  the router's free slots (information), then late DAC I2C NACKs: DAC
+  the router's free slots (information; the AE-9 measures it every 30 s,
+  the AE-7 and AE-5 only when debugfs `state` is read, so there it reads
+  -1 until then), then late DAC I2C NACKs: DAC
   commands the DAC didn't acknowledge after start-up (0 on a healthy
   card; 0.12.17). Apps can follow it with `amixer events` (SbAe9-AudioMon
   0.4.11 shows all 9; older versions expect exactly 8 and show n/a).
@@ -521,7 +523,7 @@ column); 128 or more is fine.
   "Sound BlasterX AE-5 Plus"), for apps that show a
   card's own controls. It's a card control, not a mixer one:
   `amixer -c AE9 cget iface=CARD,name='Card Model'`.
-- **Reloading the driver:** `ae9-reload` stops what holds the card,
+- **Reloading the driver:** `ae-reload` stops what holds the card,
   reloads the driver and starts everything again; Sound Blaster Command
   and AudioMon let go of the card while it runs (see
   [Troubleshooting](TROUBLESHOOTING.md)).

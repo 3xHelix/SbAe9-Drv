@@ -234,11 +234,44 @@ int creative_ae9_sd_reset(struct creative_chip *chip, unsigned int base, u32 in,
 }
 
 /*
+ * The DMA fence (s3boun3t's AE-7 driver, ae7_pcm_fence(); every card since
+ * s3boun3t's fault-path report of 0.15.0, 2026-12-22): a stream engine
+ * whose stop isn't confirmed could go on reading from, or writing into,
+ * pages that are about to be freed or reused. Bus mastering off ends every
+ * DMA the card makes. The card counts as stopped answering first, under
+ * chip->lock: from then on no stream starts (creative_ae9_stream_start()
+ * looks under the same lock), so none can report a start after bus
+ * mastering went off (review s3boun3t 2026-12-01, #5). dma_fenced stays
+ * set: the card is dead until the driver is reloaded (probe turns bus
+ * mastering on again) or a bring-up's secondary bus reset has reset the
+ * whole card (core.c creative_ae9_hw_bringup()). Only on a failure; the
+ * caller logs.
+ */
+static void ae9_dma_fence(struct creative_chip *chip)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&chip->lock, flags);
+	WRITE_ONCE(chip->card_hung, true);
+	spin_unlock_irqrestore(&chip->lock, flags);
+	pci_clear_master(chip->pci);
+	WRITE_ONCE(chip->dma_fenced, true);
+	creative_ae9_dead_notify(chip);
+}
+
+/*
  * Before a BDL is freed: a stream whose engine didn't stop could still
- * fetch it (and then write wherever the recycled page points: IOMMU faults,
- * or memory corruption without an IOMMU). Keep it then, as hpeq_upload and
- * xfer_stream_stop do (a stuck stream is left alone, no reset): a small
- * leak until the next reboot (ultrareview 2, #7). True = free it.
+ * fetch it, and write into the audio pages ALSA frees next (IOMMU faults,
+ * or memory corruption without an IOMMU). Until 0.15.1 the BDL was kept
+ * (a small leak, ultrareview 2, #7) but the pages went anyway; now bus
+ * mastering goes off first (ae9_dma_fence()), and then both may go.
+ * This also covers remove(): snd_card_free() runs before win_shutdown()'s
+ * stream stop, controller reset and pci_clear_master(), and frees the
+ * preallocated pages, but it waits for every stream to be released first,
+ * and each release's hw_free (or creative_ae9_pcm_free() for a BDL still
+ * held) comes through here before its pages go (s3boun3t's fault-path
+ * report of 0.15.0, #2). Returns true (free it): always since then; the
+ * callers' check stays.
  * Only if the descriptor still points at THIS BDL: SD4 is also the DSP
  * firmware and overlay transfer stream (resume_work), and a playback closed
  * during a resume must not wait on or touch that transfer.
@@ -248,28 +281,42 @@ static bool ae9_bdl_may_free(struct creative_chip *chip, unsigned int base,
 			     dma_addr_t bdl, const char *what)
 {
 	void __iomem *sd = chip->hda_regs + base;
-	u32 lo = readl(sd + AZX_REG_SD_BDLPL), hi = readl(sd + AZX_REG_SD_BDLPU);
 	u32 want = lower_32_bits(bdl) & ~0x7fU, want_al = lower_32_bits(ALIGN(bdl, 128)) & ~0x7fU;
+	u32 lo, hi;
+	unsigned int i;
 
+	/* fenced already: nothing fetches any more */
+	if (READ_ONCE(chip->dma_fenced))
+		return true;
+	/*
+	 * Up to three tries: a single all-ones read (a bridge glitch) on a
+	 * card that works must not fence it; only one that stays unreadable
+	 * does. A healthy card reads right the first time (no extra reads).
+	 */
+	for (i = 0; i < 3; i++) {
+		lo = readl(sd + AZX_REG_SD_BDLPL);
+		hi = readl(sd + AZX_REG_SD_BDLPU);
+		if (lo != 0xffffffff && hi != 0xffffffff)
+			break;
+	}
 	if (lo == 0xffffffff || hi == 0xffffffff) {
 		/* off the bus: nothing can fetch it any more; else a bad read
-		 * (a bridge glitch): don't guess, keep it */
+		 * (a bridge glitch): whether the engine runs can't be told */
 		if (creative_ae9_gone(chip, what))
 			return true;
-		dev_warn_ratelimited(chip->dev, "dma: SD 0x%03x registers unreadable (%s): its BDL is kept, not freed (%d kept)\n",
-				     base, what, atomic_inc_return(&chip->bdl_leaks));
-		creative_ae9_health_notify(chip);
-		return false;
+		dev_err(chip->dev, "dma: SD 0x%03x registers unreadable (%s): bus mastering off before its BDL and buffer are freed; reload the driver\n",
+			base, what);
 	} else if (hi != upper_32_bits(bdl) ||
 		   ((lo & ~0x7fU) != want && (lo & ~0x7fU) != want_al)) {
 		return true;	/* the descriptor doesn't use this BDL */
 	} else if (ae9_sd_wait_stopped(chip, base, what)) {
 		return true;
+	} else {
+		dev_err(chip->dev, "dma: SD 0x%03x didn't stop (%s): bus mastering off before its BDL and buffer are freed; reload the driver\n",
+			base, what);
 	}
-	dev_warn_ratelimited(chip->dev, "dma: SD 0x%03x didn't stop (%s): its BDL is kept, not freed (%d kept)\n",
-			     base, what, atomic_inc_return(&chip->bdl_leaks));
-	creative_ae9_health_notify(chip);
-	return false;
+	ae9_dma_fence(chip);
+	return true;
 }
 
 /*
@@ -359,11 +406,17 @@ void creative_ae9_dma_dump(struct creative_chip *chip, const char *why)
  * unmapped addresses 4 s after the hang; the IOMMU blocked them). Clear
  * RUN and the stream interrupts on every descriptor; MMIO only, so it is
  * safe under corb_mutex. The PCMs are stopped from dead_work.
+ * A descriptor whose stop isn't confirmed (RUN still set after the wait,
+ * or a control register that reads all-ones on a card still on the bus)
+ * fences the card (ae9_dma_fence()): card_hung then means every engine
+ * stopped or bus mastering off, which creative_ae9_gone()'s card_hung
+ * shortcut, and so ae9_bdl_may_free(), take it to mean (s3boun3t's
+ * fault-path report of 0.15.0, #1).
  */
 void creative_ae9_dma_quiesce(struct creative_chip *chip)
 {
 	u16 g = readw(chip->hda_regs + AZX_REG_GCAP);
-	unsigned int n, i, stopped = 0;
+	unsigned int n, i, stopped = 0, stuck = 0;
 	unsigned long flags;
 	u32 ctl;
 
@@ -374,14 +427,21 @@ void creative_ae9_dma_quiesce(struct creative_chip *chip)
 		unsigned int base = 0x80 + i * 0x20;
 
 		ctl = readl(chip->hda_regs + base + AZX_REG_SD_CTL);
-		/* all ones: a bad read, nothing to write back */
-		if (ctl == ~0U || !(ctl & SD_CTL_DMA_START))
+		/* all ones: a bad read, nothing to write back; not known stopped */
+		if (ctl == ~0U) {
+			if (!chip->card_gone)
+				stuck |= 1u << i;
+			continue;
+		}
+		if (!(ctl & SD_CTL_DMA_START))
 			continue;
 		/* RUN, IOCE, FEIE, DEIE off */
 		writel(ctl & SD_CTL_WMASK & ~(SD_CTL_DMA_START | 0x1c),
 		       chip->hda_regs + base + AZX_REG_SD_CTL);
-		ae9_sd_wait_stopped(chip, base, "at the hang");
-		stopped |= 1u << i;
+		if (ae9_sd_wait_stopped(chip, base, "at the hang"))
+			stopped |= 1u << i;
+		else
+			stuck |= 1u << i;
 	}
 	/* no stream interrupts either (keep CIE/GIE for the controller);
 	 * chip->lock against a stream start's read-modify-write */
@@ -390,16 +450,26 @@ void creative_ae9_dma_quiesce(struct creative_chip *chip)
 	       chip->hda_regs + AZX_REG_INTCTL);
 	spin_unlock_irqrestore(&chip->lock, flags);
 	dev_err(chip->dev, "card stopped answering: stream DMA stopped (descriptors 0x%x)\n", stopped);
+	if (stuck) {
+		ae9_dma_fence(chip);
+		dev_err(chip->dev, "card stopped answering: stream DMA not seen stopped (descriptors 0x%x): bus mastering off\n",
+			stuck);
+	}
 }
 
 /*
  * Stop every stream descriptor that runs, its interrupts too, and wait for
  * each. Returns which: bit n = stream descriptor n. An all-ones control
  * register is a card off the bus or a bad read: nothing to write back.
+ * One whose stop isn't confirmed (RUN still set after the wait, or that
+ * bad read on a card still on the bus) isn't in it; it fences the card
+ * (ae9_dma_fence(); s3boun3t's fault-path report of 0.15.0, #1): at
+ * shutdown nothing else would stop it before the pages go, and before a
+ * bus reset the bring-up turns bus mastering on again after the reset.
  */
 unsigned int creative_ae9_sd_stop_running(struct creative_chip *chip, const char *why)
 {
-	unsigned int n, i, stopped = 0;
+	unsigned int n, i, stopped = 0, stuck = 0;
 	u32 ctl;
 
 	n = ae9_sd_count(creative_hda_readw(chip, AZX_REG_GCAP));
@@ -407,13 +477,25 @@ unsigned int creative_ae9_sd_stop_running(struct creative_chip *chip, const char
 		unsigned int base = 0x80 + i * 0x20;
 
 		ctl = creative_hda_readl(chip, base + AZX_REG_SD_CTL);
-		if (ctl == ~0U || !(ctl & SD_CTL_DMA_START))
+		if (ctl == ~0U) {
+			if (!chip->card_gone)
+				stuck |= BIT(i);
+			continue;
+		}
+		if (!(ctl & SD_CTL_DMA_START))
 			continue;
 		/* RUN, IOCE, FEIE, DEIE off */
 		creative_hda_writel(chip, base + AZX_REG_SD_CTL,
 				    ctl & SD_CTL_WMASK & ~(SD_CTL_DMA_START | 0x1c));
-		ae9_sd_wait_stopped(chip, base, why);
-		stopped |= BIT(i);
+		if (ae9_sd_wait_stopped(chip, base, why))
+			stopped |= BIT(i);
+		else
+			stuck |= BIT(i);
+	}
+	if (stuck) {
+		ae9_dma_fence(chip);
+		dev_err(chip->dev, "dma: stream DMA not seen stopped %s (descriptors 0x%x): bus mastering off\n",
+			why, stuck);
 	}
 	return stopped;
 }
@@ -2326,7 +2408,7 @@ static int creative_ae9_pcm_prepare(struct snd_pcm_substream *substream)
 	if (!chip->pcm_start_sent || chip->pcm_start_rate != runtime->rate ||
 	    chip->pcm_start_fmt != format || chip->pcm_start_dsd) {
 		creative_ae9_playback_seq(chip, true, runtime->rate, format);
-		if (chip->mic_level != 99)
+		if (AE9_CAP_LEVEL(chip) != 99)
 			creative_ae9_mic_level_apply(chip);
 		chip->pcm_start_sent = 1;
 		chip->pcm_start_rate = runtime->rate;
@@ -3148,45 +3230,71 @@ static snd_pcm_uframes_t ae9_cap_pos(struct ae9_cap_pos *cp, struct snd_pcm_runt
 }
 
 /*
- * The mic's recording start: its first AE9_CAP_BLANK() frames (3 ms) are
- * cleared in RAM before the position hands them out.
+ * The recording start of the DSP's outputs, the mic and What U Hear: the
+ * first AE9_CAP_BLANK() frames (5 ms) are cleared in RAM before the
+ * position hands them out.
  *
  * Every new mic recording (input stream 0, the DSP's output) begins with
  * ~0.8 ms of zeros, then ~1.5 ms of the PREVIOUS recording's last audio,
- * zeros again, and live input from 2.9 ms on (frame 277 at 96 kHz, 139 at
- * 48 kHz): frame for frame the same on the AE-9 and the AE-5, at both
- * rates, with any buffer size. The DSP's mic path sends it again (after a
- * DSP load, DSP junk instead), and this start's DMA writes it: ALSA clears
- * the buffer at hw_params, and the rear RCA input (no DSP, the same
- * position code) has none of it. At the old take's level (0.83 FS seen) it
- * is a click, and the end of whatever the last program recorded opens the
- * next one. Desk analysis 2026-12-21 of the 0.15 card takes (desk5
- * capstart); not new in 0.15. The AE-7's Line-In (ADC 0x08, the same
- * stream and pointer) gets the blank too: 3 ms, harmless.
+ * zeros again, and live input from 2.9 ms (96 kHz: tail 74-217, live from
+ * frame 277; 48 kHz: tail ~36-108, live by ~139): frame for frame the
+ * same on the AE-9 and the AE-5, with any buffer size. The firmware ends
+ * the mic graph with a 1.5 ms delay line (DSP module 0x40, 144 samples at
+ * the DSP's 96 kHz) that nothing clears, and no host message reaches it;
+ * Windows sends nothing more at a start or stop either (desk6 mic-flush).
+ * After a DSP load, DSP junk instead. This start's DMA writes it: ALSA
+ * clears the buffer at hw_params. At the old take's level (0.83 FS seen)
+ * it is a click, and the end of whatever the last program recorded opens
+ * the next one. Not new in 0.15. The AE-7's Line-In (ADC 0x08, the same
+ * stream and pointer) gets the blank too: 5 ms, harmless.
+ *
+ * What U Hear (codec 1 ADC 0x0a, the DSP's mix output; extra capture
+ * AE9_XCAP_WUH on all three cards) has the same: tail 67-138, live from
+ * frame 139 at 48 kHz, at the previous What U Hear take's level (AE-9 and
+ * AE-5 card takes after one that ended on audio; 0.15.1). Only that extra
+ * capture's trigger arms it: the rear RCA input and optical in don't go
+ * through the DSP and record from frame 0, so theirs is never armed.
  *
  * Frames below the position are in RAM (ae9_cap_pos()), and a program sees
  * them only once the pointer returns it: each call clears from where the
  * last one stopped up to the position, and the blank ends when it reaches
  * AE9_CAP_BLANK(). Only the trigger start arms it (a pause's release or a
  * resume goes on where it was). A position below what is already cleared
- * is a wrap (an xrun's lap): those frames are the next lap's, so the blank
- * ends unfinished. Live input lost: 11 frames at 96 kHz, 5 at 48 kHz.
+ * is a wrap: the rest of the blank up to the buffer's end goes out now and
+ * is cleared, the frames below the position are the next lap's.
+ *
+ * 5 ms, not 3 (0.15.1): in 11 of ~34 mic takes before 0.15.0-rc2 the whole
+ * start came later, by 64 frames at 48 kHz and 128 at 96 kHz (1.33 ms;
+ * desk6 mic-flush validation, rc1 96k take: tail 202-345, live from 401):
+ * the tail then runs to 3.6 ms and 3 ms let ~0.6 ms of it through. Cause
+ * unknown; none of the 12 rc2 takes had it. Live input lost: up to 2.1 ms
+ * (none when shifted past 5 ms; it never was, 4.2 ms at most).
  * (Recordings are S32_LE only: 0 is silence, as ALSA's own clear.)
  */
-#define AE9_CAP_BLANK(rate)	DIV_ROUND_UP((rate) * 3, 1000)
+#define AE9_CAP_BLANK(rate)	DIV_ROUND_UP((rate) * 5, 1000)
 
-static void ae9_cap_blank(struct ae9_cap_pos *cp, struct snd_pcm_runtime *rt, u32 p)
+static inline void ae9_cap_blank(struct ae9_cap_pos *cp, struct snd_pcm_runtime *rt, u32 p)
 {
 	u32 done = cp->blank & ~AE9_CAP_BLANK_ON;
 	u32 end, to;
 
 	if (!(cp->blank & AE9_CAP_BLANK_ON))
 		return;
-	if (p < done) {		/* wrapped: the next lap's frames */
+	end = min_t(u32, AE9_CAP_BLANK(rt->rate), rt->buffer_size - 1);
+	/*
+	 * Below what is cleared: the position wrapped. The frames from there
+	 * to the buffer's end are handed out now, this lap's: clear them up to
+	 * the blank's end, and stop (the frames below the position are the
+	 * next lap's). A buffer only a little longer than the blank, read at
+	 * period ends only, gets here: 96 kHz with 4 x 128 frames reads 384,
+	 * then 0, and 384-479 went out uncleared.
+	 */
+	if (p < done) {
+		if (end > done)
+			memset(rt->dma_area + frames_to_bytes(rt, done), 0, frames_to_bytes(rt, end - done));
 		cp->blank = 0;
 		return;
 	}
-	end = min_t(u32, AE9_CAP_BLANK(rt->rate), rt->buffer_size - 1);
 	to = min(p, end);
 	if (to > done)
 		memset(rt->dma_area + frames_to_bytes(rt, done), 0, frames_to_bytes(rt, to - done));
@@ -3537,8 +3645,11 @@ static int creative_ae9_xcap_trigger(struct snd_pcm_substream *substream, int cm
 	case SNDRV_PCM_TRIGGER_START:
 	case SNDRV_PCM_TRIGGER_PAUSE_RELEASE:
 	case SNDRV_PCM_TRIGGER_RESUME:
-		if (cmd == SNDRV_PCM_TRIGGER_START)
+		if (cmd == SNDRV_PCM_TRIGGER_START) {
 			ae9_cap_pos_reset(&st->pos);
+			/* ae9_cap_blank(): What U Hear only (the DSP's output) */
+			st->pos.blank = i == AE9_XCAP_WUH ? AE9_CAP_BLANK_ON : 0;
+		}
 		if (sil) {
 			st->sil_t0 = ktime_get();
 			st->sil_running = true;
@@ -3666,6 +3777,7 @@ creative_ae9_xcap_pointer(struct snd_pcm_substream *substream)
 	unsigned int i = ae9_xcap_idx(substream);
 	unsigned int base = ae9_xcaps[i].base;
 	struct ae9_xcap_state *st = &chip->xcap[i];
+	u32 p;
 
 	if (ae9_xcaps[i].signal_pin && st->no_signal) {
 		/* from elapsed time, not whole periods: PipeWire's timer
@@ -3677,8 +3789,10 @@ creative_ae9_xcap_pointer(struct snd_pcm_substream *substream)
 		return do_div(frames, substream->runtime->buffer_size);
 	}
 
-	return ae9_cap_pos(&st->pos, substream->runtime,
-			   readl(chip->hda_regs + base + AZX_REG_SD_LPIB));
+	p = ae9_cap_pos(&st->pos, substream->runtime,
+			readl(chip->hda_regs + base + AZX_REG_SD_LPIB));
+	ae9_cap_blank(&st->pos, substream->runtime, p);	/* armed for What U Hear only */
+	return p;
 }
 
 static const struct snd_pcm_ops creative_ae9_xcap_ops = {
@@ -3782,11 +3896,25 @@ void creative_ae9_pcm_fifo_show(struct seq_file *m, struct creative_chip *chip)
 	seq_putc(m, '\n');
 }
 
+#ifdef AE9_TEST
+/*
+ * The readahead file is in test builds only (make AE9_TEST=1): this
+ * controller keeps making DMA position writes for a moment after the
+ * position buffer's enable bit goes off, and after a stream restart with
+ * the buffer on its 48 kHz positions stay offset from LPIB, whatever we
+ * tried (2026-12-21: address back to 0 each read = IO_PAGE_FAULT at
+ * address 0 behind the Tsi381 bridge; one address kept = wrong readings;
+ * a new slot each read = no faults, readings flagged NOT VALID). Neither
+ * Windows (the HD Audio bus driver owns the controller; no write to
+ * DPLBASE in any capture) nor the kernel's own driver (LPIB positions for
+ * Creative's IDs) turns the buffer on, so a release build never does.
+ */
 /*
  * debugfs "readahead": how far the DMA is ahead of LPIB right now on the
  * playback streams that run, from the DMA position buffer (HD-Audio spec
  * 3.3.32: the controller writes each stream's DMA position to memory),
- * switched on for the ~30 ms this takes and off again. On demand only (the
+ * switched on for the ~30 ms this takes and off again (how, and why so:
+ * ae9_readahead_show()). On demand only (the
  * pcm_posbuf option measured it until 0.12.12): it checks SDnFIFOS against
  * the read-ahead at any format. Per stream: the least, mean and most bytes
  * ahead (samples where LPIB moved during the sample are left out), how many
@@ -3796,11 +3924,18 @@ void creative_ae9_pcm_fifo_show(struct seq_file *m, struct creative_chip *chip)
  * an upper bound of what's fetched.
  */
 #define AE9_RA_SAMPLES	4000
+/* one position array (8 bytes a stream, up to 32 streams; DPLBASE wants
+ * 128-byte alignment), and how many fit in the page */
+#define AE9_RA_SLOT	256
+#define AE9_RA_SLOTS	(PAGE_SIZE / AE9_RA_SLOT)
+/* past FIFOS + 1 by more than one 128-byte fetch at every sample: not a
+ * read-ahead */
+#define AE9_RA_MARGIN	128
 
 struct ae9_ra {
 	unsigned int base, cbl, idx, size;
 	const struct ae9_fifo *f;
-	bool run;
+	bool run, run_end;
 	unsigned int n, steady, above, moves;
 	u32 gmin, gmax, smin, smax, lmin, lmax, last_d, last_l;
 	u64 gsum;
@@ -3863,6 +3998,17 @@ static void ae9_ra_report(struct seq_file *m, const char *name, const struct ae9
 			   r->moves, r->smin, r->smax, r->lmin, r->lmax);
 	else
 		seq_printf(m, "  DMA position moved %u times\n", r->moves);
+	/* numbers that can't be a read-ahead are said so, not left to look
+	 * like one (0.15.0-rc4 printed "60848 bytes ahead", the position
+	 * 4688 bytes behind LPIB, after the stream restarted mid-read) */
+	if (!r->run_end)
+		seq_puts(m, "  NOT VALID: the stream stopped during the read: read again\n");
+	else if (r->steady < r->n / 4 * 3)
+		seq_printf(m, "  NOT VALID: only %u of %u samples steady (usually over 3200: the stream restarted during the read?): read again\n",
+			   r->steady, r->n);
+	if (r->gmin > r->size + AE9_RA_MARGIN)
+		seq_printf(m, "  NOT VALID: the DMA position was never within FIFOS + 1 + %u bytes of LPIB (least %u bytes ahead): the controller's position for this stream is off, read again\n",
+			   AE9_RA_MARGIN, r->gmin);
 }
 
 static int ae9_readahead_show(struct seq_file *m, void *v)
@@ -3906,13 +4052,47 @@ static int ae9_readahead_show(struct seq_file *m, void *v)
 		seq_puts(m, "no playback stream runs: start one, then read this again\n");
 		goto out;
 	}
-	posbuf = dma_alloc_coherent(chip->dev, sz, &dma, GFP_KERNEL);
-	if (!posbuf) {
-		ret = -ENOMEM;
-		goto out;
+	/*
+	 * The position buffer goes on and off with only its enable bit; the
+	 * address it points at is always one of this page's, kept for the
+	 * card's life (creative_chip.ra_posbuf), never 0 and never freed
+	 * while the controller can write. This controller makes a position
+	 * write after the enable bit is off, with the streams running: with
+	 * the address then set to 0 (here after each read until 0.15.0-rc2;
+	 * also with the bit cleared first and 1-2 ms between, rc3) one read
+	 * in two to three logged AMD-Vi IO_PAGE_FAULT address=0x0 on the
+	 * Tsi381 AE-9 (rc2 A/B session 4 of 6, rc3 hammer 40 of 60,
+	 * 2026-12-21); with the address kept (rc4) none in 60. Nobody else
+	 * turns it on on this controller: not Windows (HDAudBus: no 0x70/0x74
+	 * write in any capture; CtxHda reads the link position through
+	 * GetLinkPositionRegister, FUN_0001a040/FUN_0001a0e8), not the
+	 * in-tree driver (PRESET_CTHDA has POSFIX_LPIB, so use_posbuf stays
+	 * off; where it's used, the in-tree driver sets it once and clears
+	 * the address only at chip stop, the streams stopped).
+	 * Each read uses the next 256-byte slot of the page, so the address
+	 * is a new one every read as until rc3 (whose readings were all
+	 * right): with one address for every read (rc4) the position the
+	 * controller wrote sat a constant 4688, later 10328 and 20672 bytes
+	 * behind LPIB after the stream restarted during a read, for the
+	 * reads after it too. A late write from the read before lands in its
+	 * own slot, or in this one before the first sample (the 2-3 ms).
+	 */
+	if (!chip->ra_posbuf) {
+		chip->ra_posbuf = dmam_alloc_coherent(chip->dev, sz, &chip->ra_posbuf_dma, GFP_KERNEL);
+		if (!chip->ra_posbuf) {
+			ret = -ENOMEM;
+			goto out;
+		}
+		chip->ra_slot = AE9_RA_SLOTS - 1;
 	}
-	memset(posbuf, 0xff, PAGE_SIZE);
+	chip->ra_slot = (chip->ra_slot + 1) % AE9_RA_SLOTS;
+	posbuf = chip->ra_posbuf + chip->ra_slot * (AE9_RA_SLOT / sizeof(*posbuf));
+	dma = chip->ra_posbuf_dma + chip->ra_slot * AE9_RA_SLOT;
+	memset(chip->ra_posbuf, 0xff, PAGE_SIZE);
+	wmb();
 	creative_hda_writel(chip, AZX_REG_DPUBASE, upper_32_bits(dma));
+	creative_hda_writel(chip, AZX_REG_DPLBASE, lower_32_bits(dma));
+	creative_hda_readl(chip, AZX_REG_DPLBASE);
 	creative_hda_writel(chip, AZX_REG_DPLBASE, lower_32_bits(dma) | AZX_DPLBASE_ENABLE);
 	usleep_range(2000, 3000);
 	for (i = 0; i < AE9_RA_SAMPLES; i++) {
@@ -3923,13 +4103,12 @@ static int ae9_readahead_show(struct seq_file *m, void *v)
 		if (!(i % 128))
 			cond_resched();
 	}
-	/* off before the memory goes: the read-back completes after any
-	 * position write the controller made before it (PCI ordering) */
-	creative_hda_writel(chip, AZX_REG_DPLBASE, 0);
-	creative_hda_writel(chip, AZX_REG_DPUBASE, 0);
+	/* off: the enable bit only, the address kept (above) */
+	creative_hda_writel(chip, AZX_REG_DPLBASE, lower_32_bits(dma));
 	creative_hda_readl(chip, AZX_REG_DPLBASE);
-	usleep_range(1000, 2000);
-	dma_free_coherent(chip->dev, sz, posbuf, dma);
+	for (k = 0; k < 2; k++)
+		r[k].run_end = r[k].run &&
+			(readl(chip->hda_regs + r[k].base + AZX_REG_SD_CTL) & SD_CTL_DMA_START);
 	ae9_ra_report(m, "playback", &r[0]);
 	ae9_ra_report(m, "optical out", &r[1]);
 out:
@@ -3942,6 +4121,11 @@ void creative_ae9_pcm_debugfs(struct creative_chip *chip)
 {
 	debugfs_create_file("readahead", 0400, chip->dbg_dir, chip, &ae9_readahead_fops);
 }
+#else
+void creative_ae9_pcm_debugfs(struct creative_chip *chip)
+{
+}
+#endif
 
 static void creative_ae9_pcm_free(struct snd_pcm *pcm);
 

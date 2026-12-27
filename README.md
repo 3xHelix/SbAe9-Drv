@@ -9,18 +9,18 @@ this one does, by doing what Creative's Windows driver does, step by step.
 Since v0.13.0 it also runs the **Sound Blaster AE-7**, and since v0.15.0
 the **Sound BlasterX AE-5 / AE-5 Plus**, both experimental and opt-in.
 
-**Latest: v0.15.0** (2026-12-22) · [Changelog](CHANGELOG.md) ·
+**Latest: v0.15.1** (2026-12-26) · [Changelog](CHANGELOG.md) ·
 [Releases](https://github.com/3xHelix/SbAe9-Drv/releases) ·
 Pre-releases, tested on two AE-9s, three AE-7s and two AE-5 Plus cards;
-0.15.0's own card tests ran on an AE-9 (Tsi381 bridge) and two AE-5 Plus
-cards.
+0.15.1's own card tests ran on an AE-9 (Tsi381 bridge) and an AE-5 Plus
+(the AE-7's changes are the AE-5's code; an AE-7 session follows).
 
-**New in v0.15.0:** the Sound BlasterX AE-5 and AE-5 Plus (experimental,
-opt-in: `sudo ae9-ae5-enable`); Mic Monitor and Line Out Virtualization on
-the AE-7 (not yet tested on an AE-7); and for every card: no DMA
-descriptor across a 4 KiB boundary, no more clicks in 96/192 kHz
-recordings, mic recordings that start clean, and a router dump in
-debugfs. What changed is in the [changelog](CHANGELOG.md).
+**New in v0.15.1:** Direct Mode keeps the start of a track after a rate
+change on every card, and starts faster on the AE-9; the rear right
+speaker no longer goes silent in DSP mode after a start-up (issue #5); on
+the AE-5: Line-In, Front Microphone, the front-panel header's reports and
+the on-card LEDs (opt-in, `ae5_led=1`). What changed is in the
+[changelog](CHANGELOG.md).
 
 ## Sound BlasterX AE-5 / AE-5 Plus (experimental, since v0.15.0)
 
@@ -34,26 +34,30 @@ is guberis's). On those cards:
   EQ**, What U Hear.
 - **Optical out** and its mirror.
 - **The mic** with Voice Clarity and Noise Reduction, **Mic Monitor**, and
-  **Line Out Virtualization** (the Front jack side).
+  **Line Out Virtualization**.
+- **Line-In** and **Front Microphone** (Multipurpose Input Select), the
+  **front-panel header**'s headphones with a plug report, and the
+  **on-card LEDs** (opt-in, `ae5_led=1`) (since v0.15.1).
 - Its own PipeWire profile set, suspend/resume and driver reloads
-  (`ae9-reload`).
+  (`ae-reload`).
 
-Not yet: the original AE-5 (subsystem `0x0051`) is untested; the LEDs, the
-Line In mode and the front-panel header are not done (the kernel's driver
-keeps doing those). The kernel's own driver runs the AE-5 well, so this
+Not yet: the original AE-5 (subsystem `0x0051`) is untested; the RGB
+strip header is not done (the kernel's driver doesn't do it either). The
+kernel's own driver runs the AE-5 well, so this
 driver leaves an AE-5 alone until you turn it on:
 
 ```sh
-sudo ae9-ae5-enable      # then reboot
+sudo ae-ae5-enable      # then reboot
 ```
 
-`sudo ae9-ae5-enable --disable` gives the card back to the kernel's driver
+`sudo ae-ae5-enable --disable` gives the card back to the kernel's driver
 (nothing is parked), `--status` says which driver runs it. The Recon3D, Z
 and ZxR share the AE-5's PCI ID and are never taken.
 
 **Restarting into Windows:** after the kernel's driver, a warm restart
-leaves Windows' DSP mode gritty until the power supply is switched off;
-after this driver the restart is clean.
+can leave Windows' DSP mode gritty on some systems; shut down instead of
+restarting (the power supply can stay on). After this driver the restart
+is clean.
 [docs/AE5.md](docs/AE5.md#restarting-into-windows) has the details.
 
 Everything else (what works, checking it, going back, what to send when it
@@ -97,7 +101,7 @@ DSD64 stays opt-in (`ae7_dsd=1`) until it's tested on an ASMedia AE-7 too.
 The driver leaves an AE-7 alone until you turn it on:
 
 ```sh
-sudo ae9-ae7-enable      # then reboot
+sudo ae-ae7-enable      # then reboot
 ```
 
 **Careful:** the kernel's own driver has hung the PC at boot on every AE-7
@@ -169,8 +173,8 @@ Creative stops at DSD64 too. Those files still play, as PCM.
 - **[SbAe9-AudioMon](https://github.com/3xHelix/SbAe9-AudioMon)**: level
   meters for every AE-9 input and output, with a debug log.
 
-Driver v0.15.0 works with **SbAe9-SBC v0.31.0** and
-**SbAe9-AudioMon v0.5.5**. The AE-5 needs SbAe9-SBC v0.31.0 or later
+Driver v0.15.1 works with **SbAe9-SBC v0.32.0** and
+**SbAe9-AudioMon v0.5.8**. The AE-5 needs SbAe9-SBC v0.31.0 or later
 (older versions leave it alone). Older app versions still
 work on the AE-9, with fewer controls. The AE-7's native DSD has a switch
 in SbAe9-SBC v0.30.0 and later (Settings > Device), or use the module
@@ -194,10 +198,11 @@ doesn't meter DSD streams. Earlier pairings are in the
   XanMod 7.3 kernel) and one with the Tsi381 bridge (Fedora 45, kernel 7.4;
   headphones, DSP mode and Direct Mode so far). See [docs/AE7.md](docs/AE7.md).
 - **Sound BlasterX AE-5 / AE-5 Plus** (experimental, opt-in, from 0.15.0):
-  PCI `1102:0012`, subsystem `0x0051` / `0x0191`; `sudo ae9-ae5-enable`.
+  PCI `1102:0012`, subsystem `0x0051` / `0x0191`; `sudo ae-ae5-enable`.
   Tested on two AE-5 Plus cards (the developer's on Fedora 45, kernel 7.3,
-  suspend/resume included); the original AE-5, the LEDs, Line In mode and
-  the front-panel header not yet.
+  suspend/resume included; Line-In, Front Microphone, the front-panel
+  header and the on-card LEDs since 0.15.1); the original AE-5 and the RGB
+  strip header not yet.
   See [docs/AE5.md](docs/AE5.md).
 
 To see which bridge your card has:
@@ -284,20 +289,20 @@ other way round.
 ## Firmware
 
 The DSP firmware is Creative's, so it isn't in this repository or the
-packages. `ae9-get-firmware` takes it from Creative's own installer for the
+packages. `ae-get-firmware` takes it from Creative's own installer for the
 AE-9, **Sound Blaster Command + driver** (`AECMDMasterInstaller_3.4.92.00.exe`,
 from Creative's AE-9 support page). The installer is only unpacked, never
 run; it needs `innoextract`.
 
 ```sh
-sudo ae9-get-firmware ~/Downloads/AECMDMasterInstaller_3.4.92.00.exe
+sudo ae-get-firmware ~/Downloads/AECMDMasterInstaller_3.4.92.00.exe
 ```
 
 It installs the DSP image and the AE-9 overlay (checked against the size and
 SHA-256 of the firmware this driver is tested with: `90ba1de2…` and `ecc0740b…`) plus Sound Blaster Command's 32
 headphone profiles. It also takes an unpacked installer folder, the AE-Series
 driver installer on its own, or just `CtxHda.sys` from a Windows install.
-`ae9-get-firmware --check` shows what's installed. The AE-7 uses the same
+`ae-get-firmware --check` shows what's installed. The AE-7 uses the same
 files. (The `ctefx-desktop.bin` in linux-firmware is a different image, for
 the kernel's own driver.)
 
@@ -326,11 +331,11 @@ Clarity, optical, low latency): **[docs/USING.md](docs/USING.md)**.
 
 ## If something goes wrong
 
-- **Reload the driver:** `ae9-reload`. It stops what holds the card, reloads
+- **Reload the driver:** `ae-reload`. It stops what holds the card, reloads
   the driver and starts everything again.
 - **Power off fully** if it says the card didn't start, or the card is dark:
   PSU off (or unplug) for 15-30 s. A warm reboot isn't enough.
-- **Report it:** `ae9-full-dump --report` saves a read-only report
+- **Report it:** `ae-full-dump --report` saves a read-only report
   (in `~/ae9-dumps/`) and one `.tar.gz` of it to attach to
   an [issue](https://github.com/3xHelix/SbAe9-Drv/issues). It can run while
   audio plays.
@@ -360,7 +365,7 @@ This driver stands on other people's work:
 - **[verzic/sb-ae9](https://github.com/verzic/sb-ae9)**: the first
   out-of-tree AE-9 driver, which showed the card could work on Linux.
 - **[DarkNikGr/sb-ae9](https://github.com/DarkNikGr/sb-ae9)**: optical
-  S/PDIF routing, the stream 0x05 setup, the reverse-engineering notes on
+  S/PDIF routing, the stream 0x05 setup, the notes on
   the head unit's serial link, the DAC filters, and the ASMedia bridge's
   register-write lockup (the key to the ASMedia fix).
 - **[s3boun3t](https://github.com/s3boun3t)**
@@ -406,9 +411,9 @@ if you share it, share the source too, under the same terms.
 `ca0132_regs.h` comes from the kernel's CA0132 driver unchanged; code
 adapted from it and from the projects under Credits keeps their copyright
 notices. The DSP firmware is Creative's and is not part of this repository:
-`ae9-get-firmware` takes it from your own copy of Creative's installer.
+`ae-get-firmware` takes it from your own copy of Creative's installer.
 
 ## Disclaimer
 
-Experimental and reverse-engineered. Use at your own risk. Not affiliated
+Experimental, built from Windows captures and card tests. Use at your own risk. Not affiliated
 with Creative.

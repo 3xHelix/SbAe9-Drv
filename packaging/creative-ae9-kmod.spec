@@ -3,14 +3,14 @@
 # akmod for the Creative Sound Blaster AE-9 driver: akmods rebuilds the module
 # for every new kernel on the user's machine (also on Fedora Atomic, through
 # rpm-ostree). The firmware is Creative's and not included: see
-# ae9-get-firmware in the creative-ae9 package.
+# ae-get-firmware in the creative-ae9 package.
 %global buildforkernels akmod
 %global debug_package %{nil}
 %global kmod_name creative-ae9
 %global srcname SbAe9-Drv
 
 Name:           %{kmod_name}-kmod
-Version:        0.15.0
+Version:        0.15.1
 Release:        1%{?dist}
 Summary:        Kernel module for the Creative Sound Blaster AE-9
 License:        GPL-2.0-or-later
@@ -31,9 +31,9 @@ DSP and the ACM head unit): playback up to 384 kHz, 5.1, SBX effects through
 the DSP, recording, optical in/out, What U Hear, and the head unit's display,
 knob and buttons. Works behind both bridges the card ships with (IDT and
 ASMedia).
-Sound Blaster AE-7 support (experimental, opt-in: ae9-ae7-enable in the
+Sound Blaster AE-7 support (experimental, opt-in: ae-ae7-enable in the
 creative-ae9 package) and Sound BlasterX AE-5 / AE-5 Plus support
-(experimental, opt-in: ae9-ae5-enable in the creative-ae9 package).
+(experimental, opt-in: ae-ae5-enable in the creative-ae9 package).
 
 This package contains the kmod module (snd-hda-codec-creative-ae9).
 
@@ -58,6 +58,13 @@ done
 %{?akmod_install}
 
 %changelog
+* Sat Dec 26 2026 3xHelix <86426476+3xHelix@users.noreply.github.com> - 0.15.1-1
+- Driver 0.15.1: Direct Mode keeps the start of a track after a rate
+  change (all cards) and starts faster on the AE-9; issue #5 fixed (rear
+  right silent in DSP mode after a start-up); AE-5: Line-In, Front
+  Microphone, front-panel header reports, on-card LEDs (opt-in, ae5_led=1);
+  commands renamed ae-* (ae9-* still work) (see CHANGELOG)
+
 * Tue Dec 22 2026 3xHelix <86426476+3xHelix@users.noreply.github.com> - 0.15.0-1
 - Driver 0.15.0: Sound BlasterX AE-5 / AE-5 Plus support (experimental,
   opt-in: ae9-ae5-enable); AE-7 Mic Monitor and Line Out Virtualization;

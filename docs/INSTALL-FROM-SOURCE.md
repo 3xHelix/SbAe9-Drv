@@ -15,7 +15,7 @@ Reboot after setup. A full power-off (PSU off) is the safest first start.
 
 ## 1. Firmware
 
-Same as with the packages: `sudo scripts/ae9-get-firmware.sh
+Same as with the packages: `sudo scripts/ae-get-firmware.sh
 ~/Downloads/AECMDMasterInstaller_3.4.92.00.exe` from this repository (see the
 [README](../README.md#firmware)).
 
@@ -53,13 +53,13 @@ sudo scripts/dkms-install.sh
 Run the script again after updating the driver source (it replaces the old
 version). It also:
 
-- puts the command-line tools (`ae9-reload`, `ae9-hp-profile`,
-  `ae9-full-dump`, `ae9-get-firmware`, `ae9-ae7-enable`, `ae9-ae5-enable` and the others the packages install) in
-  `/usr/local/bin`; SbAe9-SBC's "Make custom profile…" needs `ae9-hp-profile`;
-- puts the firmware extractors `ae9-get-firmware` uses in
+- puts the command-line tools (`ae-reload`, `ae-hp-profile`,
+  `ae-full-dump`, `ae-get-firmware`, `ae-ae7-enable`, `ae-ae5-enable` and the others the packages install) in
+  `/usr/local/bin`; SbAe9-SBC's "Make custom profile…" needs `ae-hp-profile`;
+- puts the firmware extractors `ae-get-firmware` uses in
   `/usr/local/share/creative-ae9/` (since 0.13.1), and the AE-7's and AE-5's
-  opt-in files (`ae7/`, `ae5/` there) that `ae9-ae7-enable` and
-  `ae9-ae5-enable` copy to `/etc`;
+  opt-in files (`ae7/`, `ae5/` there) that `ae-ae7-enable` and
+  `ae-ae5-enable` copy to `/etc`;
 - installs `/etc/modules-load.d/creative-ae9.conf` (since 0.12.10), so the
   driver loads early at boot as with the packages (an existing file is left
   alone).
@@ -89,8 +89,8 @@ clang-built kernel"). The kernel's own make needs `LLVM=1` added (or
 `LLVM=-21` for a clang only installed as `clang-21`).
 
 Redo both after every code change and kernel update. For the tools:
-`sudo install -m755 scripts/ae9-hp-profile /usr/local/bin/` (and the same for
-`scripts/ae9-reload.sh` as `ae9-reload`).
+`sudo install -m755 scripts/ae-hp-profile /usr/local/bin/` (and the same for
+`scripts/ae-reload.sh` as `ae-reload`).
 
 ### One install method per machine
 
@@ -131,11 +131,11 @@ sudo dracut -f
 The files above hand over the AE-9 only. An AE-7 needs two more, which the
 driver ships inactive: `00-ae7-override.rules` (hands the AE-7 to this
 driver) and `ae7-override.conf` (the `ae7=1` option, plus the same
-fallback as `ae9-override.conf`). `ae9-ae7-enable` puts them in
+fallback as `ae9-override.conf`). `ae-ae7-enable` puts them in
 `/etc/udev/rules.d/` and `/etc/modprobe.d/`:
 
 ```sh
-sudo ae9-ae7-enable            # then reboot; --status shows what's installed, --disable takes them out
+sudo ae-ae7-enable            # then reboot; --status shows what's installed, --disable takes them out
 ```
 
 `--disable` hands an AE-7 back to the kernel's driver only behind a Tsi381
@@ -153,11 +153,11 @@ has the groundwork for two, not tested together yet).
 
 The AE-5 has its own pair, also shipped inactive: `00-ae5-override.rules`
 (hands the AE-5 to this driver) and `ae5-override.conf` (the `ae5=1`
-option, plus the same fallback). `ae9-ae5-enable` puts them in
+option, plus the same fallback). `ae-ae5-enable` puts them in
 `/etc/udev/rules.d/` and `/etc/modprobe.d/`:
 
 ```sh
-sudo ae9-ae5-enable            # then reboot; --status shows what's installed, --disable takes them out
+sudo ae-ae5-enable            # then reboot; --status shows what's installed, --disable takes them out
 ```
 
 `--disable` gives the AE-5 back to the kernel's driver (nothing is
@@ -203,10 +203,10 @@ reload behave close to a cold start, which is good for a quick check of a new
 build. It can disrupt streams, though, so reboot for good measure before
 trusting the results.
 
-`ae9-reload` reloads in one go: it stops PipeWire, WirePlumber, the AE-9
+`ae-reload` reloads in one go: it stops PipeWire, WirePlumber, the AE-9
 helper services and alsa-state, reloads the driver, waits for the card and
 starts them again; anything else still holding the card is listed
-(`ae9-reload --check` only shows it). If the card's DSP won't start again, it
+(`ae-reload --check` only shows it). If the card's DSP won't start again, it
 says so: only a power-off helps then. By hand:
 
 ```sh

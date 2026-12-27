@@ -7,6 +7,232 @@ three cards: two with an ASMedia bridge, one with a Tsi381).
 Since 0.15.0 also the Sound BlasterX AE-5 and AE-5 Plus, experimental and
 opt-in (tested on two AE-5 Plus cards).
 
+## 0.15.1 (2026-12-26)
+
+Direct Mode keeps the start of a track on all three cards, faster Direct
+Mode starts on the AE-9, a fix for issue #5 (the rear right speaker silent
+in DSP mode after a start-up), and on the AE-5 Line-In, Front Microphone,
+the front-panel header's reports and the on-card LEDs (opt-in). Card-tested
+on the developer's AE-9 and AE-5 Plus. The changes for the AE-7 in this
+release are the same code as the AE-5's and were tested on the AE-5; an
+AE-7 card session follows.
+
+Works with **SbAe9-SBC v0.32.0** and **SbAe9-AudioMon v0.5.8**.
+
+### Sound Blaster AE-9
+- **Direct Mode no longer cuts off the start of a track at 44.1, 88.2
+  and 176.4 kHz.** These rates reach the card's DAC over an internal
+  S/PDIF link, and the driver rebuilt that link at every stream start, so
+  the DAC lost its input and stayed silent until it locked again: up to
+  0.8 s of the track was lost after a rate change, and some of it even
+  when the rate stayed the same. The driver now keeps the link between
+  streams at the same rate, as Windows does, and after a rate change it
+  waits for the DAC to lock before the stream starts (one more read when
+  it already is). The start now plays in full; after a change into the
+  44.1 kHz family it begins about half a second later instead. New
+  option `dac_lock_wait_ms` (default 1000, at most 2000; 0 = don't wait).
+  Checked on an AE-9 with a cable loop and by ear (six beeps at the start
+  of a 44.1 kHz file: 3 heard before, 6 after).
+- **Faster stream starts in Direct Mode after a rate or output change.**
+  The driver sent the DAC's full list of 12 settings (13 at 44.1 kHz) at
+  every such start, about a quarter of a second of commands. It now
+  sends them the way Windows does: the output settings only when the
+  output changed, and at a rate change only the DAC's input and sync
+  settings (2 or 3 commands), after the new clock. A start after a rate
+  change now takes about 0.1 s at 96 kHz and 0.17 s at 48 kHz, instead
+  of about 0.35 s (measured on an AE-9: 93 vs 336 ms, 166 vs 371 ms);
+  after a change into 44.1 kHz about 0.6 s instead of 1.1 s, most of it
+  the DAC's own lock (above). This also helps players that react badly
+  to a slow start (VLC could drop half a second near the start of the
+  first track after a rate change); VLC can still do it at 384 kHz,
+  where opening the device takes longer by itself. New option
+  `dac_start_win` (default 1; 0 = the old way).
+
+- **Rear Right could go silent in DSP mode after a start-up, a resume
+  from suspend or a reload** (issue #5, reported by AODSK451). With Direct
+  Mode off one speaker (the rear right every time) stayed silent, through
+  Direct Mode round trips, Speaker Config changes and its own level, until
+  the driver was reloaded; Direct Mode still played it. At every start-up
+  the card's own controller passes each output's first volume to the DSP
+  as a mute and then an unmute, and when the DSP is busy it can drop the
+  unmute without telling anyone, so that output stayed muted inside the
+  DSP. The driver now checks the DSP's six speaker volumes after each
+  start-up and sets a stuck one back to 0 dB, with a kernel warning
+  ("AE-9: the DSP's speaker volume of RR -200 dB after the start-up ...
+  now 0 dB"; see [Troubleshooting](docs/TROUBLESHOOTING.md#known-issues)),
+  and it now waits for the card to pass on each of those first volumes
+  before it sends the next one. Checked on an AE-9: 31 start-ups (20
+  reloads, 10 suspend/resume cycles and the install reload) hit it 7
+  times, always the rear right, and the check set it back each time; the
+  rear right played after every start-up.
+
+- The kernel log no longer says "SBX: the DSP's input path is not active
+  in the router: no audio in DSP mode" when a playing stream switches to
+  DSP mode and plays fine. It was a false alarm (the check read the router
+  before the router chip had finished; noted as known since 0.12.12). The
+  warning still shows when DSP mode is up and the path really is missing.
+
+### Sound Blaster AE-9 and AE-7
+- Headphone profiles: the right ear played one sample (21 µs at 48 kHz)
+  ahead of the left, with every profile, Creative's and custom ones. The
+  card's DSP keeps 513 coefficients per ear, and the profile files (512
+  per ear) were sent as they are, as Windows does: the left ear took the
+  right ear's first coefficient as its last one, and the right ear started
+  one coefficient in. The driver now lays them out the way the DSP reads
+  them, in the same upload. Found by Kyrandar in the DSP firmware; checked
+  on an AE-9 with impulse profiles and a cable loop (right ear 1.0 sample
+  early before, 0.0 after).
+
+### Sound Blaster AE-7 and AE-5
+- **Direct Mode no longer cuts off the start of a track after a change
+  into 44.1 or 88.2 kHz.** As on the AE-9, these rates reach the DAC
+  over an internal S/PDIF link, and after a rate change the DAC needs a
+  moment to lock to it. The AE-5 played the first part of the track into
+  a DAC that hadn't locked yet (one of six beeps at the start of a
+  44.1 kHz file was missing), and the AE-7 kept its DAC muted until the
+  lock while the track already played. The driver now waits for the lock
+  before the stream starts, with the AE-9's option `dac_lock_wait_ms`
+  (default 1000, at most 2000; 0 = don't wait), so the track plays in full
+  and starts a little later instead. Both cards already kept the link
+  between streams at the same rate and sent only the DAC's input settings
+  at a rate change, as Windows does, so nothing else changes there.
+  Checked on the developer's AE-5 Plus by ear: six beeps at the start of
+  a 44.1 kHz file after a change from 48 kHz, 5 heard before, 6 after; the
+  DAC locked about 0.1 s after the link was set up. Not yet checked on an
+  AE-7.
+- **Plug reports after a rare start-up repair.** When the start-up has to
+  run its repair step (the recovery cycle; on the AE-5 seen twice in about
+  35 start-ups), plug reports from the card's Front and Rear jacks, and on
+  the AE-5 from the front-panel headphone jack, could stop until the next
+  start-up (resume or driver reload). Fixed: the start-up sets those jacks
+  up again after the repair. Found in a code review; the repair didn't
+  run during the card tests since, so the fix itself hasn't been seen on
+  a card yet.
+
+### Sound BlasterX AE-5 / AE-5 Plus
+- **Line-In and Front Microphone** ("Multipurpose Input Select":
+  Microphone, Line-In, Front Microphone, as in Creative's AE-5 guide).
+  Line-In records the card's Mic In / Line In jack at line level in
+  stereo, at 44.1, 48 and 96 kHz, with Mic Gain held at 0 dB and without
+  Voice Clarity or Noise Reduction (it stays clean stereo with them on);
+  its level is "Line-In Capture Volume". The jack's mic bias is off in
+  Line-In, as Windows does it (seen in a capture), so a line source gets
+  no DC from it; the level then matches what Windows records from the
+  same source (-44.3 dBFS against -44.7 with the bias on). Front
+  Microphone records the mic jack on the case's front panel, through the
+  card's front-panel header; Mic Gain and Voice Clarity work on it. The
+  choice can't be changed while something records (Windows switches
+  anyway and stops the recording), and it stays after suspend / resume
+  and a driver reload, the mic bias setting too. Mic Monitor plays the
+  mic only: with Line-In selected it is silent.
+- **The front-panel header:** the kernel log says at start-up whether a
+  cable is on the header ("front-panel header: connected" or "not
+  connected", both checked), and logs every plug in the front headphone
+  jack; the new read-only control "Front Panel Headphone Plugged" shows
+  it. The front headphones already played with Headphones selected,
+  together with the card's own headphone jack, and are silent with
+  Speakers, as in Windows (seen in a capture). A front plug changes
+  nothing else: the output doesn't switch (as in Windows) and the card's
+  own headphone jack keeps playing. The Center/Sub jack has no plug sense
+  on the card.
+- **The card's headphone jack has its AE-5 name:** Creative's AE-5 guide
+  calls it the "Headphone Jack" (the AE-7's is "Headphone / Headset-out").
+  Its read-only control is now **"Card Headphone Plugged"** (was "Card
+  Headphone Headset-out Plugged" in 0.15.0) and the kernel log says "AE-5:
+  card Headphone jack: plugged". The AE-7 keeps its names.
+- Line Out Virtualization: the headphone jack's muting is now checked on
+  the card (it goes silent while the Front jack plays the virtualized
+  mix). Headphones on the case's front panel keep playing then, as in
+  Windows (seen in a capture).
+- Headphone profiles checked on the card by ear (2026-12-26).
+- The start-up line lists all six Direct Mode rates (it named four).
+- **Restarting into Windows after the kernel's driver:** on some
+  systems a Restart from Linux into Windows, after the kernel's own
+  driver (ca0132) ran the AE-5, leaves Windows' DSP mode gritty or the
+  card not starting. A plain Shut down (the power supply can stay on)
+  clears it, and so does one boot with this driver
+  ([docs/AE5.md](docs/AE5.md#restarting-into-windows)). After this
+  driver, Restart into Windows is clean.
+- **The on-card LEDs, opt-in.** With the new option `ae5_led=1` the AE-5
+  gets three controls for the five LEDs behind its logo: `AE-5 On-Card
+  LEDs` (red, green, blue for each LED, the same name and layout as the
+  kernel's driver; LED 0 is the one farthest from the bracket), `LED
+  Switch` and `LED Brightness` (0-100 %). Example (all five blue):
+  `amixer -c AE5 cset iface=CARD,name='AE-5 On-Card LEDs' 0,0,255,0,0,255,0,0,255,0,0,255,0,0,255`.
+  The driver doesn't touch the LEDs until one of the controls changes, so
+  they keep their power-on red, or the colour Windows left, until then.
+  A colour you set is saved with the other mixer settings (alsactl), so it
+  comes back at every boot, and the driver sends it again after a resume;
+  a warm reboot keeps it. Without the option (the default) nothing
+  changes: no controls, the LEDs are never written. A second option,
+  `ae5_led_global` (debug), sets the LEDs' own brightness field (0-31;
+  Windows always uses 31). Tested on an AE-5 Plus: colours, brightness
+  and the switch, music playing clean while the brightness moved,
+  suspend/resume and a driver reload. The LED strip header is still not
+  supported.
+- All of the above tested on the developer's AE-5 Plus (2026-12-24 to
+  12-26).
+
+### All cards
+- **Mic and What U Hear recordings: the start blank now covers its full
+  5 ms with any recording buffer of 5 ms or more.** With a buffer only a
+  little longer than 5 ms (for example 96 kHz with four 128-frame
+  periods), read only at period ends, the blank stopped early when the
+  buffer wrapped, and part of the DSP's start-up residue came through (a
+  quiet, fading tail, -77 dBFS at most; not the previous recording).
+  Found by the 0.15.1 test builds' card tests. Normal PipeWire use
+  wasn't affected. A buffer shorter than 5 ms (What U Hear at 96 kHz with
+  the smallest periods) still has only its first lap silenced.
+- **What U Hear recordings no longer start with ~1.5 ms of the previous
+  What U Hear recording.** The 0.15.0 notes said What U Hear never had
+  this; it did. The card's DSP holds the last ~1.5 ms of a What U Hear
+  recording and plays it at the start of the next one, as it does for
+  the mic, so a recording made right after one that ended on sound began
+  with a short piece of that sound. The driver now silences the first
+  5 ms of each What U Hear recording too, as it does for the mic (below).
+  The rear RCA input and optical in don't go through the DSP, never had
+  it and are unchanged.
+- **The mic's start blank is 5 ms now (3 ms in 0.15.0).** In 11 of
+  about 34 test recordings from before 0.15.0's final test build, the
+  leftover piece of the previous recording came 1.3 ms later than usual
+  and ran to 3.6 ms, so 3 ms would have let the last ~0.6 ms of it
+  through. The cause is unknown and none of the 12 recordings on 0.15.0's
+  final test build showed it; 5 ms covers it either way. The cost is up to 2 ms more silence at the very start of a
+  recording. The AE-7's Line-In goes through the same path and gets the
+  same blank.
+- debugfs `readahead` (a test tool that turns the card's DMA position
+  buffer on for a moment) is now in test builds only (`make AE9_TEST=1`).
+  The card makes one more position write just after the buffer is turned
+  off: on an AE-9 behind a Tsi381 bridge that write went to address 0,
+  which the IOMMU blocked (`AMD-Vi: IO_PAGE_FAULT ... address=0x0`, about
+  one read in two). Neither Windows nor the kernel's own driver ever turns
+  this buffer on for these cards, so a release build doesn't either. In a
+  test build it no longer writes to address 0 and marks a read whose
+  numbers can't be trusted (a stream restarting during it) as NOT VALID.
+  Playback was never affected.
+- **New command names for all three cards:** the commands that work on the
+  AE-9, AE-7 and AE-5 now start with `ae-` instead of `ae9-`:
+  `ae-full-dump`, `ae-reload`, `ae-get-firmware`, `ae-hp-profile`,
+  `ae-optical-passthrough`, `ae-ae7-enable` and `ae-ae5-enable` (in a
+  source checkout: `scripts/ae-full-dump.sh`, `scripts/ae-reload.sh`, ...).
+  They work as before. The old `ae9-` names still work in 0.15.1 (they run
+  the new commands) and will be removed in a later release, so please
+  switch scripts and shortcuts to the new names. `ae9-dsp-snapshot` and
+  `ae9-read-stress` keep their names: they are for the AE-9 only.
+- Safer handling of a card that stops responding (from s3boun3t's review
+  of the error paths). If a playback or recording stream won't stop when
+  it is closed, at the driver's unload, or after the card stops answering,
+  the driver now turns the card's memory access off before it frees the
+  stream's audio buffer, so a stuck card can't keep writing into memory
+  the system has given to something else. Until now only the AE-7/AE-5
+  playback did this. The card then counts as not answering until the
+  driver is reloaded (`ae-reload`), as on the AE-7 before. A failed
+  driver load now also turns the card's memory access off before its
+  buffers are freed, and a rare race between closing a stream and the
+  Speaker Config follow (surround=1) is gone. None of this changes
+  anything on a card that works normally: no stuck stream has ever been
+  seen.
+
 ## 0.15.0 (2026-12-22)
 The Sound BlasterX AE-5 and AE-5 Plus (experimental, opt-in), Mic Monitor
 and Line Out Virtualization on the AE-7, and fixes for every card: no DMA
@@ -1224,7 +1450,7 @@ head unit's attach marker and a misleading register label).
   released, as on Windows; a short press still switches SBX. New control
   "Head Unit Display" does the same, for apps.
 - Docs: `docs/DECODED-SEQUENCES.md` checked step by step against ca0132,
-  Creative's own parameter tables, the datasheets and card reads. Every
+  the datasheets, Windows captures and card reads. Every
   step the driver sends (1681 with default settings) is named; the few
   details still unproven are listed under "Open items".
 
@@ -1483,8 +1709,7 @@ Pairs with [SbAe9-SBC v0.17.0](https://github.com/3xHelix/SbAe9-SBC) (Voice Clar
 
 **Thanks** 🙏 to **DarkNikGr** (custom headphone profiles, the reason the
 optical out has two lives) and to everyone sending dumps. The Voice
-Clarity, Virtual 7.1 and Line Out work came from Windows captures read
-alongside Creative's own app and driver code.
+Clarity, Virtual 7.1 and Line Out work came from Windows captures.
 
 ## 0.12.1 (2026-11-08)
 Two outputs, two streams. 🔀

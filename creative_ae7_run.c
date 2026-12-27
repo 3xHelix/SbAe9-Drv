@@ -788,14 +788,19 @@ int creative_ae7_line_level(struct creative_chip *chip)
  * connections and 0x80/0 and 1: the same both ways, the start-up's; 30/28
  * changes nothing there), S (Sound Blaster Command re-applying its state).
  * Line-In's level is its own control, "Line-In Capture Volume"
- * (ae7_line_level_put()). Returns the commands refused.
+ * (ae7_line_level_put()). Returns the commands refused. The AE-5 has its
+ * own (three inputs, all on ADC 0x07): ae5_input().
  */
+static int ae5_input(struct creative_chip *chip);
+
 int creative_ae7_input(struct creative_chip *chip)
 {
 	bool line = chip->ae7.input == AE7_IN_LINE;
 	struct ae9_blk b;
 	int bad;
 
+	if (ae9_is_ae5(chip))
+		return ae5_input(chip);
 	bad = ae7_dac(chip, AE7_SW, SW_INPUT, line ? AE7_SW_ON : 0);
 	if (line && !bad) {
 		blk_begin(&b, chip);
@@ -813,6 +818,95 @@ int creative_ae7_input(struct creative_chip *chip)
 	chip->ae7.input_sent = bad ? -1 : chip->ae7.input;
 	ae7_info(chip, "Multipurpose Input Select: %s%s\n",
 		 line ? "Line-In (records on ADC 0x08)" : "Microphone (records on ADC 0x07)",
+		 bad ? ", NOT acknowledged: tried again" : "");
+	return bad;
+}
+
+/*
+ * The AE-5's "Multipurpose Input Select" (creative_ae7_input() on an AE-5;
+ * Creative's AE-5 guide: Microphone and Line-in for the card's Mic In /
+ * Line In combo jack, Front Microphone for the case's front-panel mic on
+ * the card's front-panel header). Unlike the AE-7's, all three record on
+ * pin 0x12 and ADC 0x07: the switch chip's 30/28 picks the card's jack
+ * (0x00) or the header's mic (0x3f), and Line-In is the card's jack with
+ * the DSP's mic 1 in line mode (0x80/0x00 = 0.0, stereo; the mic's 3.0 is
+ * a mono mic, 1.0 at 16 kHz with a Voice Clarity effect on) and the mic
+ * block's gain field cleared. Windows' AE-5 switch in its order (the
+ * kernel's ca0132 sends the same, but where noted):
+ * - 30/28: 0x3f for Front Microphone, else 0x00;
+ * - mic 1's connection points 0x03 / 0x0c at 96 kHz, then its mode (dsp.c's
+ *   creative_ae9_cv_mic_mode(): the rule Voice Clarity's changes use too);
+ * - pin 0x12's control: input with the 80 % mic bias (0x24, the start-up's)
+ *   for a microphone, input without bias (0x20) for Line-In, as Windows'
+ *   capture shows at each switch (a line source isn't fed the mic bias);
+ * - the mic block 0x18b098 and 0x18b09c read, bits 4:0 set to the
+ *   microphone gain 0x0c or, for Line-In, cleared, both written back with
+ *   the other bits as read (Windows' read-modify-write: 0x18b09c's bit 6 is
+ *   the card's own, it changes between writes by itself; the kernel's
+ *   ca0132 writes 0x18b09c = 0).
+ * Then ours, from the controls: Mic Gain (pin 0x12's input amp, both
+ * channels) at 0 dB in Line-In (AE9_MIC_BOOST(): the kernel's ca0132 sets
+ * 0 dB there too; Windows' Line-In has no boost), the mic's otherwise; the
+ * recording level, Line-In's own or the mic's (AE9_CAP_LEVEL():
+ * creative_ae9_mic_level_apply(), ADC 0x07 and the DSP's mic 1 level).
+ * Not sent: pin 0x12's default config rewritten and the capture endpoint
+ * rebuilt (Windows'; nothing here reads it after the probe), mic 2's
+ * set-up again (Windows' Line-In re-sends the start-up's 3.0), the voice
+ * processor's source off (ours routes it per recording only, never in
+ * Line-In: AE9_CV_WANT()), the DSP's mic streams stopped around it (the
+ * kernel's ca0132; on the AE-9 that scrambled the router chip). Never with
+ * a recording open (the control refuses one; Windows stops it). Under
+ * path_mutex. Returns the commands refused (the heartbeat tries again).
+ */
+static int ae5_input(struct creative_chip *chip)
+{
+	static const char * const names[] = {
+		[AE5_IN_MIC] = "Microphone (the card's Mic In / Line In jack)",
+		[AE5_IN_LINE] = "Line-In (the card's Mic In / Line In jack, line mode)",
+		[AE5_IN_FRONT_MIC] = "Front Microphone (the front-panel header's mic)",
+	};
+	u8 in = chip->ae7.input;
+	bool line = in == AE5_IN_LINE;
+	u8 sw = in == AE5_IN_FRONT_MIC ? AE7_SW_ON : 0;
+	unsigned int boost = AE9_MIC_BOOST(chip), level = AE9_CAP_LEVEL(chip);
+	u8 pin12 = line ? AC_PINCTL_IN_EN : AC_PINCTL_IN_EN | AC_PINCTL_VREF_80;
+	struct ae9_blk b;
+	int bad, mode, pbad;
+	u32 m098, m09c;
+
+	bad = ae7_dac(chip, AE7_SW, SW_INPUT, sw);
+	if (bad) {
+		chip->ae7.input_sent = -1;
+		ae7_info(chip, "Multipurpose Input Select: %s: 30/28 0x%02x NOT acknowledged: tried again\n",
+			 names[in % ARRAY_SIZE(names)], sw);
+		return bad;
+	}
+	blk_begin(&b, chip);
+	ae7_blk_pin(&b, 0x12, pin12);
+	blk_end(&b, "AE-5: input select (pin 0x12's mic bias)");
+	pbad = b.errs + b.msg_err;
+	mode = creative_ae9_cv_mic_mode(chip);
+	blk_begin(&b, chip);
+	m098 = ae7_blk_chipio_value(&b, 0x18b098, 0x00) & ~AE5_MIC_GAIN_MASK;
+	m09c = ae7_blk_chipio_value(&b, 0x18b09c, 0x40) & ~AE5_MIC_GAIN_MASK;
+	if (!line) {
+		m098 |= AE5_PCH_MIC_GAIN;
+		m09c |= AE5_PCH_MIC_GAIN;
+	}
+	blk_chipio_write(&b, 0x18b098, m098);
+	blk_chipio_write(&b, 0x18b09c, m09c);
+	blk_send(&b, 0x12, AC_VERB_SET_AMP_GAIN_MUTE, AC_AMP_SET_INPUT | AC_AMP_SET_LEFT | boost);
+	blk_send(&b, 0x12, AC_VERB_SET_AMP_GAIN_MUTE, AC_AMP_SET_INPUT | AC_AMP_SET_RIGHT | boost);
+	blk_end(&b, "AE-5: input select (the mic block, Mic Gain)");
+	bad = pbad + mode + b.errs + b.msg_err;
+	creative_ae9_mic_level_apply(chip);
+	chip->ae7.input_sent = bad ? -1 : in;
+	ae7_info(chip, "Multipurpose Input Select: %s: 30/28 0x%02x, mic 1 %s, mic block 0x%02x/0x%02x, Mic Gain step %u%s, level %u (%s), pin 0x12 0x%02x%s\n",
+		 names[in % ARRAY_SIZE(names)], sw,
+		 AE9_CV_WANT(chip) || chip->cv.route_on ? "1.0 (16 kHz, Voice Clarity)" :
+		 line ? "0.0 (line)" : "3.0 (mic)",
+		 m098 & 0xff, m09c & 0xff, boost, line ? " (held at 0 dB)" : "", level,
+		 line ? "Line-In Capture Volume" : "Capture Volume", pin12,
 		 bad ? ", NOT acknowledged: tried again" : "");
 	return bad;
 }
@@ -842,7 +936,10 @@ int creative_ae7_input(struct creative_chip *chip)
  * (48/01, 48/0a, PLL/PMU 0x43, the clock descriptors) stands in.
  *
  * The lock comes some time after the path (kit 8: 0.11-0.4 s on the S/PDIF
- * input): for AE7_LOCK_WAIT_MS after the start confirmed its path
+ * input); a Direct start's prepare waits for it first, before the stream
+ * runs, on both boards (dac_lock_wait_ms, creative_ae7_lock_wait()), so
+ * the gate at the start's end normally finds it. For AE7_LOCK_WAIT_MS
+ * after the start confirmed its path
  * (ae7.lock_from), a lock bit read 0 is a wait, not a refusal
  * (ae7_lock_waiting(): one info line, -EAGAIN; the heartbeat then reads the
  * lock bit alone every AE7_LOCK_POLL_MS and runs the whole gate again once
@@ -1227,7 +1324,7 @@ void creative_ae7_power_down(struct creative_chip *chip, bool cold)
 	chip->ae7.tx_used = false;
 	ae7_dac(chip, AE7_SW, SW_HP, 0);
 	ae7_dac(chip, AE7_SW, SW_FRONT, 0);
-	ae7_gpio(chip, AE7_GPIO_LED, false);
+	ae7_gpio(chip, AE7_GPIO_LED, false);	/* the AE-5's pin 1 too (creative_ae7.h) */
 	if (ae5) {
 		ae7_dac(chip, AE7_SW, SW_DSD, 0);
 		ae7_dac(chip, AE7_SW, SW_2D, 0);
@@ -1887,6 +1984,75 @@ int creative_ae7_dsd_check(struct creative_chip *chip, const struct ae7_rate *ro
 	blk_end(&b, "AE-7: DSD64, the path read back (PLL/PMU 0x43)");
 	chip->ae7.i2s_clk = chip->ae7.i2s_rate = -1;
 	return n + (chip->ae7.pin43 != AE7_PIN_SPDIF);
+}
+
+/*
+ * The DAC's lock on its input, waited for at the prepare of a Direct Mode
+ * start (ours, not Windows': its AE-7 and AE-5 start the stream at once
+ * and never read 48/40), the AE-9's option dac_lock_wait_ms (seq_run.c's
+ * ae9_pb_lock_wait()). A start that switched the DAC's input or clock
+ * (change: another rate, or into Direct Mode) leaves the K2M silent until
+ * it has locked again. The AE-5 Plus lost the first 60-310 ms of a 44.1
+ * kHz stream after a rate change (ear test 2026-12-24: six beeps, the
+ * first one missing; its gate had read 48/40 = 0x3a, not locked, 85 ms
+ * after the path, and unmuted anyway, as Windows' AE-5), and the AE-7's
+ * gate kept its DAC muted while the stream already ran (kit 8: the lock
+ * 0.11-0.4 s after the path at 44.1/88.2 kHz). The stream's DMA starts
+ * only after the prepare, so waiting here for 48/40 bit 0 turns the lost
+ * start into a later one, and the gate at the start's end then finds the
+ * DAC locked. Also at every 44.1 kHz-family start, where the S/PDIF
+ * transmitter and the DAC's input are kept (one read when locked). Not in
+ * the K2M's sync mode (the AE-7 at 384 kHz: its DPLL bypassed, the lock
+ * bit measures nothing; the AE-5 keeps slave mode there). From
+ * ae7.lock_from (the path confirmed), up to dac_lock_wait_ms, at most
+ * AE9_LOCK_WAIT_MAX_MS as on the AE-9 (the wait holds the prepare and
+ * path_mutex: a DAC that never locks mustn't hang the player); not locked
+ * by then: a warning, and the gate decides as before (the AE-7: muted,
+ * its wait for the rest of AE7_LOCK_WAIT_MS from the heartbeat; the AE-5:
+ * unmuted, Windows' rule). A read the DAC didn't acknowledge is tried
+ * again until the time is up; a card off the bus ends the wait.
+ */
+void creative_ae7_lock_wait(struct creative_chip *chip, const struct ae7_rate *row, bool change)
+{
+	const char *in = row->spdif ? "S/PDIF" : "I2S";
+	unsigned int limit = min_t(unsigned int, dac_lock_wait_ms, AE9_LOCK_WAIT_MAX_MS);
+	unsigned int reads = 0, ms;
+	u32 raw[2];
+	int v;
+
+	if (!dac_lock_wait_ms || (!change && !row->spdif))
+		return;
+	if (chip->ae7.dac0a >= 0 && (chip->ae7.dac0a & K2M_SYNC_MODE))
+		return;
+	for (;;) {
+		v = creative_dsp_ca0113_read_checked(chip, AE7_DAC, K2M_CHIP_ID, raw);
+		reads++;
+		ms = jiffies_to_msecs(jiffies - chip->ae7.lock_from);
+		if (v == -ENODEV)
+			return;
+		if (v >= 0)
+			chip->ae7.dac40 = v;
+		if (v >= 0 && (v & K2M_LOCKED))
+			break;
+		if (ms >= limit || chip->card_gone)
+			break;
+		msleep(10);
+	}
+	if (v >= 0 && (v & K2M_LOCKED)) {
+		if (reads == 1) {
+			ae7_vdbg(chip, "Direct Mode: DAC locked at %u Hz on the first read (48/40 0x%02x)\n",
+				 row->rate, v);
+			return;
+		}
+		chip->ae7.lock_ms = ms;
+		chip->ae7.lock_waits++;
+		ae7_info(chip, "Direct Mode: DAC locked to its %s input at %u Hz %u ms after the path (48/40 0x%02x, %u reads): the stream starts now\n",
+			 in, row->rate, ms, v, reads);
+		return;
+	}
+	ae7_warn(chip, "Direct Mode: DAC not locked to its %s input at %u Hz %u ms after the path (48/40 %s, %u reads): the stream starts anyway%s\n",
+		 in, row->rate, ms, v >= 0 ? "unlocked" : "not read", reads,
+		 ae9_is_ae5(chip) ? "" : ", the DAC muted until it locks");
 }
 
 /* ------------------------------------------------------------------ */

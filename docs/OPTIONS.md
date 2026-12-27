@@ -34,9 +34,28 @@ card's PCIe bridge, and debugging. (Sound Blaster Command reads `pcm_rates`,
 - `pcm_periods` (8, writable at runtime, applied at the next stream): most
   periods per playback buffer, 2-32. 2 is Windows' 48 kHz layout, but with
   2 an app asking for a big quantum could fill the whole buffer.
-- `dac_start_skip` (1, writable at runtime): sends the DAC's start commands
-  only when the rate or output changed (each send makes it re-lock, a brief
-  hiccup); 0 sends them at every start, as Windows.
+- `dac_start_skip` (1, writable at runtime): Direct Mode sends the DAC's
+  start commands only when the rate or output changed, as Windows does;
+  0 sends them at every start (a test setting: each send makes the DAC
+  re-lock).
+- `dac_start_win` (1, writable at runtime): which DAC commands a Direct
+  Mode start sends when something changed, as Windows: the output
+  settings only when the output changed, the input and sync settings
+  (2-3 commands) only at a rate change, after the new clock; for the
+  44.1 kHz family the S/PDIF transmitter is set up without the I2S
+  re-clock in front (it stays after a 384 kHz stream) and read back, and
+  set up again with the re-clock if it isn't on. 0 = the full list of
+  12-13 commands before every such start (about 0.25 s slower) and the
+  I2S re-clock at every transmitter set-up, as before 0.15.1. Keeping the
+  transmitter at the same rate and `dac_lock_wait_ms` apply either way.
+- `dac_lock_wait_ms` (1000, writable at runtime): after a Direct
+  Mode rate change, or a new input for the DAC, wait up to this long at
+  stream start for the DAC to lock, so the start isn't lost (a change into
+  the 44.1 kHz family takes about half a second on the AE-9). 0 = don't
+  wait; at most 2000 (a larger value waits 2000 ms: the wait holds up the
+  player). The AE-7 and AE-5 use it too (since 0.15.1): there the wait
+  also runs at a change into Direct Mode, and on the AE-7 a DAC that
+  hasn't locked by then stays muted until it does (as before).
 - `surround` (1, writable at runtime, applied at the next stream): 6-channel
   (5.1) playback and the 4.0/4.1/5.1 speaker configs; 0 = stereo only.
 - `surround_ports` (0x50,0x51,0x60,0x61, writable at runtime, applied at the
@@ -66,7 +85,7 @@ card's PCIe bridge, and debugging. (Sound Blaster Command reads `pcm_rates`,
 - `hp_custom` (empty, writable at runtime): the four custom slots of
   "Headphone Profile", `KEY=Name;KEY=Name;...` (slot N loads
   `creative-ae9/hp/<KEY>.bin` and shows Name; an empty slot shows "Custom
-  N"). `ae9-hp-profile` writes it, in `/etc/modprobe.d/creative-ae9-hp.conf`
+  N"). `ae-hp-profile` writes it, in `/etc/modprobe.d/creative-ae9-hp.conf`
   and in the running driver.
 
 ### Recording and optical
@@ -99,7 +118,7 @@ head-unit poll, volume display and knob.
 - `ae7` (0): the experimental AE-7 support ([AE7.md](AE7.md)). 0 = an AE-7
   handed to the driver is left alone, with one line in the kernel log (a
   parked AE-7 gets this line if the driver is offered it); 1 = the driver
-  runs it. `sudo ae9-ae7-enable` sets 1 for you (in
+  runs it. `sudo ae-ae7-enable` sets 1 for you (in
   `/etc/modprobe.d/ae7-override.conf`, next to the file that hands the card
   to this driver); setting the option alone doesn't hand the card over. The
   test kits' values 2 to 5 are treated as 1 in 0.13.0, with one line in the
@@ -119,11 +138,32 @@ head-unit poll, volume display and knob.
 - `ae5` (0): the experimental AE-5 and AE-5 Plus support
   ([AE5.md](AE5.md)). 0 = an AE-5 handed to the driver is left alone, with
   one line in the kernel log; 1 = the driver runs it; any other value is
-  treated as 0 (unlike `ae7`, no test values). `sudo ae9-ae5-enable`
+  treated as 0 (unlike `ae7`, no test values). `sudo ae-ae5-enable`
   sets 1 for you (in `/etc/modprobe.d/ae5-override.conf`, next to the file
   that hands the card to this driver); setting the option alone doesn't
   hand the card over. The AE-9 and the AE-7 ignore it. Tested on two AE-5
   Plus cards (what was and wasn't: [AE5.md](AE5.md)).
+- `ae5_led` (0): the AE-5's five on-card LEDs (behind the logo) as three
+  controls on the card interface: `AE-5 On-Card LEDs` (15 bytes: red,
+  green, blue for each of the five LEDs, LED 0 first; LED 0 is the one
+  farthest from the bracket, LED 4 the one nearest it; the kernel's ca0132
+  driver uses the same name and layout), `LED Switch` (off = black, as
+  Windows' Lighting off) and `LED Brightness` (0-100 %, scales the colours,
+  as Windows does). 0 = no controls, the LEDs are never written; 1 = the
+  controls, but the LEDs keep whatever they show (red after a power-on, or
+  the colour Windows left) until one of the controls changes. `alsactl`
+  saves them with the rest, so a colour set once comes back at every boot
+  (alsa-restore), and the driver sends it again after a resume. Nothing is
+  sent at shutdown: a warm reboot keeps the colour. Static colours only (the
+  LEDs hold a colour on their own); effects would be a program writing the
+  control, as Windows' software does. The external LED strip header isn't
+  supported. Example (all five blue):
+  `amixer -c AE5 cset iface=CARD,name='AE-5 On-Card LEDs' 0,0,255,0,0,255,0,0,255,0,0,255,0,0,255`.
+  Tested on an AE-5 Plus: colours, brightness and the switch, music
+  playing while the brightness moved, suspend/resume and a driver reload.
+  With it, `ae5_led_global` (31, debug, writable at runtime) is the LEDs'
+  own 5-bit brightness field (0-31) in every frame; Windows always sends
+  31, and lower values dim the LEDs further (1 = very dim).
 
 ## For the card's PCIe bridge
 
@@ -176,7 +216,7 @@ need one, please report it.
   also the router chip's tables; it refuses while a stream starts or stops,
   the card comes back from a suspend or switches to DSP mode, the router
   chip is busy, or music plays on a DSP that refused a command (the reason
-  on the "# refused" line). `ae9-full-dump` includes both. While the card
+  on the "# refused" line). `ae-full-dump` includes both. While the card
   comes back from a suspend, `cmd`'s commands that talk to the card (verb,
   scp, scpprobe, dacr, dacw, chipior, chipiow, xram, corbs, rawverb,
   icwverb, hutx) are refused too (`-EBUSY`, the reason in the result) and

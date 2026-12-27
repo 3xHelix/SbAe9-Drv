@@ -1762,10 +1762,35 @@ static bool hpeq_port_ok(unsigned int port)
 	return port && port != ~0U && hweight32(port) == 2 && (port & (port >> 1));
 }
 
+/*
+ * The DSP's FIR reads each ear as a 513-word bank: left at the speaker EQ
+ * address, right 0x201 words after it (Kyrandar, from the DSP firmware:
+ * constructor stride 0x201, coefficient ring 513 at the FIR kernel; banks
+ * read back on an AE-7, 2026-12-22). The images hold 512 + 512 words,
+ * linear phase around word 256, and Windows sends them as they are
+ * (0x3b = 0x04001d5e): the left bank then takes the right's first word as
+ * its tap 512 and the right bank starts one word in, so the right ear
+ * played one sample early. Packed here instead, in the same 1024 words:
+ * left = L0..L511 + L0 (the symmetric tap 512 Creative's images leave
+ * out), right = R0..R510; the right's taps 511 and 512 are the two words
+ * after the upload, which read 0 on that AE-7 (one tail tap is lost:
+ * 48-100 dB below the peak depending on the profile, at most 0.13 dB of
+ * response change).
+ */
+#define HPEQ_BANK	513
+
+static void hpeq_pack(__le32 *dst, const __le32 *img)
+{
+	memcpy(dst, img, 512 * 4);
+	dst[512] = img[0];
+	memcpy(dst + HPEQ_BANK, img + 512, (HPEQ_WORDS - HPEQ_BANK) * 4);
+}
+
 /* Words checked after an upload. Word 0 was left out because Apple
  * Earphone's read 0 on two cards; that was the cut-short transfer (note
- * 60): with the fixed end check it reads right (2026-11-08), so it's back. */
-static const u16 hpeq_check_words[] = { 0, 1, 147, 293, 439, 585, 731, 877, 1023 };
+ * 60): with the fixed end check it reads right (2026-11-08), so it's back.
+ * 512 and 513: the ends of the two banks (hpeq_pack). */
+static const u16 hpeq_check_words[] = { 0, 1, 147, 293, 439, 512, 513, 585, 731, 877, 1023 };
 
 int creative_dsp_hpeq_upload(struct creative_chip *chip, const char *name)
 {
@@ -1820,7 +1845,7 @@ int creative_dsp_hpeq_upload(struct creative_chip *chip, const char *name)
 		bdl[i * 4 + 3] = 0;
 	}
 	memset(buf, 0, OVL_BUF_BYTES);
-	memcpy(buf, seg->data, HPEQ_WORDS * 4);
+	hpeq_pack(buf, (const __le32 *)seg->data);
 	wmb();
 
 	/* use speaker EQ: off, from src 0x20 as Windows (all 4 uploads) */
@@ -2029,7 +2054,7 @@ int creative_dsp_hpeq_upload(struct creative_chip *chip, const char *name)
 		creative_dsp_chipio_read(chip, 0x40000 + 4 * addr, &yfirst);
 		for (i = 0; i < ARRAY_SIZE(hpeq_check_words); i++) {
 			unsigned int w = hpeq_check_words[i], k;
-			u32 want = le32_to_cpu(((__le32 *)seg->data)[w]), got = ~want;
+			u32 want = le32_to_cpu(((__le32 *)buf)[w]), got = ~want;
 			bool ok = false, wrong = false;
 
 			/* two tries; one good read that differs = wrong (B5) */
@@ -2054,8 +2079,8 @@ int creative_dsp_hpeq_upload(struct creative_chip *chip, const char *name)
 		dev_info(chip->dev, "headphone profile: Y read-back %u/%zu words match%s (first 0x%08x, image 0x%08x; last 0x%08x, image 0x%08x)%s\n",
 			 match, ARRAY_SIZE(hpeq_check_words),
 			 unread ? " (some unreadable)" : "",
-			 yfirst, le32_to_cpu(((__le32 *)seg->data)[0]),
-			 ylast, le32_to_cpu(((__le32 *)seg->data)[HPEQ_WORDS - 1]),
+			 yfirst, le32_to_cpu(((__le32 *)buf)[0]),
+			 ylast, le32_to_cpu(((__le32 *)buf)[HPEQ_WORDS - 1]),
 			 bad ? " (some status reads were bad)" : "");
 		rb_bad = match != ARRAY_SIZE(hpeq_check_words);
 		if (rb_bad) {
@@ -2728,7 +2753,7 @@ static void dma_cleanup(struct ae9_dma_engine *dma)
 	wmb();
 	/* Windows resets the download stream right after the transfer. Not
 	 * confirmed (logged): the stream may still fetch them, so the buffers
-	 * are kept, a small leak, as ae9_bdl_may_free() keeps a BDL */
+	 * are kept, a small leak (as ae9_bdl_may_free() kept a BDL until 0.15.1) */
 	if (creative_ae9_sd_reset(chip, DSPLOAD_STREAM_BASE, SD_CTL_STREAM_RESET, 0, 50, 50,
 				  "firmware download end") == -EIO) {
 		dev_warn(chip->dev, "dspxfr: the download stream's buffers are kept, not freed (%d kept)\n",
@@ -3403,6 +3428,27 @@ static int ca0113_cmd(struct creative_chip *chip, u8 group, u8 reg, u8 val,
 	int res;
 
 	chip->dac_start_key = 0;	/* DAC touched: next start sends all */
+	/*
+	 * dac_start_win (seq_run.c): the front DAC's input and sync (48/01,
+	 * 0a, 0b) and its output group (48/0d, 11-14, 16-19, 1d) each known
+	 * apart; the volume (48/0f, 10) and the filter and mute (48/07) are in
+	 * neither, any other register clears both
+	 */
+	if (group == 0x48) {
+		switch (reg) {
+		case 0x01: case 0x0a: case 0x0b:
+			chip->dac_rate_key = 0;
+			break;
+		case 0x07: case 0x0f: case 0x10:
+			break;
+		case 0x0d: case 0x11 ... 0x14: case 0x16 ... 0x19: case 0x1d:
+			chip->dac_out_key = 0;
+			break;
+		default:
+			chip->dac_out_key = 0;
+			chip->dac_rate_key = 0;
+		}
+	}
 	creative_ext_writel(chip, 0x210, 0x0000007e);
 	creative_ext_readl(chip, 0x210);
 	creative_ext_writel(chip, 0x210, 0x0000005a);
@@ -3425,8 +3471,10 @@ static int ca0113_cmd(struct creative_chip *chip, u8 group, u8 reg, u8 val,
  * (capture 6, notes 33/33v): mode 0x800003 before 0x204 (register only),
  * then 0x20c = 0x800003, 0x208 = 0xffff and two 0x208 reads: the first
  * returns the previous result, the second (Windows: 13-30 ms later) this
- * one in the low byte. Ends with 0x20c = 0x800002. Used by debugfs "dacr"
- * and the ES9038 chip-ID check at codec start-up (log only).
+ * one in the low byte. Ends with 0x20c = 0x800002. Used by debugfs "dacr",
+ * the ES9038 chip-ID check at codec start-up (log only) and the DAC's lock
+ * wait at a Direct Mode start (seq_run.c ae9_pb_lock_wait(): after a rate
+ * change, and at every 44.1 kHz-family start).
  *
  * The first 0x20c write only sets bit 0 on what 0x20c holds (CtxHdb
  * FUN_000144a0; the end, FUN_00014ad8, clears it again), so Windows sends
@@ -4018,12 +4066,38 @@ static void cv_nr_level(struct creative_chip *chip)
  * connections at 16 kHz, 3.0 "mono mic, no voice processor" at 96 kHz (the
  * boot value). Voice Clarity off used to leave 1.0 with 96 kHz connections:
  * the hardware mic monitor then sounded crunchy (2026-11-09 uv1i A2).
+ * The AE-5 with Line-In picked (ae9_ae5_line(); AE9_CV_WANT() is false
+ * then): 0.0 at 96 kHz, the line mode, as Windows' and the kernel's ca0132
+ * AE-5 Line-In set it, so a Voice Clarity change or a recording's stop
+ * doesn't put the mic mode back under the line (creative_ae7_run.c,
+ * ae5_input()). Returns the DSP message's result.
  */
-static void cv_conns(struct creative_chip *chip, bool on)
+static int cv_conns(struct creative_chip *chip, bool on)
 {
+	bool line = !on && ae9_ae5_line(chip);
+
 	chipio_set_conn_rate(chip, MEM_CONNID_MICIN1, on ? SR_16_000 : SR_96_000);
 	chipio_set_conn_rate(chip, MEM_CONNID_MICOUT1, on ? SR_16_000 : SR_96_000);
-	cv_set(chip, 0x80, 0x00, on ? FLOAT_ONE : 0x40400000 /* 3.0 */);
+	return cv_set(chip, 0x80, 0x00, on ? FLOAT_ONE : line ? FLOAT_ZERO : 0x40400000 /* 3.0 */);
+}
+
+/*
+ * The mic 1 mode as it stands now (cv_conns(): Voice Clarity's, the AE-5's
+ * Line-In), replay_mutex taken here: the AE-5's input select sends it after
+ * the switch chip, as Windows' does (creative_ae7_run.c, ae5_input()).
+ * Returns 1 when the DSP didn't take the mode, else 0.
+ */
+int creative_ae9_cv_mic_mode(struct creative_chip *chip)
+{
+	int ret;
+
+	if (!chip->dsp_done)
+		return 0;
+	mutex_lock(&chip->replay_mutex);
+	ret = cv_conns(chip, AE9_CV_WANT(chip) || chip->cv.route_on);
+	creative_dsp_chipio_addr_invalidate();
+	mutex_unlock(&chip->replay_mutex);
+	return ret < 0;
 }
 
 /* Recording start/stop with Voice Clarity on: the voice processor in
@@ -4325,6 +4399,9 @@ static int cv_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
  * mic path: with "Multipurpose Input Select" on Line-In the jack goes to
  * pin 0x11 / ADC 0x08 and the monitor carries nothing [inf: 30/28 = 0x3f
  * moves the jack off pin 0x12]; uncaptured on the AE-7's card.
+ * The AE-5's Line-In and Front Microphone stay on pin 0x12 / ADC 0x07, so
+ * the monitor taps them as it taps the mic; whether it plays the line in
+ * Line-In's mode (0x80/0x00 = 0.0) is untested [inf: it does; card step L8].
  */
 void creative_ae9_mic_monitor_apply(struct creative_chip *chip)
 {

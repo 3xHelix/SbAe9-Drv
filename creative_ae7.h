@@ -77,6 +77,32 @@
 /* GPIO (BAR2 0x320 = pin | level << 8) */
 #define AE7_GPIO_AMP		0	/* headphone amp shutdown, inverted: high = amp on */
 #define AE7_GPIO_LED		1	/* the on-card LED (Windows' HwInternalLed, default on) */
+/*
+ * On the AE-5 pin 1 is driven the same way, as its Windows does (set at
+ * the start-up, cleared at the power-down), but it isn't an LED line
+ * there: on the developer's AE-5 Plus (2026-12-25) pin 1 low changed
+ * nothing audible on the speakers or the headphones, and the on-card LEDs
+ * (pins 2 and 3) still took their colours. What it does on the AE-5 is
+ * unknown (perhaps a start-up / power-down line); the name stays the
+ * AE-7's.
+ */
+
+/*
+ * The AE-5's on-card LEDs (creative_ae7_core.c, ae5_led=1): five APA102s
+ * behind the logo, LED 0 farthest from the bracket, LED 4 nearest it,
+ * bit-banged on GPIO pin 2 (data) and pin 3 (clock), one pin per 0x320
+ * write, so a frame never moves pins 0/1. Not pin 1: on the AE-5 the
+ * LEDs stayed lit through an unload that clears it (2026-12-25). BAR2 0x304
+ * (a bit per pin: output enabled) is set by the bring-up (ae7_board_power()).
+ */
+#define AE5_BAR2_GPIO		0x320
+#define AE5_BAR2_GPIO_OE	0x304
+#define AE5_LED_DAT		2
+#define AE5_LED_CLK		3
+#define AE5_LEDS		5
+#define AE5_LED_BYTES		(AE5_LEDS * 3)	/* the control: R, G, B per LED */
+#define AE5_LED_HDR		0xe0000000	/* an LED word's 0b111 marker (bits 31:29) */
+#define AE5_LED_DELAY_MS	10	/* a put's send: alsactl restore's writes coalesced */
 
 /* DSP stream 0x0c: the DSP's processed audio (its count: XRAM 0x07ac) */
 #define AE7_STREAM_DSP_PROC	0x0c
@@ -115,6 +141,11 @@
 #define SW_2D			0x2d	/* AE-5: 0x3f with 0x2b from the board power-up to the stop
 					 * (meaning open; the in-tree driver writes them too) */
 #define SW_STATUS		0xf0	/* AE-5: read once before the input select (Windows: 0) */
+#define SW_STATUS_FP_ABSENT	0x04	/* its bit 2: set = no front-panel cable on the card's header
+					 * (Windows' FP_Detect is the bit inverted; a tester's AE-5 Plus
+					 * with the cable on read 0x00) */
+#define AE5_NID_FP_HP		0x10	/* the front-panel header's headphone sense (pin 0x10, tag 5;
+					 * its output is the C/Sub jack's pin with 30/32 = 0x3f) */
 /* the mic block 0x18b098 / 0x18b09c: low five bits = the INF's PcHMicGain
  * for a microphone input (0x0c on the AE-5 / AE-5 Plus, AE-3, AE-9 PE; 0 on
  * the AE-9 and AE-7: Windows writes these only on those cards) */
@@ -283,6 +314,7 @@ int creative_ae7_direct_on(struct creative_chip *chip, const struct ae7_rate *ro
 void creative_ae7_direct_stop(struct creative_chip *chip);
 int creative_ae7_dsp_path(struct creative_chip *chip);
 int creative_ae7_path_check(struct creative_chip *chip, const struct ae7_rate *row);
+void creative_ae7_lock_wait(struct creative_chip *chip, const struct ae7_rate *row, bool change);
 int creative_ae7_spdif_src_send(struct creative_chip *chip, bool on, u32 *was);
 int creative_ae7_spdif_prime(struct creative_chip *chip, bool bind);
 int creative_ae7_dsd_route(struct creative_chip *chip, const struct ae7_rate *row);

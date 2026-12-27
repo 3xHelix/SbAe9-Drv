@@ -10,10 +10,10 @@ issues. Back to the [README](../README.md).
 
 ## Quick fixes
 
-1. **Reload the driver:** `ae9-reload` (as yourself; it asks for sudo). It
+1. **Reload the driver:** `ae-reload` (as yourself; it asks for sudo). It
    stops PipeWire, WirePlumber, the AE-9 helper services and alsa-state,
    reloads the driver, waits for the card and starts everything again. It
-   lists anything else still holding the card (`ae9-reload --check` only
+   lists anything else still holding the card (`ae-reload --check` only
    shows that), and it says when the card didn't start. Since 0.12.13 it
    also leaves a notice (`/run/user/<your uid>/ae9-reload`) so Sound Blaster
    Command (v0.21.4+) and AudioMon (v0.4.9+) let go of the card while it
@@ -35,7 +35,7 @@ issues. Back to the [README](../README.md).
 commands (before 0.12.10: seen after toggling SBX, mostly while recording;
 0.12.10 fixes the cause found). It stops sending and stops every audio stream; playback,
 recording and control changes then fail with "No such device", and SbAe9-SBC
-and SbAe9-AudioMon let go of the card and show a notice. Run `ae9-reload`; if that says the card
+and SbAe9-AudioMon let go of the card and show a notice. Run `ae-reload`; if that says the card
 didn't start, power off.
 
 **No sound from one app while others play:** check whether it has a stream
@@ -48,7 +48,7 @@ headphones,** while the head unit shows the right output: pick that output
 again, e.g. `amixer -c AE9 cset name='Head Unit Output' Speakers`. Since
 0.14.1 picking the output already playing sends the DAC's RCA out mute
 (48/1d) for it once more, and nothing else. If that doesn't bring it back,
-run `ae9-reload`.
+run `ae-reload`.
 
 **The desktop volume slider doesn't move the head unit's volume** (the
 slider changes the level, but the knob, the display and `amixer -c AE9 get
@@ -114,10 +114,10 @@ registers: if that happened, power off fully once (quick fix 2).
 this driver, but its AE-7 support isn't turned on (the `ae7` option is 0, the
 default). The driver leaves the card alone. On a **parked** AE-7 (support
 turned off on a card with an ASMedia bridge, or a bridge the script doesn't
-know: `ae9-ae7-enable --status` says "parked") this line is expected: the
+know: `ae-ae7-enable --status` says "parked") this line is expected: the
 card is kept without a driver on purpose. To use the AE-7 with this driver,
-run `sudo ae9-ae7-enable` and reboot ([AE7.md](AE7.md)). To give it to the
-kernel's own driver, `sudo ae9-ae7-enable --disable --stock` and reboot, but
+run `sudo ae-ae7-enable` and reboot ([AE7.md](AE7.md)). To give it to the
+kernel's own driver, `sudo ae-ae7-enable --disable --stock` and reboot, but
 only with a Tsi381 bridge: that driver hangs the PC at boot on an AE-7 with
 an ASMedia bridge (next entry). If you never ran the script, look for a
 copied or edited override rule as in the entry above.
@@ -126,10 +126,10 @@ copied or edited override rule as in the entry above.
 (run ae9-ae5-enable)" in the kernel log** (0.15.0+; "AE-5 Plus" on a Plus):
 an AE-5 was handed to this driver, but its AE-5 support isn't turned on
 (the `ae5` option isn't 1; 0 is the default). The driver leaves the card
-alone. Usually one of `ae9-ae5-enable`'s two files is missing
-(`ae9-ae5-enable --status` shows them). To use the AE-5 with this driver,
-run `sudo ae9-ae5-enable` and reboot ([AE5.md](AE5.md)); to give it back
-to the kernel's own driver, `sudo ae9-ae5-enable --disable` and reboot.
+alone. Usually one of `ae-ae5-enable`'s two files is missing
+(`ae-ae5-enable --status` shows them). To use the AE-5 with this driver,
+run `sudo ae-ae5-enable` and reboot ([AE5.md](AE5.md)); to give it back
+to the kernel's own driver, `sudo ae-ae5-enable --disable` and reboot.
 
 **The PC hangs at boot with an AE-7** (the start stops or freezes; the log,
 if you get one, shows `Watchdog detected hard LOCKUP` with `snd_hda_intel`,
@@ -146,9 +146,9 @@ reported so far. To boot:
 2. That lasts for that one boot and also turns off every other HD-Audio
    device for it (the onboard sound, a graphics card's HDMI sound).
 3. Then, with this driver installed, either turn the AE-7 on
-   (`sudo ae9-ae7-enable`) or park it with no driver
-   (`sudo ae9-ae7-enable --disable`), and reboot normally. Without the
-   driver, `sudo bash scripts/ae9-ae7-enable --disable` from a copy of its
+   (`sudo ae-ae7-enable`) or park it with no driver
+   (`sudo ae-ae7-enable --disable`), and reboot normally. Without the
+   driver, `sudo bash scripts/ae-ae7-enable --disable` from a copy of its
    source parks it too
    ([AE7.md](AE7.md#the-asmedia-bridge-and-the-kernels-driver)).
 
@@ -164,7 +164,7 @@ one shutting down).
 
 **`snd_hda_intel` sometimes takes the card at boot, with a
 `softdep snd_hda_intel` line in `/etc/modprobe.d/`.** That line switches off
-this driver's modprobe fallback (AE-9 and AE-7). `ae9-ae7-enable --status`
+this driver's modprobe fallback (AE-9 and AE-7). `ae-ae7-enable --status`
 shows it, on an AE-9 too; what to do is in
 [AE7.md](AE7.md#known-limits).
 
@@ -197,17 +197,17 @@ clock.force-rate 48000` and play again (see [USING.md](USING.md#playback)).
 
 ## Reporting a problem
 
-`sudo ae9-full-dump` (from a source checkout: `sudo scripts/ae9-full-dump.sh`)
+`sudo ae-full-dump` (from a source checkout: `sudo scripts/ae-full-dump.sh`)
 saves everything the driver can read about the card (streams, controls,
 PipeWire and the card's profile, registers, the DSP's router, the
 driver's recent log, a "Driver state" section, and the PCI path: link,
 power-saving and error counters of the card's bridges) to `~/ae9-dumps/ae9-dump-<time>.txt`, without changing
 anything (before 0.12.14: the current directory). To save them elsewhere:
-`AE9_DUMP_DIR=/some/folder ae9-full-dump`.
+`AE9_DUMP_DIR=/some/folder ae-full-dump`.
 
-For an issue, `ae9-full-dump --report` (0.12.14+) does the same and adds
+For an issue, `ae-full-dump --report` (0.12.14+) does the same and adds
 what we ask for every time: `system.txt` (kernel, distribution, driver
-version, how it's installed, `ae9-get-firmware --check`, PipeWire and
+version, how it's installed, `ae-get-firmware --check`, PipeWire and
 WirePlumber versions, Driver Health) and `kernel-log.txt` (the driver's
 lines from this boot and the end of the last one, and IOMMU faults that
 point at the card). You get the
@@ -218,7 +218,7 @@ files to read in `~/ae9-dumps/ae9-report-<time>/` and one
 - It reads everything while audio plays too (AE-9 and AE-7; 0.13.1+), so
   take it while the problem is audible if you can. Tested while playing on
   cards with a Tsi381 bridge, not yet with an ASMedia bridge;
-  `ALLOW_PLAYING_CHIPIO=0 ae9-full-dump` leaves those reads out while a
+  `ALLOW_PLAYING_CHIPIO=0 ae-full-dump` leaves those reads out while a
   stream runs.
 - Two cards on the driver (an AE-9 and an AE-7): `--card AE7` (or `AE9`)
   picks one; without it, the dump takes the card the driver's debugfs
@@ -240,7 +240,7 @@ files to read in `~/ae9-dumps/ae9-report-<time>/` and one
   - `uname -r` and your distribution;
   - `modinfo -F version snd-hda-codec-creative-ae9` and `dkms status`
     (or which package you installed);
-  - `ae9-get-firmware --check`;
+  - `ae-get-firmware --check`;
   - `journalctl -k -b | grep -iE "ae9|AMD-Vi|DMAR|IO_PAGE_FAULT"` (the
     driver's lines from this boot, and IOMMU faults that point at the
     card, if any).
@@ -276,7 +276,7 @@ Two more tools for volunteers (read-only):
 Both refuse to run while audio plays unless you add `--playing`: reading the
 card's chip in quick succession during playback froze the audio once until a
 full power-off (PSU switch; a reboot isn't enough), on a driver older than
-0.12.10. `ae9-full-dump` has read it while playing without trouble since, on
+0.12.10. `ae-full-dump` has read it while playing without trouble since, on
 two cards with a Tsi381 bridge (an AE-9 and an AE-7). Only add it if that's
 OK.
 
@@ -295,23 +295,30 @@ For more detail in the kernel log:
 - **Rapid switching:** before 0.12.10, lots of fast setting changes in a
   row could wear the card into a bad state. That was the early-read bug
   0.12.10 fixed: 640 random changes, many with no gap, now come back clean.
-  If anything still goes odd after a burst of changes, `ae9-reload`, and
+  If anything still goes odd after a burst of changes, `ae-reload`, and
   please send a full dump.
 - **SBX: silence or echoey, crunched audio** with Direct Mode off that
   toggling doesn't fix means the card's audio router is in a bad state; only
   a PSU power-off clears it (a warm reboot doesn't). Seen often while SBX was
   being developed, rarely since; 0.12.11 routes DSP mode in the router
   chip's own slots, which removes the known causes. If you still see it,
-  send `ae9-full-dump` (its "router stream 0x18" line shows the routes).
+  send `ae-full-dump` (its "router stream 0x18" line shows the routes).
 - **Silent restart after a pause** (rare): playback restarting after a pause
   comes up silent even though the stream runs and the audio reaches the card.
-  Closing and reopening the player, or `ae9-reload`, brings it back. Cause
-  inside the card not found yet; if it happens, run `ae9-full-dump` while
+  Closing and reopening the player, or `ae-reload`, brings it back. Cause
+  inside the card not found yet; if it happens, run `ae-full-dump` while
   it's silent.
-- **A brief hiccup** about half a second into the first stream after a
-  sample-rate or output change: the DAC re-locking to its new settings
-  (Windows sends them at every start; we only when something changed,
-  `dac_start_skip`).
+- **A brief gap about half a second into the first track after a
+  sample-rate change, in VLC:** VLC drops part of the track when a stream
+  takes long to start. Since 0.15.1 a Direct Mode start after a rate
+  change takes about 0.1-0.17 s (it was about 0.35 s), which avoids it
+  at most rates; at 384 kHz opening the device still takes long enough
+  for VLC to do it. Other players (PipeWire's own, mpd, aplay) play through. In
+  Direct Mode the start of a 44.1, 88.2 or 176.4 kHz track was also cut
+  off before 0.15.1 (the DAC re-locking; on the AE-7 and AE-5 at 44.1
+  and 88.2 kHz); 0.15.1 waits for the lock instead, so after a change
+  into those rates the track starts up to about half a second later but
+  plays in full (`dac_lock_wait_ms`).
 - **One channel silent after changing the bit depth or a forced rate
   during playback** (PipeWire older than 1.6.8, e.g. Ubuntu 24.04's 1.0.5):
   PipeWire can leave a playing stream's port silent when the output is
@@ -320,6 +327,28 @@ For more detail in the kernel log:
   reopen; the driver gets the silence already mixed in (`pipewire
   --version` shows yours). Update PipeWire, or change PCM Bit Depth and the
   rate while nothing plays.
+- **"AE-9: the DSP's speaker volume of RR -200 dB after the start-up (the
+  card lost the unmute of its own converter mute): set back to 0 dB (0),
+  now 0 dB"** in the kernel log (0.15.1+, AE-9): nothing to do. At every
+  start-up (boot, resume from suspend, reload) the card's own controller
+  passes each output's first volume to the DSP as a mute and then an
+  unmute, and now and then it drops the unmute; before 0.15.1 that output
+  (the rear right, almost always) then stayed silent in DSP mode until a
+  reload (issue #5). The driver checks the DSP's six speaker volumes after
+  each start-up and sets a stuck one back; "now 0 dB" means it worked. It
+  also waits for the card to pass on each first volume before it sends
+  the next, so the warning should be rare; a line like "fw_split: the
+  tail's 8 first levels: 3 waited for the DSP to take the router chip's
+  messages ..." is that wait at work and is normal too.
+  - If it ends in "STILL OFF: reload the driver (ae-reload)", run
+    `ae-reload` and please report it with `ae-full-dump --report`.
+  - "DSP speaker volumes: not read (...)" (info) means the check couldn't
+    read the volumes; it set all six to 0 dB anyway. If DSP mode then
+    plays every speaker, nothing is wrong.
+  - debugfs `state` (`sudo cat /sys/kernel/debug/creative_ae9/state`; it
+    is in `ae-full-dump` too) counts them since the driver loaded: "DSP
+    speaker volumes after start-ups: found off 0 dB and set back N times
+    (last: RR), not read M". Any N is fine as long as the speakers play.
 - **"Refused to change power state from D0 to D3hot"** in the kernel log at
   every suspend: the PCI core asking the card (behind its bridge) to sleep,
   which it declines; harmless, a suspend cuts the card's power anyway and the

@@ -18,7 +18,7 @@
 %endif
 
 Name:           creative-ae9-dkms
-Version:        0.15.0
+Version:        0.15.1
 Release:        1
 Summary:        Creative Sound Blaster AE-9 driver (DKMS)
 License:        GPL-2.0-or-later
@@ -39,15 +39,15 @@ Out-of-tree Linux driver for the Creative Sound Blaster AE-9: playback up to
 384 kHz, 5.1, SBX/DSP effects and EQ, speaker setup, headphone profiles,
 recording, optical in and out, What U Hear and the ACM head unit. Both card
 versions (IDT and ASMedia bridge). Sound Blaster AE-7 support
-(experimental, opt-in: ae9-ae7-enable) and Sound BlasterX AE-5 / AE-5 Plus
-support (experimental, opt-in: ae9-ae5-enable).
+(experimental, opt-in: ae-ae7-enable) and Sound BlasterX AE-5 / AE-5 Plus
+support (experimental, opt-in: ae-ae5-enable).
 
 DKMS builds the module for every installed kernel that has its headers
 (openSUSE: kernel-default-devel; RHEL family: kernel-devel). Also installs
 the boot setup that hands the card to this driver, the PipeWire profile set,
-ae9-get-firmware, ae9-full-dump, ae9-dsp-snapshot, ae9-read-stress,
-ae9-ae7-enable and ae9-ae5-enable. The DSP firmware is Creative's and not included: run
-ae9-get-firmware with Creative's AE-9 installer afterwards.
+ae-get-firmware, ae-full-dump, ae9-dsp-snapshot, ae9-read-stress,
+ae-ae7-enable and ae-ae5-enable. The DSP firmware is Creative's and not included: run
+ae-get-firmware with Creative's AE-9 installer afterwards.
 
 %prep
 %setup -q -n %{srcname}-%{version}
@@ -66,7 +66,7 @@ install -D -m 644 config/ae9-omit.conf %{buildroot}/usr/lib/dracut/dracut.conf.d
 install -D -m 644 config/ae9-modules-load.conf %{buildroot}/usr/lib/modules-load.d/creative-ae9.conf
 install -D -m 644 config/creative-ae9.conf %{buildroot}/usr/share/alsa-card-profile/mixer/profile-sets/creative-ae9.conf
 # the Sound Blaster AE-7 (experimental): its profile set, active for an AE-7
-# this driver runs; the opt-in pair inactive until ae9-ae7-enable
+# this driver runs; the opt-in pair inactive until ae-ae7-enable
 install -D -m 644 config/89-ae7-pipewire.rules %{buildroot}/usr/lib/udev/rules.d/89-ae7-pipewire.rules
 install -D -m 644 config/creative-ae7.conf %{buildroot}/usr/share/alsa-card-profile/mixer/profile-sets/creative-ae7.conf
 # the Sound BlasterX AE-5 / AE-5 Plus (experimental, 0.15): its profile set,
@@ -75,22 +75,26 @@ install -D -m 644 config/89-ae5-pipewire.rules %{buildroot}/usr/lib/udev/rules.d
 install -D -m 644 config/creative-ae5.conf %{buildroot}/usr/share/alsa-card-profile/mixer/profile-sets/creative-ae5.conf
 install -D -m 644 config/ae7/00-ae7-override.rules %{buildroot}/usr/share/creative-ae9/ae7/00-ae7-override.rules
 install -D -m 644 config/ae7/ae7-override.conf %{buildroot}/usr/share/creative-ae9/ae7/ae7-override.conf
-# the AE-5's opt-in pair (experimental, 0.15), inactive until ae9-ae5-enable
+# the AE-5's opt-in pair (experimental, 0.15), inactive until ae-ae5-enable
 install -D -m 644 config/ae5/00-ae5-override.rules %{buildroot}/usr/share/creative-ae9/ae5/00-ae5-override.rules
 install -D -m 644 config/ae5/ae5-override.conf %{buildroot}/usr/share/creative-ae9/ae5/ae5-override.conf
 install -D -m 644 config/50-ae9-safe-volume.conf %{buildroot}/usr/share/wireplumber/wireplumber.conf.d/50-ae9-safe-volume.conf
 %if %{wp04}
 install -D -m 644 config/51-ae9-safe-volume.lua %{buildroot}/usr/share/wireplumber/main.lua.d/51-ae9-safe-volume.lua
 %endif
-install -D -m 755 scripts/ae9-get-firmware.sh %{buildroot}/usr/bin/ae9-get-firmware
-install -D -m 755 scripts/ae9-full-dump.sh %{buildroot}/usr/bin/ae9-full-dump
+install -D -m 755 scripts/ae-get-firmware.sh %{buildroot}/usr/bin/ae-get-firmware
+install -D -m 755 scripts/ae-full-dump.sh %{buildroot}/usr/bin/ae-full-dump
 install -D -m 755 scripts/ae9-dsp-snapshot.sh %{buildroot}/usr/bin/ae9-dsp-snapshot
 install -D -m 755 scripts/ae9-read-stress.sh %{buildroot}/usr/bin/ae9-read-stress
-install -D -m 755 scripts/ae9-optical-passthrough %{buildroot}/usr/bin/ae9-optical-passthrough
-install -D -m 755 scripts/ae9-reload.sh %{buildroot}/usr/bin/ae9-reload
-install -D -m 755 scripts/ae9-hp-profile %{buildroot}/usr/bin/ae9-hp-profile
-install -D -m 755 scripts/ae9-ae7-enable %{buildroot}/usr/bin/ae9-ae7-enable
-install -D -m 755 scripts/ae9-ae5-enable %{buildroot}/usr/bin/ae9-ae5-enable
+install -D -m 755 scripts/ae-optical-passthrough %{buildroot}/usr/bin/ae-optical-passthrough
+install -D -m 755 scripts/ae-reload.sh %{buildroot}/usr/bin/ae-reload
+install -D -m 755 scripts/ae-hp-profile %{buildroot}/usr/bin/ae-hp-profile
+install -D -m 755 scripts/ae-ae7-enable %{buildroot}/usr/bin/ae-ae7-enable
+install -D -m 755 scripts/ae-ae5-enable %{buildroot}/usr/bin/ae-ae5-enable
+# the old ae9-* names (before 0.15.1) as links, for 0.15.1 only
+for n in get-firmware full-dump optical-passthrough reload hp-profile ae7-enable ae5-enable; do
+	ln -s ae-$n %{buildroot}/usr/bin/ae9-$n
+done
 install -d %{buildroot}/usr/share/creative-ae9/examples
 install -m 644 extract_firmware.py extract_overlay.py extract_hpeq.py %{buildroot}/usr/share/creative-ae9/
 for f in ae9-options.conf 60-ae9-headroom.conf 61-ae9-names.conf ae9-optical-in.conf ae9-what-u-hear.conf ae9-rear-rca-in.conf ae9-clean-mic.conf; do
@@ -105,10 +109,10 @@ for k in /lib/modules/*; do
 	dkms install -m %{modname} -v %{version} -k "$k" || echo "creative-ae9-dkms: DKMS build for $k failed (see above)" >&2
 done
 udevadm control --reload >/dev/null 2>&1 || :
-if ! ae9-get-firmware --check >/dev/null 2>&1; then
+if ! ae-get-firmware --check >/dev/null 2>&1; then
 	echo "creative-ae9: the DSP firmware isn't included (it's Creative's). Install it, and"
 	echo "the headphone profiles, from Creative's AE-9 installer (needs innoextract):"
-	echo "  sudo ae9-get-firmware AECMDMasterInstaller_3.4.92.00.exe"
+	echo "  sudo ae-get-firmware AECMDMasterInstaller_3.4.92.00.exe"
 	echo "(or point it at CtxHda.sys), then power the PC fully off (PSU off) and on."
 fi
 
@@ -118,13 +122,13 @@ dkms remove -m %{modname} -v %{version} --all >/dev/null 2>&1 || :
 # removal, not upgrade, with the AE-7 opt-in on: turn it off. An AE-7 not
 # behind a Tsi381 bridge (ASMedia: the in-tree driver hangs it), or one not
 # visible right now, is parked; a Tsi381 one goes back to the in-tree driver.
-# The /etc files are ae9-ae7-enable's, not ours: the park files stay.
+# The /etc files are ae-ae7-enable's, not ours: the park files stay.
 if [ "$1" -eq 0 ] && { [ -e /etc/modprobe.d/ae7-override.conf ] || [ -e /etc/udev/rules.d/00-ae7-override.rules ]; }; then
-	/usr/bin/ae9-ae7-enable --disable || :
+	/usr/bin/ae-ae7-enable --disable || :
 fi
 # the AE-5's opt-in pair: the in-tree driver takes the AE-5 again (nothing parked)
 if [ "$1" -eq 0 ] && { [ -e /etc/modprobe.d/ae5-override.conf ] || [ -e /etc/udev/rules.d/00-ae5-override.rules ]; }; then
-	/usr/bin/ae9-ae5-enable --disable || :
+	/usr/bin/ae-ae5-enable --disable || :
 fi
 
 %postun
@@ -156,10 +160,17 @@ udevadm control --reload >/dev/null 2>&1 || :
 %dir /usr/share/wireplumber/main.lua.d
 /usr/share/wireplumber/main.lua.d/51-ae9-safe-volume.lua
 %endif
-/usr/bin/ae9-get-firmware
-/usr/bin/ae9-full-dump
+/usr/bin/ae-get-firmware
+/usr/bin/ae-full-dump
 /usr/bin/ae9-dsp-snapshot
 /usr/bin/ae9-read-stress
+/usr/bin/ae-optical-passthrough
+/usr/bin/ae-reload
+/usr/bin/ae-hp-profile
+/usr/bin/ae-ae7-enable
+/usr/bin/ae-ae5-enable
+/usr/bin/ae9-get-firmware
+/usr/bin/ae9-full-dump
 /usr/bin/ae9-optical-passthrough
 /usr/bin/ae9-reload
 /usr/bin/ae9-hp-profile
@@ -168,6 +179,13 @@ udevadm control --reload >/dev/null 2>&1 || :
 /usr/share/creative-ae9/
 
 %changelog
+* Sat Dec 26 2026 3xHelix <86426476+3xHelix@users.noreply.github.com> - 0.15.1-1
+- Driver 0.15.1: Direct Mode keeps the start of a track after a rate
+  change (all cards) and starts faster on the AE-9; issue #5 fixed (rear
+  right silent in DSP mode after a start-up); AE-5: Line-In, Front
+  Microphone, front-panel header reports, on-card LEDs (opt-in, ae5_led=1);
+  commands renamed ae-* (ae9-* still work) (see CHANGELOG)
+
 * Tue Dec 22 2026 3xHelix <86426476+3xHelix@users.noreply.github.com> - 0.15.0-1
 - Driver 0.15.0: Sound BlasterX AE-5 / AE-5 Plus support (experimental,
   opt-in: ae9-ae5-enable); AE-7 Mic Monitor and Line Out Virtualization;

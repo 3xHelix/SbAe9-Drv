@@ -65,21 +65,25 @@ if [ "${1:-}" != "--remove" ] && [ -n "$(packaged)" ]; then
 fi
 
 # The command-line tools the packages put in /usr/bin (SbAe9-SBC looks for
-# ae9-hp-profile on the PATH); a source install puts them in /usr/local/bin.
-TOOLS=(ae9-get-firmware.sh ae9-full-dump.sh ae9-dsp-snapshot.sh ae9-read-stress.sh
-       ae9-optical-passthrough ae9-hp-profile ae9-reload.sh ae9-ae7-enable ae9-ae5-enable)
+# ae-hp-profile on the PATH); a source install puts them in /usr/local/bin.
+TOOLS=(ae-get-firmware.sh ae-full-dump.sh ae9-dsp-snapshot.sh ae9-read-stress.sh
+       ae-optical-passthrough ae-hp-profile ae-reload.sh ae-ae7-enable ae-ae5-enable)
 BIN=/usr/local/bin
-# the Sound Blaster AE-7's opt-in pair (experimental), where ae9-ae7-enable
+# their names before 0.15.1, kept as links to the new ones for 0.15.1 only
+# (ae9-dsp-snapshot and ae9-read-stress are for the AE-9 alone and keep it)
+OLDNAMES=(get-firmware full-dump optical-passthrough reload hp-profile ae7-enable ae5-enable)
+# the Sound Blaster AE-7's opt-in pair (experimental), where ae-ae7-enable
 # in /usr/local/bin finds it (the packages: /usr/share/creative-ae9/ae7)
 AE7SHARE=/usr/local/share/creative-ae9/ae7
-# and the AE-5's (experimental, 0.15), for ae9-ae5-enable
+# and the AE-5's (experimental, 0.15), for ae-ae5-enable
 AE5SHARE=/usr/local/share/creative-ae9/ae5
-# the firmware extractors, where ae9-get-firmware in /usr/local/bin finds them
+# the firmware extractors, where ae-get-firmware in /usr/local/bin finds them
 EXTRACTORS=(extract_firmware.py extract_overlay.py extract_hpeq.py)
 SHARE=/usr/local/share/creative-ae9
 tools_install() {
 	local t
 	for t in "${TOOLS[@]}"; do install -Dm755 "$SRC/scripts/$t" "$BIN/${t%.sh}"; done
+	for t in "${OLDNAMES[@]}"; do ln -sfn "ae-$t" "$BIN/ae9-$t"; done
 	for t in "${EXTRACTORS[@]}"; do install -Dm644 "$SRC/$t" "$SHARE/$t"; done
 	install -Dm644 "$SRC/config/ae7/00-ae7-override.rules" "$AE7SHARE/00-ae7-override.rules"
 	install -Dm644 "$SRC/config/ae7/ae7-override.conf" "$AE7SHARE/ae7-override.conf"
@@ -89,6 +93,7 @@ tools_install() {
 tools_remove() {
 	local t
 	for t in "${TOOLS[@]}"; do rm -f "$BIN/${t%.sh}"; done
+	for t in "${OLDNAMES[@]}"; do rm -f "$BIN/ae9-$t"; done
 	for t in "${EXTRACTORS[@]}"; do rm -f "$SHARE/$t"; done
 	rm -f /usr/local/share/creative-ae9/ae7/00-ae7-override.rules /usr/local/share/creative-ae9/ae7/ae7-override.conf
 	rm -f /usr/local/share/creative-ae9/ae5/00-ae5-override.rules /usr/local/share/creative-ae9/ae5/ae5-override.conf
@@ -133,17 +138,17 @@ if [ "${1:-}" = "--remove" ]; then
 	# the AE-7 opt-in on: turn it off, as the packages' removal does (an
 	# AE-7 not behind a Tsi381 bridge, or not visible right now, is parked;
 	# a Tsi381 one goes back to the in-tree driver). This tree's copy of
-	# ae9-ae7-enable. If it fails, the opt-in files stay: they name a driver
+	# ae-ae7-enable. If it fails, the opt-in files stay: they name a driver
 	# that's gone, so the AE-7 is left with no driver rather than handed to
 	# snd_hda_intel.
 	if [ -e /etc/modprobe.d/ae7-override.conf ] || [ -e /etc/udev/rules.d/00-ae7-override.rules ]; then
-		bash "$SRC/scripts/ae9-ae7-enable" --disable ||
-			echo "warning: ae9-ae7-enable --disable failed: the AE-7's files in /etc are left as they are (the card stays without a driver); see docs/AE7.md" >&2
+		bash "$SRC/scripts/ae-ae7-enable" --disable ||
+			echo "warning: ae-ae7-enable --disable failed: the AE-7's files in /etc are left as they are (the card stays without a driver); see docs/AE7.md" >&2
 	fi
 	# the AE-5 opt-in on: turn it off (the in-tree driver runs the AE-5 again)
 	if [ -e /etc/modprobe.d/ae5-override.conf ] || [ -e /etc/udev/rules.d/00-ae5-override.rules ]; then
-		bash "$SRC/scripts/ae9-ae5-enable" --disable ||
-			echo "warning: ae9-ae5-enable --disable failed: remove /etc/modprobe.d/ae5-override.conf and /etc/udev/rules.d/00-ae5-override.rules by hand" >&2
+		bash "$SRC/scripts/ae-ae5-enable" --disable ||
+			echo "warning: ae-ae5-enable --disable failed: remove /etc/modprobe.d/ae5-override.conf and /etc/udev/rules.d/00-ae5-override.rules by hand" >&2
 	fi
 	tools_remove
 	early_remove
