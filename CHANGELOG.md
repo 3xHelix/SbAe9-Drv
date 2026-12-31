@@ -16,10 +16,11 @@ without the DSP firmware, with the card handed to the kernel's driver
 where it can run it, and one fallback line for every card. Card-tested on
 the developer's AE-9, AE-7 (both Tsi381 bridge) and AE-5 Plus.
 
-Works with **SbAe9-SBC v0.32.1** and **SbAe9-AudioMon v0.5.8**. SbAe9-SBC
-v0.32.1 knows the AE-7's optical out keeps playing in Direct Mode at 44.1
-and 88.2 kHz; v0.32.0 works too, but shows a stale "optical silent" reason
-there.
+Works with **SbAe9-SBC v0.32.1** and **SbAe9-AudioMon v0.5.9**. Both know
+the AE-7's optical out keeps playing in Direct Mode at 44.1 and 88.2 kHz
+(SbAe9-SBC v0.32.0 and AudioMon v0.5.8 work too, but still call it silent
+there), and AudioMon v0.5.9 says when an opted-in AE-7 or AE-5 waits for
+the DSP firmware.
 
 ### Sound Blaster AE-7
 - **Optical out keeps playing while Direct Mode plays 44.1 or 88.2 kHz.**

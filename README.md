@@ -175,8 +175,8 @@ Creative stops at DSD64 too. Those files still play, as PCM.
   meters for every AE-9 input and output, with a debug log.
 
 Driver v0.15.2 works with **SbAe9-SBC v0.32.1** and
-**SbAe9-AudioMon v0.5.8** (with SbAe9-SBC v0.32.0 the AE-7 shows a stale
-"optical silent" reason in Direct Mode at 44.1/88.2 kHz). The AE-5 needs SbAe9-SBC v0.31.0 or later
+**SbAe9-AudioMon v0.5.9** (SbAe9-SBC v0.32.0 and AudioMon v0.5.8 still call
+the AE-7's optical out silent in Direct Mode at 44.1/88.2 kHz). The AE-5 needs SbAe9-SBC v0.31.0 or later
 (older versions leave it alone). Older app versions still
 work on the AE-9, with fewer controls. The AE-7's native DSD has a switch
 in SbAe9-SBC v0.30.0 and later (Settings > Device), or use the module
