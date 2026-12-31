@@ -83,8 +83,25 @@ so):
   reads back on both channels.
 - **Recording** from the Line-in / Mic-in jack (where the Audio Control
   Module's mic lead goes) at 44.1, 48 and 96 kHz, with "Capture Volume" and
-  "Mic Gain Capture Volume" (0, +10, +20 dB). Line-In mode has its own level,
-  "Line-In Capture Volume" (0.14.1; [Not yet](#not-yet)).
+  "Mic Gain Capture Volume" (0, +10, +20 dB).
+- **Line-In mode:** "Multipurpose Input Select" (0.14.0) switches the
+  Line-in / Mic-in jack between Microphone and Line-In, and is refused while
+  something records, as on Windows. Its level is "Line-In Capture Volume"
+  (0.14.1: -89 to +9 dB, default 0 dB, kept apart from the mic's "Capture
+  Volume", as on Windows; set in Microphone mode, it applies at the next
+  switch to Line-In). Card-tested 2026-12-29/30 on the developer's AE-7: a
+  tone from a line source records at the same level as on Windows (within
+  0.05 dB), at 48 and 96 kHz, and the +9 dB step is 9.0 dB.
+- **Mic Monitor Playback Switch** (0.15): the DSP plays the Line-in / Mic-in
+  jack (Microphone mode) on the output with no delay, the AE-9's monitor.
+  Creative's AE-7 software has no such switch (its "Listen to this device"
+  is Windows' own loop). In Line-In mode it is expected to carry nothing. Card-tested
+  2026-12-29: heard, and Voice Clarity's level is unchanged after it.
+- **Line Out Virtualization Switch** (0.15; Creative's "Apply Headphone
+  Virtualization to Line Out"): with Headphones selected and Direct Mode
+  off, the headphone mix plays on the Front jack and the headphone jack is
+  muted, as Creative's guide says. Its level is the headphones': turn the
+  volume down before switching it on. Card-tested 2026-12-29.
 - **What U Hear** (what the card plays) at 44.1 and 48 kHz, and (new, not
   tested on a card yet) 6 channels at 48 kHz for an encoder:
   `arecord -D hw:AE7,2 -c 6 -r 48000 -f S32_LE out.wav`.
@@ -121,26 +138,11 @@ the mic and What U Hear.
 
 ## Not yet
 
-- **Line-In mode** (experimental): "Multipurpose Input Select" (0.14.0)
-  switches the Line-in / Mic-in jack between Microphone and Line-In, and is
-  refused while something records, as on Windows. Its level is "Line-In
-  Capture Volume" (0.14.1: -89 to +9 dB, default 0 dB, kept apart from the
-  mic's "Capture Volume", as on Windows; set in Microphone mode, it applies
-  at the next switch to Line-In). But in the only test with a real source
-  so far, Line-In recorded near-silence (the source itself is being
-  checked): use Microphone mode.
-- **Not tested on an AE-7 yet** (0.15, from the AE-5 work; they run on an AE-5
-  Plus with the same code):
-  - **Mic Monitor Playback Switch**: the DSP plays the Line-in / Mic-in
-    jack (Microphone mode) on the output with no delay, the AE-9's monitor.
-    Creative's AE-7 software has no such switch (its "Listen to this
-    device" is Windows' own loop). In Line-In mode it is expected to carry
-    nothing.
-  - **Line Out Virtualization Switch** (Creative's "Apply Headphone
-    Virtualization to Line Out"): with Headphones selected and Direct Mode
-    off, the headphone mix plays on the Front jack and the headphone jack
-    is muted, as Creative's guide says. Its level is the headphones':
-    turn the volume down before switching it on.
+- **Native DSD64 on an ASMedia AE-7:** tested on a Tsi381 AE-7 only, so it
+  stays opt-in (`ae7_dsd=1`).
+- **6-channel What U Hear** (for an encoder): not tested on a card yet.
+- **Line-In and Mic Monitor on an ASMedia AE-7:** tested on the developer's
+  Tsi381 AE-7 (the same code runs on both bridges).
 
 ## The ASMedia bridge and the kernel's driver
 
@@ -415,9 +417,6 @@ wrong, and whether a reload (`ae-reload`) or a power-off fixed it. More in
   descriptor at 4 KiB, as Windows and the kernel's own driver do for this
   chip: a likely cause, not yet proven. If it still freezes on 0.15,
   please report it.
-- **Line-In mode isn't working yet:** with "Multipurpose Input Select" on
-  Line-In, a test with music playing into the jack recorded near-silence.
-  The jack works as a mic input (Microphone, the default).
 - **The volume jumps for a few seconds at login:** the login screen's own
   PipeWire sets the card's volume to its level, then your desktop restores
   yours. Harmless, and not AE-7 specific
