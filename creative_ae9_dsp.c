@@ -238,6 +238,44 @@ static int ae9_request_fw(struct creative_chip *chip, const struct firmware **fw
 	return 0;
 }
 
+/*
+ * The firmware guard (0.15.2, the AE-5 and AE-7 only; core.c's
+ * ae9_fw_guard()): are both DSP images there, where ae9_request_fw() finds
+ * them? Called from the probe before anything is enabled or mapped: it only
+ * opens the files, with no user-space fallback and no warning for a missing
+ * one.
+ */
+bool creative_dsp_fw_present(struct device *dev)
+{
+	static const struct {
+		const char *name;
+		size_t size;
+	} img[] = {
+		{ DESKTOP_EFX_FILE, DESKTOP_EFX_SIZE },
+		{ AE9_OVERLAY_FILE, AE9_OVERLAY_SIZE },
+	};
+	const struct firmware *fw;
+	char path[64];
+	unsigned int i;
+	bool ok;
+
+	for (i = 0; i < ARRAY_SIZE(img); i++) {
+		snprintf(path, sizeof(path), "creative-ae9/%s", img[i].name);
+		if (!request_firmware_direct(&fw, path, dev)) {
+			release_firmware(fw);
+			continue;
+		}
+		/* the old location: only the AE-9 image's size counts there */
+		if (request_firmware_direct(&fw, img[i].name, dev))
+			return false;
+		ok = fw->size == img[i].size;
+		release_firmware(fw);
+		if (!ok)
+			return false;
+	}
+	return true;
+}
+
 /* ------------------------------------------------------------------ */
 /* Verb transport — CORB when available, ICW otherwise		  */
 /* ------------------------------------------------------------------ */
@@ -1666,8 +1704,10 @@ out:
  * a DMA channel (GET 0x0a), a port, GET 0x3a/0x3b to arm the DSP's DMA,
  * the data over stream descriptor 5, then port, converter and channel
  * free (SET 0x0a = channel). The image is Creative's (extracted from its
- * installer): one FLS segment of 1024 words at chip address 0x40000 (the
- * start of Y memory). The second words of 0x3a/0x3b carry OUR channel
+ * installer) or a custom one: one FLS segment of 1024 words (512 + 512) or
+ * 1026 (513 + 513) at chip address 0x40000 (the start of Y memory); both
+ * of the DSP's banks go over whole, 1026 words (hpeq_pack). The second
+ * words of 0x3a/0x3b carry OUR channel
  * (Windows' builders, decompile FUN_00028b5c/FUN_00028cc0: 0x3a word 1 =
  * code << 31 | chan, 0x3b word 1 = code << 31 | Y memory << 30 | chan;
  * bits 4-29 there are uninitialised stack, hence Windows' 0x7fff9482).
@@ -1685,7 +1725,9 @@ out:
  */
 #define HPEQ_SD		0x120	/* stream descriptor 5, as Windows */
 #define HPEQ_TAG	2
-#define HPEQ_WORDS	1024
+#define HPEQ_BANK	513	/* coefficients per ear in the DSP (hpeq_pack) */
+#define HPEQ_WORDS	(2 * HPEQ_BANK)	/* words sent: both banks whole */
+#define HPEQ_IMG_WORDS	1024	/* Creative's images: 512 + 512 */
 #define HPEQ_3B_YMEM	BIT(30)	/* 0x3b word 1: the target is Y memory */
 
 static int dsp_dma_stop(struct creative_chip *chip, unsigned int dma_chan);
@@ -1766,31 +1808,61 @@ static bool hpeq_port_ok(unsigned int port)
  * The DSP's FIR reads each ear as a 513-word bank: left at the speaker EQ
  * address, right 0x201 words after it (Kyrandar, from the DSP firmware:
  * constructor stride 0x201, coefficient ring 513 at the FIR kernel; banks
- * read back on an AE-7, 2026-12-22). The images hold 512 + 512 words,
- * linear phase around word 256, and Windows sends them as they are
- * (0x3b = 0x04001d5e): the left bank then takes the right's first word as
- * its tap 512 and the right bank starts one word in, so the right ear
- * played one sample early. Packed here instead, in the same 1024 words:
- * left = L0..L511 + L0 (the symmetric tap 512 Creative's images leave
- * out), right = R0..R510; the right's taps 511 and 512 are the two words
- * after the upload, which read 0 on that AE-7 (one tail tap is lost:
- * 48-100 dB below the peak depending on the profile, at most 0.13 dB of
- * response change).
+ * read back on an AE-7, 2026-12-22; a 1026-word upload read back whole and
+ * a measurement after the FIR fits 513 taps per ear, his AE-7,
+ * 2026-12-28). The AE-9, AE-7 and AE-5 run the same DSP image, speaker EQ
+ * at Y 0x1d5e on all three. Both banks go over whole, 1026 words:
+ *
+ * - Creative's images (and ae-hp-profile's) hold 512 + 512 words, linear
+ *   phase around word 256: tap k = tap 512 - k for k = 1..511 in all 35 of
+ *   Creative's, so the 513th tap each image leaves out is the partner of
+ *   tap 0, i.e. tap 0 again. Left = L0..L511 + L0, right = R0..R511 + R0.
+ *   Windows sends the 1024 words as they are (0x3b = 0x04001d5e): the
+ *   left bank then takes the right's first word as its tap 512 and the
+ *   right bank starts one word in (the right ear one sample early). Until
+ *   0.15.2 the driver sent left = L0..L511 + L0, right = R0..R510 in 1024
+ *   words, and the right's last two taps kept what the DSP had there.
+ * - Images of 513 + 513 words are each bank as it is (custom profiles
+ *   with all 513 taps, any phase), sent unchanged.
  */
-#define HPEQ_BANK	513
-
-static void hpeq_pack(__le32 *dst, const __le32 *img)
+static void hpeq_pack(__le32 *dst, const __le32 *img, unsigned int words)
 {
+	if (words == HPEQ_WORDS) {
+		memcpy(dst, img, HPEQ_WORDS * 4);
+		return;
+	}
 	memcpy(dst, img, 512 * 4);
 	dst[512] = img[0];
-	memcpy(dst + HPEQ_BANK, img + 512, (HPEQ_WORDS - HPEQ_BANK) * 4);
+	memcpy(dst + HPEQ_BANK, img + 512, 512 * 4);
+	dst[HPEQ_BANK + 512] = img[512];
+}
+
+/*
+ * A headphone profile image: one FLS segment at the start of Y memory
+ * (chip 0x40000) of 1024 words (512 + 512) or 1026 (513 + 513), then the
+ * end marker and nothing else. Returns its word count, 0 when it isn't
+ * one. Told apart by the segment's count only, never by the file's name.
+ * fls_image_check() has checked the segment chain.
+ */
+static unsigned int hpeq_image_words(const struct firmware *fw)
+{
+	const struct ae9_dsp_image_seg *seg = (const void *)fw->data;
+
+	if (fw->size < sizeof(*seg) || seg->magic != FLS_MAGIC || seg->chip_addr != 0x40000 ||
+	    (seg->count != HPEQ_IMG_WORDS && seg->count != HPEQ_WORDS) ||
+	    fw->size != 2 * sizeof(*seg) + 4 * (size_t)seg->count)
+		return 0;
+	return seg->count;
 }
 
 /* Words checked after an upload. Word 0 was left out because Apple
  * Earphone's read 0 on two cards; that was the cut-short transfer (note
  * 60): with the fixed end check it reads right (2026-11-08), so it's back.
- * 512 and 513: the ends of the two banks (hpeq_pack). */
-static const u16 hpeq_check_words[] = { 0, 1, 147, 293, 439, 512, 513, 585, 731, 877, 1023 };
+ * 512 and 513: the ends of the two banks; 1023-1025: the right bank's
+ * last three taps (1024 and 1025 weren't written before 0.15.2). */
+static const u16 hpeq_check_words[] = {
+	0, 1, 147, 293, 439, 512, 513, 585, 731, 877, 1023, 1024, 1025
+};
 
 int creative_dsp_hpeq_upload(struct creative_chip *chip, const char *name)
 {
@@ -1808,8 +1880,11 @@ int creative_dsp_hpeq_upload(struct creative_chip *chip, const char *name)
 	u32 lpib = 0, matched = 0;
 	unsigned int run_ms = 0, late0 = chip->rirb_late;
 	u32 live = creative_ae9_streams_running(chip);	/* for the result line */
+	unsigned int img_words;
 	int ret;
 
+	BUILD_BUG_ON(HPEQ_WORDS * 4 > OVL_BUF_BYTES);
+	BUILD_BUG_ON(ARRAY_SIZE(hpeq_check_words) > 16);	/* matched, printed as 0x%04x */
 	if (!chip->dsp_done || chip->card_gone)
 		return -ENODEV;
 	to0 = chip->corb_timeouts;
@@ -1822,11 +1897,11 @@ int creative_dsp_hpeq_upload(struct creative_chip *chip, const char *name)
 		return ret;
 	}
 	seg = (const void *)fw->data;
-	if (fls_image_check(chip, fw, name) || seg->count != HPEQ_WORDS ||
-	    seg->chip_addr != 0x40000) {
-		dev_err(chip->dev, "headphone profile %s: unexpected image (chip 0x%x, %u words)\n",
+	img_words = fls_image_check(chip, fw, name) ? 0 : hpeq_image_words(fw);
+	if (!img_words) {
+		dev_err(chip->dev, "headphone profile %s: unexpected image (chip 0x%x, %u words, %zu bytes; a profile is one segment of 1024 or 1026 words at 0x40000)\n",
 			name, fw->size >= sizeof(*seg) ? seg->chip_addr : 0,
-			fw->size >= sizeof(*seg) ? seg->count : 0);
+			fw->size >= sizeof(*seg) ? seg->count : 0, fw->size);
 		ret = -EINVAL;
 		goto out;
 	}
@@ -1845,7 +1920,7 @@ int creative_dsp_hpeq_upload(struct creative_chip *chip, const char *name)
 		bdl[i * 4 + 3] = 0;
 	}
 	memset(buf, 0, OVL_BUF_BYTES);
-	hpeq_pack(buf, (const __le32 *)seg->data);
+	hpeq_pack(buf, (const __le32 *)seg->data, img_words);
 	wmb();
 
 	/* use speaker EQ: off, from src 0x20 as Windows (all 4 uploads) */
@@ -2087,7 +2162,7 @@ int creative_dsp_hpeq_upload(struct creative_chip *chip, const char *name)
 			/* a cut transfer can leave the channel waiting for the
 			 * rest: stop it before it's freed (note 60) */
 			leak = !hpeq_disarm(chip, chan);
-			dev_warn(chip->dev, "headphone profile: words matched 0x%03x (bit n = check word n), stream at %u of %u bytes\n",
+			dev_warn(chip->dev, "headphone profile: words matched 0x%04x (bit n = check word n), stream at %u of %u bytes\n",
 				 matched, lpib, HPEQ_WORDS * 4);
 		}
 		if (rb_bad)
@@ -2098,8 +2173,8 @@ int creative_dsp_hpeq_upload(struct creative_chip *chip, const char *name)
 	}
 	/* "still running" only when the last valid read had our bit on; the
 	 * extra fields pin down cut or stalled transfers (notes 60/61) */
-	dev_info(chip->dev, "headphone profile %s: %u words to Y 0x%x, chan %u, port 0x%x, %s after %u polls (first 0x%x, last 0x%x, channel on for %u; busy 0x%x, %u bad reads, %u verb timeout(s), stream at %u bytes after %u ms; streams running 0x%x, %u late RIRB entries)\n",
-		 name, HPEQ_WORDS, addr, chan, port,
+	dev_info(chip->dev, "headphone profile %s: %u words to Y 0x%x (from %u), chan %u, port 0x%x, %s after %u polls (first 0x%x, last 0x%x, channel on for %u; busy 0x%x, %u bad reads, %u verb timeout(s), stream at %u bytes after %u ms; streams running 0x%x, %u late RIRB entries)\n",
+		 name, HPEQ_WORDS, addr, img_words, chan, port,
 		 !ret ? "done" : rb_bad ? "FAILED (read-back differs)" :
 		 (v & BIT(chan)) ? "FAILED (still running)" :
 		 seen ? "FAILED (channel seen, end not confirmed)" :

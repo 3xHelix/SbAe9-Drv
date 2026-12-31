@@ -989,11 +989,17 @@ static void ae9_spdif_out_apply_locked(struct creative_chip *chip)
 	if (chip->spdif_out && fmt && (fmt & 0xf) == 1 && ((fmt >> 4) & 0x7) <= 3 &&
 	    ((fmt >> 11) & 0xf) != 0xb)
 		want = (u32)nonaudio << 24 | (u32)fmt << 8 | (tag << 4);
-	/* the AE-7 in Direct Mode at 44.1/88.2 kHz: its S/PDIF transmitter
-	 * carries the stream to the DAC (creative_ae7_direct_start()), so
-	 * converter 0x05 stays unbound (optical silent) until the path changes */
-	if (READ_ONCE(chip->ae7.spdif_hold))
+	/* optical out's hold: native DSD on the AE-7 / AE-5 (and the AE-5's
+	 * Direct Mode at 44.1/88.2 kHz) uses the S/PDIF transmitter to carry the
+	 * stream to the DAC, so converter 0x05 stays unbound (optical silent)
+	 * until the next start that ends it (creative_ae7_core.c) */
+	if (READ_ONCE(chip->ae7.spdif_hold)) {
+		/* said once per hold that takes a playing optical stream off
+		 * (silent otherwise: no error reaches the player) */
+		if (want && chip->spdif_out_sent)
+			dev_info(chip->dev, "optical out: silent while native DSD plays (the S/PDIF transmitter carries the analog output; on the AE-5 also Direct Mode at 44.1/88.2 kHz); it plays again after the next PCM playback start (on the AE-5 after Direct 44.1/88.2 kHz: at another rate or in DSP mode)\n");
 		want = 0;
+	}
 	if (want && want != chip->spdif_out_sent) {
 		/* unbound first: Windows changes format and flag only on an
 		 * unbound converter. Switching from the mirror (tag 1, 24-bit)
@@ -1035,6 +1041,32 @@ static void ae9_spdif_out_apply(struct creative_chip *chip)
 void creative_ae9_spdif_out_refresh(struct creative_chip *chip)
 {
 	ae9_spdif_out_apply(chip);
+}
+
+/*
+ * Optical out's S/PDIF hold (creative_ae7_core.c: native DSD, and the AE-5's
+ * Direct Mode at 44.1/88.2 kHz): converter 0x05 is to be unbound before the
+ * transmitter carries the stream to the DAC. The apply's
+ * unbind (0x706 = 0) isn't answered-checked, and a converter left bound by
+ * an earlier driver instance isn't in spdif_out_sent: read 0x05's stream id
+ * back (0xf06, tag in bits 7:4), unbind once more if it isn't 0, read again.
+ * Returns 0 when 0x05 reads unbound, -EIO otherwise (or unread).
+ */
+int creative_ae9_spdif_out_check_unbound(struct creative_chip *chip)
+{
+	u32 resp = ~0U;
+
+	mutex_lock(&chip->spdif_mutex);
+	if (ae9_spdif_verb_resp(chip, AE9_SPDIF_OUT_NID, 0xf06, 0, &resp) || (resp & 0xf0)) {
+		dev_warn(chip->dev, "optical out: converter 0x05 reads 0x%x (stream id) under the S/PDIF hold: unbound again\n",
+			 resp);
+		ae9_spdif_verb(chip, AE9_SPDIF_OUT_NID, 0x706, 0);
+		chip->spdif_out_sent = 0;
+		resp = ~0U;
+		ae9_spdif_verb_resp(chip, AE9_SPDIF_OUT_NID, 0xf06, 0, &resp);
+	}
+	mutex_unlock(&chip->spdif_mutex);
+	return (resp & 0xf0) ? -EIO : 0;
 }
 
 static int spdif_out_get(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
@@ -2690,6 +2722,8 @@ static int creative_ae9_opt_prepare(struct snd_pcm_substream *substream)
 	ae9_dma_trace_prep(chip, "optical out", base, substream, chip->opt_bdl_dma, n);
 	chip->opt_format = format;
 	ae9_spdif_out_apply(chip);
+	if (READ_ONCE(chip->ae7.spdif_hold))
+		dev_info_ratelimited(chip->dev, "optical out: prepared while native DSD holds the S/PDIF transmitter (on the AE-5 also Direct Mode at 44.1/88.2 kHz): silent until the next PCM playback start (on the AE-5 after Direct 44.1/88.2 kHz: at another rate or in DSP mode)\n");
 	return 0;
 }
 

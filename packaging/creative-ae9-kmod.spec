@@ -10,7 +10,7 @@
 %global srcname SbAe9-Drv
 
 Name:           %{kmod_name}-kmod
-Version:        0.15.1
+Version:        0.15.2
 Release:        1%{?dist}
 Summary:        Kernel module for the Creative Sound Blaster AE-9
 License:        GPL-2.0-or-later
@@ -58,6 +58,13 @@ done
 %{?akmod_install}
 
 %changelog
+* Wed Dec 30 2026 3xHelix <86426476+3xHelix@users.noreply.github.com> - 0.15.2-1
+- Driver 0.15.2: AE-7 optical out keeps playing alongside Direct Mode at
+  44.1/88.2 kHz; no click at the first sound after a load (WirePlumber
+  rule, profile sets); headphone profiles sent whole (1026 words);
+  AE-7/AE-5 opt-in: never without the DSP firmware, hand-over to the
+  in-tree driver, one fallback line for every card (see CHANGELOG)
+
 * Sat Dec 26 2026 3xHelix <86426476+3xHelix@users.noreply.github.com> - 0.15.1-1
 - Driver 0.15.1: Direct Mode keeps the start of a track after a rate
   change (all cards) and starts faster on the AE-9; issue #5 fixed (rear

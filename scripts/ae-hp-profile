@@ -25,6 +25,13 @@ them the same way (use -c AE7 in the amixer line below).
   sudo ae-hp-profile remove DT990
   ae-hp-profile show dt990.bin                       its response, in dB
 
+The card's DSP holds 513 coefficients per ear; "make" writes 512 per ear
+(the 513th of a linear-phase filter is the first again, and the driver
+adds it). "show" and "install" also take files of 513 + 513 coefficients
+(1026 words, left then right, any phase), made with other tools; the
+driver sends those as they are (driver 0.15.2 or later: older drivers
+refuse them and the profile stays off).
+
 The key (DT990) is the file name: letters, digits, "-", "_" or ".", up to
 24 characters, not one of Creative's. The name is what the list shows (up
 to 40 bytes: 40 plain letters, fewer with accents or symbols). The slots are
@@ -57,6 +64,7 @@ import urllib.request
 
 FS = 48000
 TAPS = 512           # per channel; linear phase around tap 256 (taps 1..511)
+BANK = 513           # per channel in the DSP: 1026-word files are taken as they are
 HALF = 255
 GRID = 8192          # design grid (FFT size)
 CHIP_ADDR = 0x40000
@@ -227,11 +235,14 @@ def taps_from_half(half):
 
 
 def response(taps, freqs):
+    # the whole complex response: a 1026-word file needn't be linear phase
+    # (for make's symmetric filters the sine part is 0)
     out = []
     for f in freqs:
         c = 2 * math.pi * f / FS
         re = sum(v * math.cos(c * (n - 256)) for n, v in enumerate(taps) if v)
-        out.append(20 * math.log10(abs(re) + 1e-12))
+        im = sum(v * math.sin(c * (n - 256)) for n, v in enumerate(taps) if v)
+        out.append(20 * math.log10(math.hypot(re, im) + 1e-12))
     return out
 
 
@@ -248,12 +259,19 @@ def write_bin(path, left, right):
 
 
 def read_bin(path):
-    b = open(path, 'rb').read()
-    if len(b) != 12 + 8 * TAPS + 12 or b[:4] != b'MXFL' or \
-            struct.unpack('<II', b[4:12]) != (CHIP_ADDR, 2 * TAPS):
-        die(f'{path}: not an AE-9 headphone profile (MXFL, 0x40000, 1024 words)')
-    w = list(struct.unpack(f'<{2 * TAPS}f', b[12:12 + 8 * TAPS]))
-    return w[:TAPS], w[TAPS:]
+    try:
+        b = open(path, 'rb').read()
+    except OSError as e:
+        die(f'{path}: can\'t read it ({e.strerror})')
+    n = len(b) // 8 - 3 if len(b) % 8 == 0 else 0     # coefficients per ear
+    if n not in (TAPS, BANK) or b[:4] != b'MXFL' or \
+            struct.unpack('<II', b[4:12]) != (CHIP_ADDR, 2 * n) or \
+            b[-12:] != b'MXFL' + b'\xde\xad\xbe\xef' + struct.pack('<I', 0):
+        die(f'{path}: not a headphone profile (MXFL, 0x40000, 1024 or 1026 words)')
+    w = list(struct.unpack(f'<{2 * n}f', b[12:12 + 8 * n]))
+    if not all(map(math.isfinite, w)):
+        die(f'{path}: a coefficient isn\'t a number')
+    return w[:n], w[n:]
 
 
 def make(src, out):
@@ -278,6 +296,7 @@ def make(src, out):
 
 def show(path):
     left, right = read_bin(path)
+    print(f'{path}: 2 x {len(left)} taps')
     pts = [31, 63, 125, 250, 500, 1000, 2000, 3000, 4000, 6000, 8000, 10000, 12000, 16000, 20000]
     for name, t in (('left', left), ('right', right)):
         r = response(t, pts)
@@ -398,7 +417,7 @@ def check_key(key, name):
 
 
 def install(path, key, name=None):
-    read_bin(path)
+    left, _ = read_bin(path)
     key = key.strip()
     name = (name or key).strip()
     check_key(key, name)
@@ -426,6 +445,8 @@ def install(path, key, name=None):
     print(f'{dst}: installed as "{name}" (custom slot {n + 1}). Pick it in SbAe9-SBC or with\n'
           + ''.join(f"  amixer -c {c} cset name='Headphone Profile' '{name}'\n" for c in card_ids())
           + '(if it was already picked, the new file loads by itself once nothing plays)')
+    if len(left) == BANK:
+        print('note: 513 + 513 coefficients: needs driver 0.15.2 or later (older ones refuse it)')
     if atomic():
         try:
             active = 'firmware_class.path=/etc/firmware' in open('/proc/cmdline').read().split()

@@ -241,7 +241,8 @@ Two stages, as in Windows.
   `ae-hp-profile list` shows the slots, `sudo ae-hp-profile remove DT990`
   frees one; `fetch`, `make` and `install` do the steps one by one
   (`ae-hp-profile --help` explains them; your own CSV of frequency and gain
-  works too). The slots live in `/etc/modprobe.d/creative-ae9-hp.conf`
+  works too; `install` also takes files of 513 + 513 coefficients made
+  with other tools, which fill the DSP's two filters exactly). The slots live in `/etc/modprobe.d/creative-ae9-hp.conf`
   (`hp_custom`) and change in the running driver at once (names: up to 40
   bytes, so fewer letters with accents). A profile loads once nothing has
   played for a few seconds; a new file for a profile already picked loads by

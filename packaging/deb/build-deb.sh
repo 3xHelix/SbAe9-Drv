@@ -35,7 +35,7 @@ R=$T/root
 # module source for DKMS, its version filled in
 D=$R/usr/src/$MOD-$VER
 install -d "$D"
-install -m 644 "$SRC"/Makefile "$SRC"/*.c "$SRC"/*.h "$D/"
+install -m 644 "$SRC"/Makefile "$SRC"/creative_ae[79]*.c "$SRC"/creative_ae[79]*.h "$SRC"/ca0132_regs.h "$D/"
 sed "s/^PACKAGE_VERSION=.*/PACKAGE_VERSION=\"$VER\"/" "$SRC/dkms.conf" > "$D/dkms.conf"
 
 # boot setup: hand the card to this driver instead of snd_hda_intel; keep it
@@ -61,6 +61,7 @@ install -Dm644 "$SRC/config/ae7/ae7-override.conf" "$R/usr/share/creative-ae9/ae
 install -Dm644 "$SRC/config/ae5/00-ae5-override.rules" "$R/usr/share/creative-ae9/ae5/00-ae5-override.rules"
 install -Dm644 "$SRC/config/ae5/ae5-override.conf" "$R/usr/share/creative-ae9/ae5/ae5-override.conf"
 install -Dm644 "$SRC/config/50-ae9-safe-volume.conf" "$R/usr/share/wireplumber/wireplumber.conf.d/50-ae9-safe-volume.conf"
+install -Dm644 "$SRC/config/52-ae9-acp-probe.conf" "$R/usr/share/wireplumber/wireplumber.conf.d/52-ae9-acp-probe.conf"
 # WirePlumber 0.4 (Ubuntu 24.04, Debian 12) reads Lua, not the .conf; 0.5
 # warns about a .lua: the postinst links it into main.lua.d for 0.4 only
 install -Dm644 "$SRC/config/51-ae9-safe-volume.lua" "$R/usr/share/creative-ae9/wireplumber-0.4/51-ae9-safe-volume.lua"
@@ -74,7 +75,7 @@ install -Dm755 "$SRC/scripts/ae-reload.sh" "$R/usr/bin/ae-reload"
 install -Dm755 "$SRC/scripts/ae-hp-profile" "$R/usr/bin/ae-hp-profile"
 install -Dm755 "$SRC/scripts/ae-ae7-enable" "$R/usr/bin/ae-ae7-enable"
 install -Dm755 "$SRC/scripts/ae-ae5-enable" "$R/usr/bin/ae-ae5-enable"
-# the old ae9-* names (before 0.15.1) as links, for 0.15.1 only
+# the old ae9-* names (before 0.15.1) as links, until 0.16.0 at the earliest
 for n in get-firmware full-dump optical-passthrough reload hp-profile ae7-enable ae5-enable; do
 	ln -s "ae-$n" "$R/usr/bin/ae9-$n"
 done
@@ -174,6 +175,14 @@ if [ "\$1" = configure ]; then
 		dkms install -m $MOD -v $VER -k "\$k" || echo "$PKG: DKMS build for \$k failed (see above)" >&2
 	done
 	udevadm control --reload >/dev/null 2>&1 || true
+	# 0.15.2: DSP firmware left in its old location (before 0.10.1) copied
+	# into creative-ae9/, where the hand-over files look; both cards' opt-in
+	# files in /etc that are byte for byte an earlier release's replaced by
+	# this version's (one install line runs for every card); the choice records:
+	# the AE-7's and AE-5's state from before, as the files in /etc show it,
+	# when nothing is recorded yet
+	/usr/bin/ae-ae7-enable --migrate || true
+	/usr/bin/ae-ae5-enable --migrate || true
 	if ! ae-get-firmware --check >/dev/null 2>&1; then
 		cat <<'MSG'
 creative-ae9: the DSP firmware isn't included (it's Creative's). Install it, and
@@ -192,17 +201,17 @@ case "\$1" in
 remove|upgrade|deconfigure)
 	dkms remove -m $MOD -v $VER --all >/dev/null 2>&1 || true ;;
 esac
-# removal, not upgrade, with the AE-7 opt-in on: turn it off. An AE-7 not
-# behind a Tsi381 bridge (ASMedia: the in-tree driver hangs it), or one not
-# visible right now, is parked; a Tsi381 one goes back to the in-tree driver.
-# The /etc files are ae-ae7-enable's, not the package's: the park files
-# stay after removal and purge.
-if [ "\$1" = remove ] && { [ -e /etc/modprobe.d/ae7-override.conf ] || [ -e /etc/udev/rules.d/00-ae7-override.rules ]; }; then
-	/usr/bin/ae-ae7-enable --disable || true
-fi
-# the AE-5's opt-in pair: the in-tree driver takes the AE-5 again (nothing parked)
-if [ "\$1" = remove ] && { [ -e /etc/modprobe.d/ae5-override.conf ] || [ -e /etc/udev/rules.d/00-ae5-override.rules ]; }; then
-	/usr/bin/ae-ae5-enable --disable || true
+# removal (also "remove in-favour", a switch to another package), not
+# upgrade: the AE-7's and the AE-5's support turned off if it is on (the
+# scripts decide, 0.15.2): an AE-7 not behind a Tsi381 bridge (ASMedia: the
+# in-tree driver hangs it), or one not visible right now, is parked; a
+# Tsi381 one and an AE-5 go back to the in-tree driver; recorded in
+# /etc/creative-ae9/ as done by the removal. The /etc files are the
+# scripts', not the package's: the park files and the records stay after
+# removal and purge.
+if [ "\$1" = remove ]; then
+	/usr/bin/ae-ae7-enable --on-remove || true
+	/usr/bin/ae-ae5-enable --on-remove || true
 fi
 exit 0
 EOF

@@ -9,18 +9,19 @@ this one does, by doing what Creative's Windows driver does, step by step.
 Since v0.13.0 it also runs the **Sound Blaster AE-7**, and since v0.15.0
 the **Sound BlasterX AE-5 / AE-5 Plus**, both experimental and opt-in.
 
-**Latest: v0.15.1** (2026-12-26) · [Changelog](CHANGELOG.md) ·
+**Latest: v0.15.2** (2026-12-30) · [Changelog](CHANGELOG.md) ·
 [Releases](https://github.com/3xHelix/SbAe9-Drv/releases) ·
 Pre-releases, tested on two AE-9s, three AE-7s and two AE-5 Plus cards;
-0.15.1's own card tests ran on an AE-9 (Tsi381 bridge) and an AE-5 Plus
-(the AE-7's changes are the AE-5's code; an AE-7 session follows).
+0.15.2's card tests ran on the developer's AE-9, AE-7 (both Tsi381
+bridge) and AE-5 Plus.
 
-**New in v0.15.1:** Direct Mode keeps the start of a track after a rate
-change on every card, and starts faster on the AE-9; the rear right
-speaker no longer goes silent in DSP mode after a start-up (issue #5); on
-the AE-5: Line-In, Front Microphone, the front-panel header's reports and
-the on-card LEDs (opt-in, `ae5_led=1`). What changed is in the
-[changelog](CHANGELOG.md).
+**New in v0.15.2:** on the AE-7, optical out keeps playing while Direct
+Mode plays 44.1 or 88.2 kHz; no click (and no silent first track in VLC)
+at the first sound after the driver loads; headphone profiles sent whole
+(both ears' 513 coefficients, found by Kyrandar); the AE-7 and AE-5
+opt-in never leaves a card without a driver when the DSP firmware is
+missing, and hands it to the kernel's driver instead where that driver
+can run it. What changed is in the [changelog](CHANGELOG.md).
 
 ## Sound BlasterX AE-5 / AE-5 Plus (experimental, since v0.15.0)
 
@@ -173,8 +174,9 @@ Creative stops at DSD64 too. Those files still play, as PCM.
 - **[SbAe9-AudioMon](https://github.com/3xHelix/SbAe9-AudioMon)**: level
   meters for every AE-9 input and output, with a debug log.
 
-Driver v0.15.1 works with **SbAe9-SBC v0.32.0** and
-**SbAe9-AudioMon v0.5.8**. The AE-5 needs SbAe9-SBC v0.31.0 or later
+Driver v0.15.2 works with **SbAe9-SBC v0.32.1** and
+**SbAe9-AudioMon v0.5.8** (with SbAe9-SBC v0.32.0 the AE-7 shows a stale
+"optical silent" reason in Direct Mode at 44.1/88.2 kHz). The AE-5 needs SbAe9-SBC v0.31.0 or later
 (older versions leave it alone). Older app versions still
 work on the AE-9, with fewer controls. The AE-7's native DSD has a switch
 in SbAe9-SBC v0.30.0 and later (Settings > Device), or use the module
@@ -384,8 +386,11 @@ This driver stands on other people's work:
 - **arkhodakov**: the head unit's start-up race (PR #3) and the source
   install's early load.
 - **[mstreurman](https://github.com/mstreurman)**: testing and reports on a
-  Tsi381-bridge AE-7 (the first native DSD64 on an AE-7), and a headphone
-  profile measured with an ear cup against a microphone.
+  Tsi381-bridge AE-7 (the first native DSD64 on an AE-7), a headphone
+  profile measured with an ear cup against a microphone, and the finding
+  that the DSP keeps 513 headphone-profile coefficients per ear (with the
+  read-backs, the measurements and the 513 + 513 file format behind the
+  1026-word upload).
 - **HandsomeHans**: help decoding the boot tables, and the report behind the
   source install's command-line tools.
 - **[craciunoiuc](https://github.com/craciunoiuc)**

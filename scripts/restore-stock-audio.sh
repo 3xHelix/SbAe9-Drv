@@ -32,7 +32,10 @@
 # "ae-ae7-enable --disable", run from the copy next to this script, which
 # writes /etc/udev/rules.d/00-ae7-park.rules and /etc/modprobe.d/ae7-park.conf
 # (they stay: the card gets no driver). --stock hands it to the stock
-# drivers anyway (and removes park files left from before).
+# drivers anyway (and removes park files left from before). The AE-5's
+# opt-in goes through "ae-ae5-enable --disable" the same way. Both record
+# the choice in /etc/creative-ae9/ (ae7, ae5; 0.15.2), which stays, as the
+# park files do.
 # The firmware in /lib/firmware, this source tree and the tools in
 # /usr/local/bin (with the extractors ae-get-firmware needs) are left alone;
 # "scripts/dkms-install.sh --remove" takes those tools out.
@@ -129,6 +132,13 @@ printf '%s\n' "$AE7_OUT" | sed 's/^/  /'
 if [ "$AE7_RC" != 0 ]; then
     echo "ERROR: ae-ae7-enable ${AE7_ARGS[*]} failed (exit $AE7_RC); nothing else removed"
     exit 1
+fi
+# the AE-5's opt-in out the same way, so its "off" is recorded too (0.15.2;
+# its files are in FILES as well, for a copy of this script without it)
+AE5_ENABLE=$(cd "$(dirname "$0")" && pwd)/ae-ae5-enable
+if [ -f "$AE5_ENABLE" ] && { [ -e /etc/udev/rules.d/00-ae5-override.rules ] || [ -e /etc/modprobe.d/ae5-override.conf ]; }; then
+    unset AE5_ENABLE_ROOT
+    bash "$AE5_ENABLE" --disable 2>&1 | sed 's/^/  /'
 fi
 PARKED=0
 if [ -e /etc/udev/rules.d/00-ae7-park.rules ] || [ -e /etc/modprobe.d/ae7-park.conf ]; then PARKED=1; fi

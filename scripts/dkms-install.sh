@@ -69,7 +69,7 @@ fi
 TOOLS=(ae-get-firmware.sh ae-full-dump.sh ae9-dsp-snapshot.sh ae9-read-stress.sh
        ae-optical-passthrough ae-hp-profile ae-reload.sh ae-ae7-enable ae-ae5-enable)
 BIN=/usr/local/bin
-# their names before 0.15.1, kept as links to the new ones for 0.15.1 only
+# their names before 0.15.1, kept as links to the new ones until 0.16.0 at the earliest
 # (ae9-dsp-snapshot and ae9-read-stress are for the AE-9 alone and keep it)
 OLDNAMES=(get-firmware full-dump optical-passthrough reload hp-profile ae7-enable ae5-enable)
 # the Sound Blaster AE-7's opt-in pair (experimental), where ae-ae7-enable
@@ -135,21 +135,17 @@ drop() {
 if [ "${1:-}" = "--remove" ]; then
 	for v in $(registered); do drop "$v"; done
 	for d in /usr/src/"$NAME"-*; do if [ -d "$d" ]; then rm -rf "$d"; fi; done
-	# the AE-7 opt-in on: turn it off, as the packages' removal does (an
-	# AE-7 not behind a Tsi381 bridge, or not visible right now, is parked;
-	# a Tsi381 one goes back to the in-tree driver). This tree's copy of
-	# ae-ae7-enable. If it fails, the opt-in files stay: they name a driver
-	# that's gone, so the AE-7 is left with no driver rather than handed to
-	# snd_hda_intel.
-	if [ -e /etc/modprobe.d/ae7-override.conf ] || [ -e /etc/udev/rules.d/00-ae7-override.rules ]; then
-		bash "$SRC/scripts/ae-ae7-enable" --disable ||
-			echo "warning: ae-ae7-enable --disable failed: the AE-7's files in /etc are left as they are (the card stays without a driver); see docs/AE7.md" >&2
-	fi
-	# the AE-5 opt-in on: turn it off (the in-tree driver runs the AE-5 again)
-	if [ -e /etc/modprobe.d/ae5-override.conf ] || [ -e /etc/udev/rules.d/00-ae5-override.rules ]; then
-		bash "$SRC/scripts/ae-ae5-enable" --disable ||
-			echo "warning: ae-ae5-enable --disable failed: remove /etc/modprobe.d/ae5-override.conf and /etc/udev/rules.d/00-ae5-override.rules by hand" >&2
-	fi
+	# the AE-7's and the AE-5's support on: turn it off, as the packages'
+	# removal does (an AE-7 not behind a Tsi381 bridge, or not visible right
+	# now, is parked; a Tsi381 one and an AE-5 go back to the in-tree
+	# driver; recorded in /etc/creative-ae9/). This tree's copies of the
+	# scripts. If the AE-7's fails, its opt-in files stay: they name a
+	# driver that's gone, so the AE-7 is left with no driver rather than
+	# handed to snd_hda_intel.
+	bash "$SRC/scripts/ae-ae7-enable" --on-remove ||
+		echo "warning: ae-ae7-enable --on-remove failed: the AE-7's files in /etc are left as they are (the card stays without a driver); see docs/AE7.md" >&2
+	bash "$SRC/scripts/ae-ae5-enable" --on-remove ||
+		echo "warning: ae-ae5-enable --on-remove failed: remove /etc/modprobe.d/ae5-override.conf and /etc/udev/rules.d/00-ae5-override.rules by hand" >&2
 	tools_remove
 	early_remove
 	echo "removed from DKMS (and its tools from $BIN); build and copy the module by hand again if you still want it"
@@ -208,6 +204,11 @@ if ! modinfo -k "$(uname -r)" -n "$NAME" >/dev/null 2>&1; then
 fi
 tools_install
 echo "tools: $(printf '%s ' "${TOOLS[@]%.sh}")in $BIN (opt-in files: AE-7 $AE7SHARE, AE-5 $AE5SHARE)"
+# old-location firmware copied into creative-ae9/, earlier releases' opt-in
+# files replaced, the choice records (0.15.2), as the packages' install and
+# upgrade do
+bash "$SRC/scripts/ae-ae7-enable" --migrate || true
+bash "$SRC/scripts/ae-ae5-enable" --migrate || true
 early_install
 echo "done: $NAME $VER is in DKMS, built for $built kernel(s);"
 echo "new kernels get it built automatically. Reboot to load it."

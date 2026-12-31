@@ -63,8 +63,9 @@ so):
   on an AE-9); whether Windows does the same is being checked.
 - **Optical out** (0.14.0): its own output, PCM device 4 (`hw:AE7,4`, the
   "Optical Out" output in PipeWire), at 44.1, 48, 88.2 and 96 kHz, 16-bit or
-  24-bit, with "Optical Out Playback Switch". It's silent while Direct Mode
-  plays 44.1 or 88.2 kHz (the card's S/PDIF transmitter feeds the DAC then).
+  24-bit, with "Optical Out Playback Switch". It keeps playing while Direct
+  Mode plays 44.1 or 88.2 kHz (0.15.2; before, it went silent then); it's
+  silent only while native DSD plays.
   **"Optical Out Mirror Switch"** (0.14.1, off by default) puts the card's mix
   (after SBX and the EQ) on optical while nothing plays to device 4, as
   Creative's "Play stereo mix to digital output". In a test round it worked
@@ -232,13 +233,33 @@ no saved volume for them. Turn up slowly from there.
    (sets the driver's `ae7=1` option, and hands the card over if
    `snd_hda_intel` loads first), removes the park files if the card was
    parked, and reloads udev. Running it again changes nothing. It refuses
-   to run if there's no AE-7 in the PC (`--force` installs anyway).
+   to run if there's no AE-7 in the PC (`--force` installs anyway). Without
+   the firmware from step 2 (0.15.2) it stops for an AE-7 with a Tsi381
+   bridge, which keeps the kernel's driver meanwhile; on any other AE-7 it
+   goes ahead with a warning: the card then has no driver until the
+   firmware is installed, rather than the kernel's driver that hangs an
+   ASMedia AE-7. Firmware installed before 0.10.1 sits in the firmware
+   folder itself rather than in `creative-ae9/`; "on" copies it into
+   `creative-ae9/` first (the old copies stay), and so does every package
+   upgrade (`ae-ae7-enable --migrate`): the hand-over files look in
+   `creative-ae9/` only. "On" and every package upgrade also replace the
+   AE-7's and the AE-5's opt-in files from earlier releases with this
+   version's (only copies that are byte for byte a release's; one you
+   changed is left alone): of all these files, modprobe runs one
+   `install snd_hda_intel` line for every card, and the AE-5's sorts
+   first. It also writes down the choice in
+   `/etc/creative-ae9/ae7` (see [Going back](#going-back)).
 4. **Reboot.** A full power-off (PSU off or unplugged for 15-30 s) is the
    safest first start, as for the AE-9.
 
 Without `ae7=1` the driver refuses an AE-7 that's handed to it, with one line
 in the kernel log (see
-[TROUBLESHOOTING.md](TROUBLESHOOTING.md#quick-fixes)).
+[TROUBLESHOOTING.md](TROUBLESHOOTING.md#quick-fixes)). Since 0.15.2 it also
+refuses an AE-7 when the firmware isn't installed, with a line naming the
+two files, and never starts the card without its DSP. The files from step 3
+check for the firmware too: without it, an AE-7 behind a Tsi381 bridge
+stays with the kernel's driver, and one behind an ASMedia (or unknown)
+bridge is left with no driver, so the kernel's driver can't hang the PC.
 
 ## Checking that it works
 
@@ -335,12 +356,25 @@ the hand-over fallback must read `works`.
   bridge this hangs the PC at boot.
 - **Remove the whole driver:** remove the package (see the
   [README](../README.md#install)). With the AE-7 support on, the removal
-  turns it off first, as `--disable` does, so an ASMedia AE-7 is parked.
+  turns it off first, as `--disable` does, so an ASMedia AE-7 is parked
+  (the packages run `ae-ae7-enable --on-remove`, which does nothing when
+  the support is off: a park, or the kernel's driver, stays as it is).
   From a source install, `sudo scripts/dkms-install.sh --remove` does the
   same for the AE-7, and `scripts/restore-stock-audio.sh` removes the
   driver and restores stock `snd_hda_intel`, and also removes the AE-7's
   opt-in files and any test kit leftovers; an ASMedia AE-7 is parked
   (`restore-stock-audio.sh --stock` hands it to the kernel's driver).
+- **Your choice is written down** (0.15.2): each `sudo ae-ae7-enable` and
+  `--disable` also writes `/etc/creative-ae9/ae7`: `on`, `park` (off,
+  parked) or `stock` (off, the kernel's driver), with the date. For a
+  Tsi381 card, that's the only trace "off" leaves, so if you turned a
+  Tsi381 AE-7 off before 0.15.2, run `sudo ae-ae7-enable --disable` once
+  more to have it written down. Removing the package with the support on
+  writes `removed-park` or `removed-stock` instead (not your choice). The
+  file is yours, not the package's: it stays after removal. Nothing reads it
+  to hand the card over yet (the files above do that); it keeps the choice
+  for a later release that may turn the AE-7 on by default, and `--status`
+  shows it.
 - **Un-parking:** the park files are yours, not the package's, so they stay
   when the driver is removed (also with `apt purge`). `sudo ae-ae7-enable`
   replaces them (this driver runs the AE-7);

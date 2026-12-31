@@ -6,7 +6,7 @@
 %global srcname SbAe9-Drv
 
 Name:           creative-ae9
-Version:        0.15.1
+Version:        0.15.2
 Release:        1%{?dist}
 Summary:        Creative Sound Blaster AE-9 driver: boot setup, firmware helper, tools
 License:        GPL-2.0-or-later
@@ -70,6 +70,7 @@ install -D -m 644 config/ae7/ae7-override.conf %{buildroot}%{_datadir}/%{name}/a
 install -D -m 644 config/ae5/00-ae5-override.rules %{buildroot}%{_datadir}/%{name}/ae5/00-ae5-override.rules
 install -D -m 644 config/ae5/ae5-override.conf %{buildroot}%{_datadir}/%{name}/ae5/ae5-override.conf
 install -D -m 644 config/50-ae9-safe-volume.conf %{buildroot}%{_datadir}/wireplumber/wireplumber.conf.d/50-ae9-safe-volume.conf
+install -D -m 644 config/52-ae9-acp-probe.conf %{buildroot}%{_datadir}/wireplumber/wireplumber.conf.d/52-ae9-acp-probe.conf
 # no 51-ae9-safe-volume.lua: Fedora's WirePlumber 0.5 reads the .conf and
 # only warns about a .lua ("Old configuration file detected")
 install -D -m 755 scripts/ae-get-firmware.sh %{buildroot}%{_bindir}/ae-get-firmware
@@ -81,7 +82,7 @@ install -D -m 755 scripts/ae-reload.sh %{buildroot}%{_bindir}/ae-reload
 install -D -m 755 scripts/ae-hp-profile %{buildroot}%{_bindir}/ae-hp-profile
 install -D -m 755 scripts/ae-ae7-enable %{buildroot}%{_bindir}/ae-ae7-enable
 install -D -m 755 scripts/ae-ae5-enable %{buildroot}%{_bindir}/ae-ae5-enable
-# the old ae9-* names (before 0.15.1) as links, for 0.15.1 only
+# the old ae9-* names (before 0.15.1) as links, until 0.16.0 at the earliest
 for n in get-firmware full-dump optical-passthrough reload hp-profile ae7-enable ae5-enable; do
 	ln -s ae-$n %{buildroot}%{_bindir}/ae9-$n
 done
@@ -95,6 +96,14 @@ done
 
 %post
 udevadm control --reload >/dev/null 2>&1 || :
+# 0.15.2: DSP firmware left in its old location (before 0.10.1) copied
+# into creative-ae9/, where the hand-over files look; both cards' opt-in
+# files in /etc that are byte for byte an earlier release's replaced by
+# this version's (one install line runs for every card); the choice records:
+# the AE-7's and AE-5's state from before, as the files in /etc show it,
+# when nothing is recorded yet
+%{_bindir}/ae-ae7-enable --migrate || :
+%{_bindir}/ae-ae5-enable --migrate || :
 if [ "$1" -eq 1 ]; then
 	echo "creative-ae9: the DSP firmware isn't included. Install it (and the headphone"
 	echo "profiles) from Creative's AE-9 installer with"
@@ -103,16 +112,15 @@ if [ "$1" -eq 1 ]; then
 fi
 
 %preun
-# removal, not upgrade, with the AE-7 opt-in on: turn it off. An AE-7 not
-# behind a Tsi381 bridge (ASMedia: the in-tree driver hangs it), or one not
-# visible right now, is parked; a Tsi381 one goes back to the in-tree driver.
-# The /etc files are ae-ae7-enable's, not ours: the park files stay.
-if [ "$1" -eq 0 ] && { [ -e /etc/modprobe.d/ae7-override.conf ] || [ -e /etc/udev/rules.d/00-ae7-override.rules ]; }; then
-	%{_bindir}/ae-ae7-enable --disable || :
-fi
-# the AE-5's opt-in pair: the in-tree driver takes the AE-5 again (nothing parked)
-if [ "$1" -eq 0 ] && { [ -e /etc/modprobe.d/ae5-override.conf ] || [ -e /etc/udev/rules.d/00-ae5-override.rules ]; }; then
-	%{_bindir}/ae-ae5-enable --disable || :
+# removal, not upgrade: the AE-7's and the AE-5's support turned off if it
+# is on (the scripts decide, 0.15.2): an AE-7 not behind a Tsi381 bridge
+# (ASMedia: the in-tree driver hangs it), or one not visible right now, is
+# parked; a Tsi381 one and an AE-5 go back to the in-tree driver; recorded
+# in /etc/creative-ae9/ as done by the removal. The /etc files are the
+# scripts', not ours: the park files and the records stay.
+if [ "$1" -eq 0 ]; then
+	%{_bindir}/ae-ae7-enable --on-remove || :
+	%{_bindir}/ae-ae5-enable --on-remove || :
 fi
 
 %postun
@@ -134,6 +142,7 @@ udevadm control --reload >/dev/null 2>&1 || :
 %dir %{_datadir}/wireplumber
 %dir %{_datadir}/wireplumber/wireplumber.conf.d
 %{_datadir}/wireplumber/wireplumber.conf.d/50-ae9-safe-volume.conf
+%{_datadir}/wireplumber/wireplumber.conf.d/52-ae9-acp-probe.conf
 %{_bindir}/ae-get-firmware
 %{_bindir}/ae-full-dump
 %{_bindir}/ae9-dsp-snapshot
@@ -153,6 +162,13 @@ udevadm control --reload >/dev/null 2>&1 || :
 %{_datadir}/%{name}/
 
 %changelog
+* Wed Dec 30 2026 3xHelix <86426476+3xHelix@users.noreply.github.com> - 0.15.2-1
+- Driver 0.15.2: AE-7 optical out keeps playing alongside Direct Mode at
+  44.1/88.2 kHz; no click at the first sound after a load (WirePlumber
+  rule, profile sets); headphone profiles sent whole (1026 words);
+  AE-7/AE-5 opt-in: never without the DSP firmware, hand-over to the
+  in-tree driver, one fallback line for every card (see CHANGELOG)
+
 * Sat Dec 26 2026 3xHelix <86426476+3xHelix@users.noreply.github.com> - 0.15.1-1
 - Driver 0.15.1: Direct Mode keeps the start of a track after a rate
   change (all cards) and starts faster on the AE-9; issue #5 fixed (rear

@@ -48,7 +48,7 @@ adapted, with the original copyright notices.
 | `scripts/ae9-surround-test.sh` | Speaks each 5.1 channel's name |
 | `scripts/restore-stock-audio.sh` | Removes the driver and restores stock `snd_hda_intel` (an AE-7 not behind a Tsi381 is parked; `--stock` hands it over) |
 | `scripts/ae-ae7-enable`, `config/ae7/00-ae7-override.rules`, `config/ae7/ae7-override.conf` | `ae-ae7-enable`: turns the AE-7 support on or off: the two files hand an AE-7 to this driver and set `ae7=1`; shipped inactive. Off parks an AE-7 not behind a Tsi381 bridge (no driver: `snd_hda_intel` hangs ASMedia AE-7s at boot); the script writes the park pair, `00-ae7-park.rules` and `ae7-park.conf`, itself |
-| `scripts/ae9-full-dump.sh`, `scripts/ae9-reload.sh`, `scripts/ae9-get-firmware.sh`, `scripts/ae9-hp-profile`, `scripts/ae9-optical-passthrough`, `scripts/ae9-ae7-enable`, `scripts/ae9-ae5-enable` | The old names (before 0.15.1): each runs its `ae-` command. 0.15.1 only; the packages make the same names as links |
+| `scripts/ae9-full-dump.sh`, `scripts/ae9-reload.sh`, `scripts/ae9-get-firmware.sh`, `scripts/ae9-hp-profile`, `scripts/ae9-optical-passthrough`, `scripts/ae9-ae7-enable`, `scripts/ae9-ae5-enable` | The old names (before 0.15.1): each runs its `ae-` command. Kept until 0.16.0 at the earliest; the packages make the same names as links |
 | `config/creative-ae7.conf`, `config/89-ae7-pipewire.rules` | The AE-7's PipeWire profile set and its udev rule (act only on an AE-7 this driver runs) |
 | `packaging/` | Fedora/COPR specs (akmod, DKMS), the Debian package builder |
 

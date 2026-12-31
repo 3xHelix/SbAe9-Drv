@@ -296,7 +296,7 @@ DEFINE_SEQ_ATTRIBUTE(vlog_seq);
  * driver on an AE-7 by itself. The AE-5 and AE-5 Plus are 1102:0012
  * (subsystems 0x0051, 0x0191), as are the Recon3D, Z and ZxR (in-tree
  * snd_hda_intel + ca0132); the AE-5s are opt-in the AE-7's way (a
- * driver_override and ae5=1, ae9-ae5-enable). None of the others may get
+ * driver_override and ae5=1, ae-ae5-enable). None of the others may get
  * the AE-9 bus reset, BAR2 set-up and Windows replay: ae9_board_lookup()
  * refuses them if a driver_override or new_id sends one here anyway.
  *
@@ -384,7 +384,7 @@ static const struct creative_ae9_bar_layout *ae9_board_lookup(struct pci_dev *pd
 			 * off, as the bring-up's check (creative_ae7_core.c) */
 			if (ae9_ae5_opt == 1)
 				return &ae9_layout;
-			dev_notice(&pdev->dev, "%s found: experimental support is off; see docs/AE5.md (run ae9-ae5-enable)\n",
+			dev_notice(&pdev->dev, "%s found: experimental support is off; see docs/AE5.md (run ae-ae5-enable)\n",
 				   name);
 			return NULL;
 		} else if (pdev->subsystem_device == CREATIVE_SUBSYS_AE7) {
@@ -395,7 +395,7 @@ static const struct creative_ae9_bar_layout *ae9_board_lookup(struct pci_dev *pd
 				/* experimental, opt-in: ae7=1 (creative_ae7_core.c) */
 				return &ae9_layout;
 			} else {
-				dev_notice(&pdev->dev, "Sound Blaster AE-7 found: experimental support is off; see docs/AE7.md (run ae9-ae7-enable)\n");
+				dev_notice(&pdev->dev, "Sound Blaster AE-7 found: experimental support is off; see docs/AE7.md (run ae-ae7-enable)\n");
 				return NULL;
 			}
 		} else {
@@ -419,6 +419,32 @@ refuse:
 		dev_warn(&pdev->dev, AE9_REFUSED, name, pdev->vendor, pdev->device,
 			 pdev->subsystem_vendor, pdev->subsystem_device, why);
 	return NULL;
+}
+
+/*
+ * The firmware guard (0.15.2). An AE-5 or AE-7 that ae9_board_lookup() let
+ * through (ae5=1, ae7=1) is refused without the DSP firmware, before
+ * anything is enabled or mapped: it never starts without its DSP. The
+ * hand-over files check for the firmware too before they mark a card
+ * (config/ae5/, config/ae7/): without it an AE-5, or an AE-7 behind a
+ * Tsi381 bridge, stays with the in-tree driver, and any other AE-7 is
+ * marked anyway and so stays unbound here (parked) rather than reaching
+ * snd_hda_intel. -ENODEV, not -EPROBE_DEFER: the module loads from the root
+ * file system (kept out of the initramfs, config/ae9-omit.conf), where the
+ * firmware already is or isn't, and installing it asks for a reboot
+ * anyway. The AE-9 is left as it was.
+ */
+static bool ae9_fw_guard(struct pci_dev *pdev)
+{
+	bool ae7 = pdev->subsystem_device == CREATIVE_SUBSYS_AE7;
+
+	if (pdev->subsystem_device == CREATIVE_SUBSYS_AE9 || creative_dsp_fw_present(&pdev->dev))
+		return true;
+	dev_warn(&pdev->dev, "%s: the DSP firmware isn't installed (creative-ae9/ctefx-desktop.bin and ctefx-ae9-overlay.bin), so the card is left alone; install it with ae-get-firmware, then reboot (docs/%s.md)\n",
+		 ae7 ? "Sound Blaster AE-7" :
+		 pdev->subsystem_device == CREATIVE_SUBSYS_AE5 ? "Sound BlasterX AE-5" : "Sound BlasterX AE-5 Plus",
+		 ae7 ? "AE7" : "AE5");
+	return false;
 }
 
 /* ------------------------------------------------------------------ */
@@ -6660,9 +6686,10 @@ static int creative_ae9_probe(struct pci_dev *pdev,
 	unsigned long flags;
 	int ret;
 
-	/* the AE-9 only, before anything is enabled or mapped */
+	/* the AE-9 only (an AE-5 or AE-7 with its option and the firmware),
+	 * before anything is enabled or mapped */
 	layout = ae9_board_lookup(pdev);
-	if (!layout)
+	if (!layout || !ae9_fw_guard(pdev))
 		return -ENODEV;
 	/* both BARs at least the 16 KB the driver (and debugfs r0/w0/r2/w2)
 	 * may touch; every AE-9 and AE-7 seen has exactly that */

@@ -163,6 +163,15 @@ sudo ae-ae5-enable            # then reboot; --status shows what's installed, --
 `--disable` gives the AE-5 back to the kernel's driver (nothing is
 parked). Everything about the AE-5: [AE5.md](AE5.md).
 
+Both commands want the firmware installed first (0.15.2; `--force` skips
+that; `ae-ae7-enable` goes ahead anyway, with a warning, for an AE-7 that
+isn't behind a Tsi381 bridge, which then has no driver until the firmware
+is there), and both write the choice down in `/etc/creative-ae9/` (`ae7`,
+`ae5`). `scripts/dkms-install.sh` runs their `--migrate` (copies firmware
+left in its pre-0.10.1 place into `creative-ae9/`, writes the record an
+older install's files show) after installing, and their `--on-remove`
+(turns the support off if it's on) with `--remove`, as the packages do.
+
 ## 4. PipeWire profiles (stereo and 5.1)
 
 Without this PipeWire only gives the card its stereo fallback profiles. The

@@ -18,7 +18,7 @@
 %endif
 
 Name:           creative-ae9-dkms
-Version:        0.15.1
+Version:        0.15.2
 Release:        1
 Summary:        Creative Sound Blaster AE-9 driver (DKMS)
 License:        GPL-2.0-or-later
@@ -57,7 +57,7 @@ ae-get-firmware with Creative's AE-9 installer afterwards.
 %install
 d=%{buildroot}/usr/src/%{modname}-%{version}
 install -d $d
-install -m 644 Makefile *.c *.h $d/
+install -m 644 Makefile creative_ae[79]*.c creative_ae[79]*.h ca0132_regs.h $d/
 sed 's/^PACKAGE_VERSION=.*/PACKAGE_VERSION="%{version}"/' dkms.conf > $d/dkms.conf
 install -D -m 644 config/00-ae9-override.rules %{buildroot}/usr/lib/udev/rules.d/00-ae9-override.rules
 install -D -m 644 config/89-ae9-pipewire.rules %{buildroot}/usr/lib/udev/rules.d/89-ae9-pipewire.rules
@@ -79,6 +79,7 @@ install -D -m 644 config/ae7/ae7-override.conf %{buildroot}/usr/share/creative-a
 install -D -m 644 config/ae5/00-ae5-override.rules %{buildroot}/usr/share/creative-ae9/ae5/00-ae5-override.rules
 install -D -m 644 config/ae5/ae5-override.conf %{buildroot}/usr/share/creative-ae9/ae5/ae5-override.conf
 install -D -m 644 config/50-ae9-safe-volume.conf %{buildroot}/usr/share/wireplumber/wireplumber.conf.d/50-ae9-safe-volume.conf
+install -D -m 644 config/52-ae9-acp-probe.conf %{buildroot}/usr/share/wireplumber/wireplumber.conf.d/52-ae9-acp-probe.conf
 %if %{wp04}
 install -D -m 644 config/51-ae9-safe-volume.lua %{buildroot}/usr/share/wireplumber/main.lua.d/51-ae9-safe-volume.lua
 %endif
@@ -91,7 +92,7 @@ install -D -m 755 scripts/ae-reload.sh %{buildroot}/usr/bin/ae-reload
 install -D -m 755 scripts/ae-hp-profile %{buildroot}/usr/bin/ae-hp-profile
 install -D -m 755 scripts/ae-ae7-enable %{buildroot}/usr/bin/ae-ae7-enable
 install -D -m 755 scripts/ae-ae5-enable %{buildroot}/usr/bin/ae-ae5-enable
-# the old ae9-* names (before 0.15.1) as links, for 0.15.1 only
+# the old ae9-* names (before 0.15.1) as links, until 0.16.0 at the earliest
 for n in get-firmware full-dump optical-passthrough reload hp-profile ae7-enable ae5-enable; do
 	ln -s ae-$n %{buildroot}/usr/bin/ae9-$n
 done
@@ -109,6 +110,14 @@ for k in /lib/modules/*; do
 	dkms install -m %{modname} -v %{version} -k "$k" || echo "creative-ae9-dkms: DKMS build for $k failed (see above)" >&2
 done
 udevadm control --reload >/dev/null 2>&1 || :
+# 0.15.2: DSP firmware left in its old location (before 0.10.1) copied
+# into creative-ae9/, where the hand-over files look; both cards' opt-in
+# files in /etc that are byte for byte an earlier release's replaced by
+# this version's (one install line runs for every card); the choice records:
+# the AE-7's and AE-5's state from before, as the files in /etc show it,
+# when nothing is recorded yet
+/usr/bin/ae-ae7-enable --migrate || :
+/usr/bin/ae-ae5-enable --migrate || :
 if ! ae-get-firmware --check >/dev/null 2>&1; then
 	echo "creative-ae9: the DSP firmware isn't included (it's Creative's). Install it, and"
 	echo "the headphone profiles, from Creative's AE-9 installer (needs innoextract):"
@@ -119,16 +128,15 @@ fi
 %preun
 # this version leaves DKMS on removal and on upgrade (the new one adds itself)
 dkms remove -m %{modname} -v %{version} --all >/dev/null 2>&1 || :
-# removal, not upgrade, with the AE-7 opt-in on: turn it off. An AE-7 not
-# behind a Tsi381 bridge (ASMedia: the in-tree driver hangs it), or one not
-# visible right now, is parked; a Tsi381 one goes back to the in-tree driver.
-# The /etc files are ae-ae7-enable's, not ours: the park files stay.
-if [ "$1" -eq 0 ] && { [ -e /etc/modprobe.d/ae7-override.conf ] || [ -e /etc/udev/rules.d/00-ae7-override.rules ]; }; then
-	/usr/bin/ae-ae7-enable --disable || :
-fi
-# the AE-5's opt-in pair: the in-tree driver takes the AE-5 again (nothing parked)
-if [ "$1" -eq 0 ] && { [ -e /etc/modprobe.d/ae5-override.conf ] || [ -e /etc/udev/rules.d/00-ae5-override.rules ]; }; then
-	/usr/bin/ae-ae5-enable --disable || :
+# removal, not upgrade: the AE-7's and the AE-5's support turned off if it
+# is on (the scripts decide, 0.15.2): an AE-7 not behind a Tsi381 bridge
+# (ASMedia: the in-tree driver hangs it), or one not visible right now, is
+# parked; a Tsi381 one and an AE-5 go back to the in-tree driver; recorded
+# in /etc/creative-ae9/ as done by the removal. The /etc files are the
+# scripts', not ours: the park files and the records stay.
+if [ "$1" -eq 0 ]; then
+	/usr/bin/ae-ae7-enable --on-remove || :
+	/usr/bin/ae-ae5-enable --on-remove || :
 fi
 
 %postun
@@ -156,6 +164,7 @@ udevadm control --reload >/dev/null 2>&1 || :
 %dir /usr/share/wireplumber
 %dir /usr/share/wireplumber/wireplumber.conf.d
 /usr/share/wireplumber/wireplumber.conf.d/50-ae9-safe-volume.conf
+/usr/share/wireplumber/wireplumber.conf.d/52-ae9-acp-probe.conf
 %if %{wp04}
 %dir /usr/share/wireplumber/main.lua.d
 /usr/share/wireplumber/main.lua.d/51-ae9-safe-volume.lua
@@ -179,6 +188,13 @@ udevadm control --reload >/dev/null 2>&1 || :
 /usr/share/creative-ae9/
 
 %changelog
+* Wed Dec 30 2026 3xHelix <86426476+3xHelix@users.noreply.github.com> - 0.15.2-1
+- Driver 0.15.2: AE-7 optical out keeps playing alongside Direct Mode at
+  44.1/88.2 kHz; no click at the first sound after a load (WirePlumber
+  rule, profile sets); headphone profiles sent whole (1026 words);
+  AE-7/AE-5 opt-in: never without the DSP firmware, hand-over to the
+  in-tree driver, one fallback line for every card (see CHANGELOG)
+
 * Sat Dec 26 2026 3xHelix <86426476+3xHelix@users.noreply.github.com> - 0.15.1-1
 - Driver 0.15.1: Direct Mode keeps the start of a track after a rate
   change (all cards) and starts faster on the AE-9; issue #5 fixed (rear

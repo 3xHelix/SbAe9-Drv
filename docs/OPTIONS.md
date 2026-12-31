@@ -122,7 +122,9 @@ head-unit poll, volume display and knob.
   `/etc/modprobe.d/ae7-override.conf`, next to the file that hands the card
   to this driver); setting the option alone doesn't hand the card over. The
   test kits' values 2 to 5 are treated as 1 in 0.13.0, with one line in the
-  kernel log. The AE-9 ignores it. Since 0.13.0.
+  kernel log. With 1 the driver still refuses an AE-7 when the DSP
+  firmware isn't installed (0.15.2; one line in the kernel log). The AE-9
+  ignores it. Since 0.13.0.
 - `ae7_dsd` (0, writable at runtime, applied at the next stream open;
   since 0.14.2): native DSD64 on the AE-7 (`pcm_dsd` above, on the AE-7's
   `hw:AE7,0` with "Direct Mode Switch" on). 1 = offered (with `pcm_dsd`
@@ -141,8 +143,10 @@ head-unit poll, volume display and knob.
   treated as 0 (unlike `ae7`, no test values). `sudo ae-ae5-enable`
   sets 1 for you (in `/etc/modprobe.d/ae5-override.conf`, next to the file
   that hands the card to this driver); setting the option alone doesn't
-  hand the card over. The AE-9 and the AE-7 ignore it. Tested on two AE-5
-  Plus cards (what was and wasn't: [AE5.md](AE5.md)).
+  hand the card over. With 1 the driver still refuses an AE-5 when the DSP
+  firmware isn't installed (0.15.2; one line in the kernel log). The AE-9
+  and the AE-7 ignore it. Tested on two AE-5 Plus cards (what was and
+  wasn't: [AE5.md](AE5.md)).
 - `ae5_led` (0): the AE-5's five on-card LEDs (behind the logo) as three
   controls on the card interface: `AE-5 On-Card LEDs` (15 bytes: red,
   green, blue for each of the five LEDs, LED 0 first; LED 0 is the one

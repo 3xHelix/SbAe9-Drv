@@ -174,7 +174,21 @@ sudo ae-ae5-enable --disable  # off: the kernel's driver runs it again
 
 Reboot after either. "On" installs `/etc/udev/rules.d/00-ae5-override.rules`
 (it hands the AE-5 to this driver) and `/etc/modprobe.d/ae5-override.conf`
-(the option `ae5=1`). The driver takes a card only by its AE-5 subsystem
+(the option `ae5=1`). It needs the firmware first (`ae-get-firmware`, as
+for the AE-9): since 0.15.2 "on" stops without it (`--force` installs
+anyway), the driver refuses an AE-5 without it (one line in the kernel
+log naming the two files), and the two files leave the AE-5 with the
+kernel's driver until it's there. Firmware installed before 0.10.1 (in the
+firmware folder itself, not in `creative-ae9/`) is copied into
+`creative-ae9/` by "on" and by every package upgrade (`ae-ae5-enable
+--migrate`); the old copies stay. "On" and every package upgrade also
+replace the AE-5's and the AE-7's opt-in files from earlier releases with
+this version's (only byte-for-byte copies of a release's; one you changed
+is left alone): modprobe runs one `install snd_hda_intel` line, the
+first of all these files, for every card. Each "on" and "off" is also written down
+in `/etc/creative-ae9/ae5` (`on` or `stock`, with the date; `removed-stock`
+when the package was removed with the support on); the file stays after
+removal, and `--status` shows it. The driver takes a card only by its AE-5 subsystem
 IDs and then checks the card's own IDs again (its board ID and its codec's
 subsystem ID) before it runs it: the Recon3D, Z and ZxR, which share the
 AE-5's PCI device ID, are never taken for an AE-5.

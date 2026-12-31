@@ -7,11 +7,33 @@
 # Recon3D, Z and ZxR share that device ID (their subsystems differ), and
 # the driver checks the card's own IDs (BAR2+0x4, codec 1's subsystem)
 # again before it runs it. Shipped inactive in /usr/share/creative-ae9/ae5/;
-# "sudo ae9-ae5-enable" copies it to /etc/udev/rules.d/ together with
+# "sudo ae-ae5-enable" copies it to /etc/udev/rules.d/ together with
 # ae5-override.conf (the driver takes an AE-5 only with ae5=1), and
-# "sudo ae9-ae5-enable --disable" removes both: the in-tree driver
+# "sudo ae-ae5-enable --disable" removes both: the in-tree driver
 # (snd_hda_intel + ca0132) runs the card again. Reboot after either.
 # As 00-ae7-override.rules: a driver already registered isn't offered a
 # device whose driver_override is set later, so the rule then asks for a
 # probe (a bound card is left as it is).
-ACTION=="add", SUBSYSTEM=="pci", ATTR{vendor}=="0x1102", ATTR{device}=="0x0012", ATTR{subsystem_vendor}=="0x1102", ATTR{subsystem_device}=="0x0051|0x0191", ATTR{driver_override}="snd-hda-codec-creative-ae9", RUN+="/bin/sh -c 'echo $kernel > /sys/bus/pci/drivers_probe'"
+ACTION!="add", GOTO="ae5_override_end"
+SUBSYSTEM!="pci", GOTO="ae5_override_end"
+ATTR{vendor}!="0x1102", GOTO="ae5_override_end"
+ATTR{device}!="0x0012", GOTO="ae5_override_end"
+ATTR{subsystem_vendor}!="0x1102", GOTO="ae5_override_end"
+ATTR{subsystem_device}!="0x0051|0x0191", GOTO="ae5_override_end"
+# The firmware guard (0.15.2). The driver runs an AE-5 only with the DSP
+# firmware ae-get-firmware installs in creative-ae9/, both images (it
+# refuses the card without them). With the firmware there, or in the
+# initramfs (where it can't be seen: the card is only marked there, the
+# driver isn't in it), the card is handed over.
+TEST=="/etc/initrd-release", GOTO="ae5_override"
+TEST=="/init", GOTO="ae5_override"
+TEST=="/lib/firmware/creative-ae9/ctefx-desktop.bin", TEST=="/lib/firmware/creative-ae9/ctefx-ae9-overlay.bin", GOTO="ae5_override"
+TEST=="/lib/firmware/updates/creative-ae9/ctefx-desktop.bin", TEST=="/lib/firmware/updates/creative-ae9/ctefx-ae9-overlay.bin", GOTO="ae5_override"
+TEST=="/etc/firmware/creative-ae9/ctefx-desktop.bin", TEST=="/etc/firmware/creative-ae9/ctefx-ae9-overlay.bin", GOTO="ae5_override"
+# Without it the in-tree driver keeps the AE-5 (a mark of ours from the
+# initramfs is taken back).
+ATTR{driver_override}=="snd-hda-codec-creative-ae9", RUN+="/bin/sh -c 'echo > /sys$devpath/driver_override; echo $kernel > /sys/bus/pci/drivers_probe'"
+GOTO="ae5_override_end"
+LABEL="ae5_override"
+ATTR{driver_override}="snd-hda-codec-creative-ae9", RUN+="/bin/sh -c 'echo $kernel > /sys/bus/pci/drivers_probe'"
+LABEL="ae5_override_end"

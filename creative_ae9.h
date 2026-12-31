@@ -61,7 +61,7 @@ static inline void ae9_writel(u32 v, volatile void __iomem *a)
 #define writel(v, a)	ae9_writel((v), (a))
 
 #define CREATIVE_AE9_DRV_NAME		"snd-hda-codec-creative-ae9"
-#define CREATIVE_AE9_DRV_VERSION	"0.15.1"
+#define CREATIVE_AE9_DRV_VERSION	"0.15.2"
 #define CREATIVE_AE9_DRV_DESC		"Creative Sound Blaster AE-9 (and AE-7 and AE-5, experimental) HDA controller"
 
 /* ------------------------------------------------------------------ */
@@ -741,6 +741,7 @@ void creative_ae9_sense_stop(struct creative_chip *chip);
 unsigned int creative_ae9_dma_stop_all(struct creative_chip *chip);
 unsigned int creative_ae9_sd_stop_running(struct creative_chip *chip, const char *why);
 void creative_ae9_spdif_out_refresh(struct creative_chip *chip);
+int creative_ae9_spdif_out_check_unbound(struct creative_chip *chip);
 void creative_ae9_dead_work(struct work_struct *w);
 void creative_ae9_health_notify(struct creative_chip *chip);
 void creative_ae9_r51_reset(struct creative_chip *chip);
@@ -901,6 +902,7 @@ int creative_dsp_chipio_read(struct creative_chip *chip,
 			     unsigned int addx, unsigned int *data);
 int creative_dsp_prepare(struct creative_chip *chip);
 int creative_dsp_load_firmware(struct creative_chip *chip);
+bool creative_dsp_fw_present(struct device *dev);
 void creative_ae9_vlog(struct creative_chip *chip, u32 val, u32 ex, bool is_resp);
 u16 creative_ae9_stream_format(unsigned int channels, unsigned int bits,
 				unsigned int rate);

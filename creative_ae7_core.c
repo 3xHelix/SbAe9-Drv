@@ -9,11 +9,11 @@
 // Health" controls) without exporting them.
 //
 // Opt-in: the id_table stays the AE-9's, so an AE-7 comes here only by a
-// driver_override (the opt-in udev rule, ae9-ae7-enable), and is run only
+// driver_override (the opt-in udev rule, ae-ae7-enable), and is run only
 // with the option ae7=1; with ae7=0 ae9_board_lookup() (core.c) refuses it.
 //
 // The AE-5 and AE-5 Plus (experimental, the option ae5=1 and
-// ae9-ae5-enable, the same way): the AE-7's board ops and sequences with the
+// ae-ae5-enable, the same way): the AE-7's board ops and sequences with the
 // AE-5's constants where its Windows capture (2026-12-16) differs
 // (ae9_is_ae5(); creative_ae7.h's AE5_*), its own identify checks
 // (creative_ae5_bringup_check(), creative_ae5_codecs_check()).
@@ -29,7 +29,7 @@
  */
 int ae9_ae7_opt;
 module_param_named(ae7, ae9_ae7_opt, int, 0444);
-MODULE_PARM_DESC(ae7, "Sound Blaster AE-7, experimental: 0 = leave an AE-7 alone (default), 1 = run it (docs/AE7.md; ae9-ae7-enable sets it); 2-5 (test kits) = 1");
+MODULE_PARM_DESC(ae7, "Sound Blaster AE-7, experimental: 0 = leave an AE-7 alone (default), 1 = run it (docs/AE7.md; ae-ae7-enable sets it); 2-5 (test kits) = 1");
 
 /* the AE-7's level (AE7_MODE_*): set at each bring-up (creative_ae7_level()) */
 int ae9_ae7_mode;
@@ -47,7 +47,7 @@ int ae9_ae7_mode;
  */
 int ae9_ae5_opt;
 module_param_named(ae5, ae9_ae5_opt, int, 0444);
-MODULE_PARM_DESC(ae5, "Sound BlasterX AE-5 / AE-5 Plus support, experimental, opt-in: 0 = leave an AE-5 alone (default), 1 = run it (any other value: off); ae9-ae5-enable sets it (docs/AE5.md)");
+MODULE_PARM_DESC(ae5, "Sound BlasterX AE-5 / AE-5 Plus support, experimental, opt-in: 0 = leave an AE-5 alone (default), 1 = run it (any other value: off); ae-ae5-enable sets it (docs/AE5.md)");
 
 #ifdef AE9_TEST
 /*
@@ -470,14 +470,14 @@ static void creative_ae7_spdif_source(struct creative_chip *chip, bool on)
 		return;
 	/*
 	 * The first 1 after a bring-up: converter 0x05 set up and let go
-	 * first, as before every 1 that played (kit 16); not while the S/PDIF
-	 * transmitter carries a Direct Mode stream to the DAC (the hold: 0x05
-	 * stays unbound), then at the next 1. A 1 sent during the hold gets
-	 * its set-up when the hold ends (its refresh asks for 1 again, which
-	 * the card already holds): 0 first, as the bring-up's set-up has it,
-	 * then the set-up, then 1 again. Without it the mirror switched on in
-	 * Direct Mode at 44.1 kHz, or after such a stream, stayed silent after
-	 * the hold (found in a pre-release review). A set-up with a refused
+	 * first, as before every 1 that played (kit 16); not during optical
+	 * out's hold (native DSD, and the AE-5's Direct Mode at 44.1/88.2 kHz:
+	 * 0x05 stays unbound), then at the next 1. A 1 sent during the hold
+	 * gets its set-up when the hold ends (its refresh asks for 1 again,
+	 * which the card already holds): 0 first, as the bring-up's set-up has
+	 * it, then the set-up, then 1 again. Without it the mirror switched on
+	 * during the hold, or after it, stayed silent after the hold (found in
+	 * a pre-release review). A set-up with a refused
 	 * verb is tried once more, at the next apply (pcm.c applies at every
 	 * prepare and release), then taken as done: no set-up at every stream.
 	 */
@@ -943,6 +943,16 @@ static void ae5_path_volume(struct creative_chip *chip)
 }
 
 /*
+ * Optical out held (converter 0x05 unbound) while Direct Mode plays 44.1 or
+ * 88.2 kHz through the S/PDIF transmitter: the AE-5 only. The AE-7 plays
+ * optical out alongside (card-tested); native DSD holds it on both.
+ */
+static bool ae7_spdif_hold_pcm(struct creative_chip *chip)
+{
+	return ae9_is_ae5(chip);
+}
+
+/*
  * A stream's start in Direct Mode (from its prepare: the stream not
  * running), in Windows' AE-7 order (capture B: 13 starts at 48 kHz, the
  * first after the switch with the clock, the 12 others without, all else
@@ -996,12 +1006,22 @@ static int ae7_direct_start(struct creative_chip *chip, const struct ae7_rate *r
 	chip->ae7.path_ok = false;
 	if (change)
 		chip->ae7.path_switches++;
-	/* the 44.1 kHz family goes through the S/PDIF transmitter: optical
-	 * out's converter 0x05 unbound before the transmitter is set up (kit
-	 * 12; ae7_spdif_hold_end() lets it go when the path changes) */
-	if (row->spdif && !chip->ae7.spdif_hold) {
-		WRITE_ONCE(chip->ae7.spdif_hold, true);
-		creative_ae9_spdif_out_refresh(chip);
+	/* the 44.1 kHz family goes through the S/PDIF transmitter. On the
+	 * AE-7 optical out keeps playing alongside: converter 0x05 stays bound
+	 * and the fibre keeps its own 48 kHz clock (card-tested at 44.1 and
+	 * 88.2 kHz, either stream first, the analog output clean). The AE-5
+	 * keeps the hold (converter 0x05 unbound before the transmitter is set
+	 * up, ae7_spdif_hold_end() lets it go when the path changes) until it
+	 * is tested on one; native DSD keeps it on both (creative_ae7_dsd_start()) */
+	if (row->spdif && ae7_spdif_hold_pcm(chip)) {
+		if (!chip->ae7.spdif_hold) {
+			WRITE_ONCE(chip->ae7.spdif_hold, true);
+			creative_ae9_spdif_out_refresh(chip);
+		}
+		/* the unbind read back at every such start (one verb): 0x05
+		 * still bound leaves the path unconfirmed, so the gate keeps
+		 * the DAC muted */
+		bad += creative_ae9_spdif_out_check_unbound(chip) != 0;
 	}
 	creative_ae7_stream_unmute(chip);
 	creative_ae7_hold_off(chip);
@@ -1280,16 +1300,19 @@ static int ae7_play_start(struct creative_chip *chip, const struct ae7_rate *row
 }
 
 /*
- * Optical out's hold (kit 12) ends once the card's path is no longer Direct
- * Mode at 44.1/88.2 kHz (a start on another path or rate): converter 0x05
- * may play again (pcm.c)
+ * Optical out's hold ends at a PCM start that no longer needs it: on the
+ * AE-7 any PCM start after native DSD; on the AE-5 a start on another path
+ * or rate than Direct Mode at 44.1/88.2 kHz. Converter 0x05 may play again
+ * (pcm.c)
  */
 static void ae7_spdif_hold_end(struct creative_chip *chip)
 {
 	/* (in Direct Mode a rate of 0 is unknown: a clock set-up that went
-	 * wrong; the hold stays until a start confirms another rate) */
-	if (!chip->ae7.spdif_hold || (chip->ae7.direct &&
-	    (!chip->ae7.path_rate || chip->ae7.path_rate == 44100 || chip->ae7.path_rate == 88200)))
+	 * wrong, or native DSD's stop; the hold stays until a start confirms
+	 * a rate) */
+	if (!chip->ae7.spdif_hold || chip->ae7.dsd_path || (chip->ae7.direct &&
+	    (!chip->ae7.path_rate || (ae7_spdif_hold_pcm(chip) &&
+	     (chip->ae7.path_rate == 44100 || chip->ae7.path_rate == 88200)))))
 		return;
 	WRITE_ONCE(chip->ae7.spdif_hold, false);
 	creative_ae9_spdif_out_refresh(chip);
@@ -1421,6 +1444,7 @@ int creative_ae7_dsd_start(struct creative_chip *chip)
 		WRITE_ONCE(chip->ae7.spdif_hold, true);
 		creative_ae9_spdif_out_refresh(chip);
 	}
+	bad += creative_ae9_spdif_out_check_unbound(chip) != 0;
 
 	/* SetFormat, isDSD: the DAC's DSD input, the switch chip's DSD route */
 	chip->ae7.sw_dsd = true;
@@ -2861,6 +2885,11 @@ static void creative_ae7_state_show(struct seq_file *m, struct creative_chip *ch
 	seq_printf(m, "AE-7 optical mirror: SPDIF1_SOURCE %s (card holds %d); sends %u, failed %u\n",
 		   chip->ae7.src_want ? "1 (the DSP's mix)" : "0 (converter 0x05)",
 		   chip->ae7.src_sent, chip->ae7.src_sends, chip->ae7.src_fails);
+	seq_printf(m, "AE-7 optical hold: %s\n", READ_ONCE(chip->ae7.spdif_hold) ?
+		   (ae7_spdif_hold_pcm(chip) ?
+		    "ON (native DSD, or Direct Mode 44.1/88.2 kHz, on the S/PDIF transmitter: converter 0x05 kept unbound, device 4 silent until a start at another rate or in DSP mode)" :
+		    "ON (native DSD on the S/PDIF transmitter: converter 0x05 kept unbound, device 4 silent until the next PCM start)") :
+		   "off");
 	if (ae9_is_ae5(chip) && !chip->ae7.led_inited)
 		seq_puts(m, "AE-5 LEDs: left alone (ae5_led=0)\n");
 	else if (ae9_is_ae5(chip))
@@ -2960,9 +2989,10 @@ const struct ae9_board ae9_board_ae9 = {
  *	converter by mode: creative_ae7_pcm.c). Its level isn't a control yet
  *	(0 dB, Windows' switch value).
  * Optical out (kit 12, W7): the AE-9's device 4 and controls on codec 1's
- *	converter 0x05 -> pin 0x0c (pcm.c's ae9_spdif_cad()), held unbound while
- *	Direct Mode plays 44.1/88.2 kHz through the S/PDIF transmitter
- *	(ae7.spdif_hold). Its mirror (W7) is Windows': ChipIO SPDIF1_SOURCE = 1,
+ *	converter 0x05 -> pin 0x0c (pcm.c's ae9_spdif_cad()); it plays alongside
+ *	Direct Mode at 44.1/88.2 kHz (the S/PDIF transmitter; card-tested),
+ *	held unbound only while native DSD uses the transmitter (ae7.spdif_hold;
+ *	the AE-5 also at Direct 44.1/88.2 until tested). Its mirror (W7) is Windows': ChipIO SPDIF1_SOURCE = 1,
  *	0x05 idle (the spdif_source op). The encoder (Dolby / DTS) needs
  *	6-channel What U Hear first: not yet.
  * Kit 10: SBX, the EQ, the headphone profiles and Speaker Config on the

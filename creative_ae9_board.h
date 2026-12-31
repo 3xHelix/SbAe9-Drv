@@ -271,8 +271,9 @@ struct ae7_state {
 				 * set-up re-clocks the I2S to 48 kHz first (the AE-9's fix) */
 	bool tx_used;		/* the S/PDIF transmitter's words (0x18a020/24/28) written since
 				 * the bring-up: the AE-7 / AE-5 put the cold values back at power-down */
-	bool spdif_hold;	/* Direct Mode at 44.1/88.2 kHz: the S/PDIF transmitter feeds the
-				 * DAC, optical out's converter 0x05 stays unbound (pcm.c) */
+	bool spdif_hold;	/* native DSD (the AE-5 also Direct Mode at 44.1/88.2 kHz): the
+				 * S/PDIF transmitter feeds the DAC, optical out's converter
+				 * 0x05 stays unbound (pcm.c) */
 	/* "Optical Out Mirror Switch" (W7): ChipIO SPDIF1_SOURCE, 1 = the DSP's
 	 * mix on optical while converter 0x05 is idle (creative_ae7_spdif_source();
 	 * spdif_mutex) */

@@ -11,8 +11,19 @@
 #                                    AE-5 again
 #   ae-ae5-enable --status          what is installed, which AE-5s are
 #                                    there, which driver runs them
+#   sudo ae-ae5-enable --migrate    for the packages (install and upgrade):
+#                                    copies DSP firmware left in its old place
+#                                    into creative-ae9/; replaces both cards'
+#                                    opt-in files that are an earlier
+#                                    release's, byte for byte; records the
+#                                    state the two files show, if nothing is
+#                                    recorded yet
+#   sudo ae-ae5-enable --on-remove  for the packages (removal): with the
+#                                    support on, turns it off as --disable
+#                                    does, recorded as done by the removal
 #   --force                          with on: also with no AE-5 in the PC
-#                                    (for a card you are about to fit)
+#                                    (for a card you are about to fit), or
+#                                    without the DSP firmware
 #   -h, --help                       this text
 #
 # "On" copies two files from /usr/share/creative-ae9/ae5/ (a source install:
@@ -26,11 +37,21 @@
 # next boot. An AE-9 or AE-7 needs neither, and nothing here changes how
 # they run. Running it again is harmless (each step checks first).
 #
+# "On" needs the DSP firmware (ae-get-firmware): the driver doesn't start an
+# AE-5 without it (0.15.2), and without it the opt-in files leave the AE-5
+# to the in-tree driver. Images still in their pre-0.10.1 place (the
+# firmware folder itself) are copied into creative-ae9/ first.
+#
 # Why the IDs and not a PCI address: the AE-5's PCI subsystems are its
 # own. The Recon3D, Z and ZxR share its PCI device (1102:0012), never these
 # subsystems, and the driver checks the card's own IDs (BAR2+0x4, codec 1's
 # subsystem) again before it runs it. Unlike the AE-7's, "off" parks
 # nothing: the in-tree driver runs the AE-5.
+#
+# Each "on" and "off" is also written down, in /etc/creative-ae9/ae5 (0.15.2,
+# the choice record): on or stock, with the date. Nothing reads it to hand
+# the card over: the two files do that, as before. It keeps the choice for
+# later, and --status shows it. It stays when the driver is removed.
 set -euo pipefail
 
 # For tests only: AE5_ENABLE_ROOT=<dir> works on a fake root (<dir>/etc,
@@ -44,10 +65,13 @@ if [ -n "$ROOT" ]; then
 fi
 
 ME=ae-ae5-enable
+CARD=ae5
 MOD=snd-hda-codec-creative-ae9
 SYSMOD=$ROOT/sys/module/snd_hda_codec_creative_ae9
 RULES=/etc/udev/rules.d/00-ae5-override.rules
 CONF=/etc/modprobe.d/ae5-override.conf
+# the choice record (0.15.2; rec_get, rec_put below)
+REC=/etc/creative-ae9/ae5
 
 # the header above, from its 4th line to the first line that isn't a comment
 usage() { awk 'NR < 4 { next } /^#/ { sub(/^# ?/, ""); print; next } { exit }' "$0"; }
@@ -57,6 +81,8 @@ for a in "$@"; do
 	case $a in
 	--disable) ACTION=disable ;;
 	--status) ACTION=status ;;
+	--migrate) ACTION=migrate ;;
+	--on-remove) ACTION=onremove ;;
 	--force) FORCE=1 ;;
 	-h|--help) usage; exit 0 ;;
 	*) echo "$ME: unknown option: $a (see --help)" >&2; exit 2 ;;
@@ -66,19 +92,6 @@ done
 need_root() {
 	[ -n "$ROOT" ] && return 0
 	[ "$(id -u)" = 0 ] || { echo "$ME: needs root: sudo $ME $*" >&2; exit 1; }
-}
-
-# where the packaged opt-in files are
-src_dir() {
-	local d here
-	here=$(cd "$(dirname "$0")" && pwd)
-	for d in "$ROOT/usr/share/creative-ae9/ae5" "$ROOT/usr/local/share/creative-ae9/ae5" "$here/../config/ae5"; do
-		if [ -f "$d/00-ae5-override.rules" ] && [ -f "$d/ae5-override.conf" ]; then
-			(cd "$d" && pwd)
-			return 0
-		fi
-	done
-	return 1
 }
 
 # the AE-5s in the PC, one per line: "<pci address> <AE-5|AE-5_Plus> <driver or -> <driver_override>"
@@ -120,33 +133,378 @@ udev_reload() {
 }
 
 state_of() {	# installed / not installed / differs from the packaged copy
-	local dst=$1 src=$2
+	local dst=$1 src=$2 v
 	if [ ! -e "$dst" ]; then echo "not installed"
-	elif [ -n "$src" ] && ! cmp -s "$src" "$dst"; then echo "installed (differs from $src)"
+	elif [ -n "$src" ] && ! cmp -s "$src" "$dst"; then
+		v=$(old_version "$dst")
+		if [ -n "$v" ]; then echo "installed ($v version: works as before; sudo $ME updates it)"
+		else echo "installed (differs from $src)"; fi
 	else echo "installed"; fi
 }
 
+# The choice record, /etc/creative-ae9/ae5 (0.15.2): KEY=value lines, as a
+# shell or udev's IMPORT{file} reads them. AE5_CHOICE is one of
+#   on             "sudo ae-ae5-enable": this driver runs the AE-5
+#   stock          "--disable": the in-tree driver
+#   removed-stock  the package was removed while the support was on, and
+#                  the AE-5 went back to the in-tree driver: not a choice of
+#                  the user's (--on-remove)
+# plus the date (AE5_SINCE). Not a package file: upgrades and removal leave
+# it. Only this script writes it.
+rec_get() {	# the recorded choice, or nothing
+	[ -r "$ROOT$REC" ] || return 0
+	sed -n 's/^AE5_CHOICE=\([a-z-]*\)[[:space:]]*$/\1/p' "$ROOT$REC" | tail -n 1
+}
+rec_since() {
+	[ -r "$ROOT$REC" ] || return 0
+	sed -n 's/^AE5_SINCE=\([0-9-]*\)[[:space:]]*$/\1/p' "$ROOT$REC" | tail -n 1
+}
+REC_WORD=""
+rec_gen() {
+	cat <<EOF
+# Sound BlasterX AE-5 / AE-5 Plus: which driver runs it, as chosen with
+# ae-ae5-enable (0.15.2+). Written by ae-ae5-enable, which the packages'
+# removal runs too; not a package file, so upgrades and removal leave it
+# here. Change it with ae-ae5-enable, not by hand: the files that hand the
+# card over are written with it ("ae-ae5-enable --status" shows both).
+#   on: this driver   stock: the in-tree driver
+#   removed-stock: handed back to the in-tree driver when the package was
+#   removed with the support on (not a choice of yours)
+AE5_CHOICE=$REC_WORD
+AE5_SINCE=$(date -u +%F)
+EOF
+}
+PUT_TMP=""	# rec_put's temporary file while it is written (removed on any exit)
+trap '[ -z "$PUT_TMP" ] || rm -f -- "$PUT_TMP"' EXIT
+rec_put() {	# record a choice (kept as it is when it already says so)
+	[ "$(rec_get)" != "$1" ] || return 0
+	REC_WORD=$1
+	mkdir -p "$ROOT${REC%/*}"
+	PUT_TMP=$ROOT$REC.new.$$
+	rec_gen > "$PUT_TMP"
+	chmod 644 "$PUT_TMP"
+	mv -fT -- "$PUT_TMP" "$ROOT$REC"
+	PUT_TMP=""
+	echo "recorded: $1 ($REC)"
+}
+rec_clear() {	# a stale record out
+	if [ -e "$ROOT$REC" ]; then
+		rm -f -- "$ROOT$REC"
+		echo "removed: $REC"
+	fi
+	return 0
+}
+# the record in words, for --status, and whether the files in /etc agree
+rec_words() {
+	local w d st=stock
+	w=$(rec_get)
+	d=$(rec_since)
+	if [ -e "$ROOT$RULES" ] || [ -e "$ROOT$CONF" ]; then st=on; fi
+	case $w in
+	"") echo "none recorded (nothing was before 0.15.2; the files above decide)"; return 0 ;;
+	on) echo "on${d:+ (since $d)}" ;;
+	stock) echo "off, the in-tree driver${d:+ (since $d)}" ;;
+	removed-stock) echo "handed to the in-tree driver when the package was removed${d:+ on $d} (not your choice)" ;;
+	*) echo "\"$w\": not a value this version knows ($REC)"; return 0 ;;
+	esac
+	case $w:$st in
+	on:on|stock:stock|removed-stock:stock) ;;
+	*) echo "    (the files in /etc say otherwise: run sudo $ME, or sudo $ME --disable, again)" ;;
+	esac
+	return 0
+}
+
+# ---- shared with ae-ae5-enable / ae-ae7-enable: keep this block the same in both
+# (tools/handover checks it). Needs ROOT, ME, CARD (ae5 or ae7) and PUT_TMP.
+
+# where a card's packaged opt-in files are: src_dir [ae5|ae7] (default: this
+# script's card)
+src_dir() {
+	local c=${1:-$CARD} d here
+	here=$(cd "$(dirname "$0")" && pwd)
+	for d in "$ROOT/usr/share/creative-ae9/$c" "$ROOT/usr/local/share/creative-ae9/$c" "$here/../config/$c"; do
+		if [ -f "$d/00-$c-override.rules" ] && [ -f "$d/$c-override.conf" ]; then
+			(cd "$d" && pwd)
+			return 0
+		fi
+	done
+	return 1
+}
+
+# The DSP firmware (0.15.2). "Installed" means one thing for the scripts,
+# the udev rules and the install line of the opt-in files: both images in a
+# creative-ae9/ folder where the kernel finds firmware (/etc/firmware on
+# Fedora Atomic or with firmware_class.path=/etc/firmware, which
+# ae-get-firmware adds; /lib/firmware/updates; /lib/firmware), as
+# ae-get-firmware installs them since 0.10.1.
+# Before 0.10.1, ae9-get-firmware put them in the firmware folder itself
+# (the "old location"). The driver still loads them from there (an image
+# at exactly the tested size only: "ctefx-desktop.bin" there can also be
+# linux-firmware's AE-5/AE-7 image), but the hand-over files can't check a
+# size, so they look in creative-ae9/ only. --migrate (which the packages
+# run) and "on" copy old-location images there instead (fw_migrate).
+fw_roots() {	# the firmware folders, in the kernel's order
+	local d
+	for d in /etc/firmware /lib/firmware/updates /lib/firmware; do
+		if [ "$d" = /etc/firmware ] && [ ! -e "$ROOT/run/ostree-booted" ] &&
+		   ! grep -qw 'firmware_class.path=/etc/firmware' "$ROOT/proc/cmdline" 2>/dev/null; then
+			continue
+		fi
+		echo "$d"
+	done
+}
+fw_dir() {	# the creative-ae9/ folder that holds both images, or nothing
+	local d
+	for d in $(fw_roots); do
+		if [ -f "$ROOT$d/creative-ae9/ctefx-desktop.bin" ] && [ -f "$ROOT$d/creative-ae9/ctefx-ae9-overlay.bin" ]; then
+			echo "$d/creative-ae9"
+			return 0
+		fi
+	done
+	return 0
+}
+# one image in the old location, as the driver takes it: the first copy the
+# kernel finds (it doesn't look further), if it has the tested size.
+# fw_old <name> <size>: its path, or nothing
+fw_old() {
+	local d
+	for d in $(fw_roots); do
+		[ -f "$ROOT$d/$1" ] || continue
+		if [ "$(stat -c %s "$ROOT$d/$1" 2>/dev/null)" = "$2" ]; then echo "$d/$1"; fi
+		return 0
+	done
+	return 0
+}
+# What --migrate copies: "<old path> <new path>" per image, only when that
+# makes the firmware installed (fw_dir); else nothing. Into the creative-ae9/
+# folder that already holds one image (that one is never replaced), else
+# next to the old desktop image.
+fw_plan() {
+	local d t="" n src out=""
+	[ -z "$(fw_dir)" ] || return 0
+	for d in $(fw_roots); do
+		if [ -e "$ROOT$d/creative-ae9/ctefx-desktop.bin" ] || [ -e "$ROOT$d/creative-ae9/ctefx-ae9-overlay.bin" ]; then
+			t=$d
+			break
+		fi
+	done
+	if [ -z "$t" ]; then
+		src=$(fw_old ctefx-desktop.bin 655436)
+		[ -n "$src" ] || return 0
+		t=${src%/*}
+	fi
+	for n in ctefx-desktop.bin:655436 ctefx-ae9-overlay.bin:432; do
+		[ ! -e "$ROOT$t/creative-ae9/${n%:*}" ] || continue
+		src=$(fw_old "${n%:*}" "${n#*:}")
+		[ -n "$src" ] || return 0	# missing, or not the tested size: nothing to copy
+		out="$out$src $t/creative-ae9/${n%:*}"$'\n'
+	done
+	printf %s "$out"
+}
+# copy the old-location images into creative-ae9/ (fw_plan); the old files
+# stay as they are, nothing in creative-ae9/ is replaced. False if a copy
+# failed.
+fw_migrate() {
+	local plan src dst
+	plan=$(fw_plan)
+	[ -n "$plan" ] || return 0
+	echo "$ME: the DSP firmware is only in its old location (from before 0.10.1), where the hand-over files don't look: copying it into creative-ae9/"
+	while read -r src dst; do
+		[ -n "$src" ] && [ ! -e "$ROOT$dst" ] || continue
+		mkdir -p "$ROOT${dst%/*}" 2>/dev/null || true
+		PUT_TMP=$ROOT$dst.new.$$
+		if ! { cp -- "$ROOT$src" "$PUT_TMP" && chmod 644 "$PUT_TMP" && mv -fT -- "$PUT_TMP" "$ROOT$dst"; } 2>/dev/null; then
+			rm -f -- "$PUT_TMP"
+			PUT_TMP=""
+			echo "$ME: couldn't copy $src to $dst: copy it by hand, or run ae-get-firmware" >&2
+			return 1
+		fi
+		PUT_TMP=""
+		echo "copied: $src -> $dst (the old copy stays)"
+		if [ -z "$ROOT" ] && command -v restorecon >/dev/null; then
+			restorecon -F "$dst" 2>/dev/null || true
+		fi
+	done <<< "$plan"
+	return 0
+}
+# The opt-in files of both cards as earlier releases (and the AE-5 test
+# kits before 0.15.0) shipped them: "<sha256> <name> <releases>". A copy in
+# /etc that is one of these is ours, byte for byte, from before (0.15.2
+# added the firmware check). Each release that changes a file adds the
+# previous release's sha256 here.
+OLD_OPT="6ec0ea89474a3ca6137c9f4eaa3e13e310b456a0d11c7c4000d14887a34fa302 00-ae7-override.rules 0.13.0-0.15.1
+fdff4b004de43dde7715e854e4d73a24ba78e79e195582eb61954e118b94fdd7 ae7-override.conf 0.13.0-0.15.1
+2bd366f507fcd6c652e380e51cb1f63e5477136a65796c558f06fe5879459cd9 00-ae5-override.rules 0.15.0-0.15.1
+33d2042aeca57eb19a7d6f9248b37c72f538e670ce452458f1160f50a0b60877 ae5-override.conf 0.15.0-0.15.1
+edde1c959bc680f4d60e708213d7758630df46b35d2920160469bda3b4eca8b3 00-ae5-override.rules test-kit
+0478fb0aa4a35de312df9158319d16a2fcfdae5284eb784cf24ae6709a0c9e2e ae5-override.conf test-kit"
+# both cards' opt-in files (the AE-7's park files are written by
+# ae-ae7-enable and keep their format: not listed)
+OPT_ALL="/etc/udev/rules.d/00-ae7-override.rules /etc/modprobe.d/ae7-override.conf /etc/udev/rules.d/00-ae5-override.rules /etc/modprobe.d/ae5-override.conf"
+old_version() {	# old_version <file>: the releases its content shipped in, or nothing
+	local h
+	h=$(sha256sum "$1" 2>/dev/null | cut -d' ' -f1) || return 0
+	[ -n "$h" ] || return 0
+	awk -v h="$h" -v b="${1##*/}" '$1 == h && $2 == b { print $3; exit }' <<< "$OLD_OPT"
+}
+opt_card() { local b=${1##*/}; b=${b#00-}; echo "${b%%-*}"; }	# ae5 or ae7, from a file's name
+# Every opt-in file of either card in /etc that is byte for byte an earlier
+# release's gets this version's copy (--migrate, and "on"): modprobe runs
+# only the first "install snd_hda_intel" line of all its files, so an old
+# ae5-override.conf (read first) decides for the AE-7 too, without the
+# firmware check (card test 2026-12-30). A copy changed by hand is left
+# alone, and named for this script's own card. REFRESHED: how many were
+# replaced; REFRESHED_RULES: udev rules among them.
+REFRESHED=0 REFRESHED_RULES=0
+refresh_old() {
+	local f b c v src
+	for f in $OPT_ALL; do
+		[ -f "$ROOT$f" ] || continue
+		b=${f##*/}
+		c=$(opt_card "$f")
+		src=$(src_dir "$c") || src=""
+		if [ -n "$src" ] && cmp -s "$src/$b" "$ROOT$f"; then continue; fi
+		v=$(old_version "$ROOT$f")
+		if [ -z "$v" ]; then
+			if [ "$c" = "$CARD" ] && [ -n "$src" ]; then
+				echo "left alone: $f (not this version's copy and not an earlier release's: changed by hand? compare with $src/$b)"
+			fi
+			continue
+		fi
+		if [ -z "$src" ]; then
+			echo "$ME: $f is the $v version, but this version's copy isn't installed (/usr/share/creative-ae9/$c/): left as it is" >&2
+			continue
+		fi
+		PUT_TMP=$ROOT$f.new.$$
+		if ! { cp -- "$src/$b" "$PUT_TMP" && chmod 644 "$PUT_TMP" && mv -fT -- "$PUT_TMP" "$ROOT$f"; } 2>/dev/null; then
+			rm -f -- "$PUT_TMP"
+			PUT_TMP=""
+			echo "$ME: couldn't update $f (the $v version)" >&2
+			continue
+		fi
+		PUT_TMP=""
+		echo "updated: $f (it was the $v version, byte for byte; now this version's, with the firmware check)"
+		REFRESHED=$((REFRESHED + 1))
+		case $f in *.rules) REFRESHED_RULES=$((REFRESHED_RULES + 1)) ;; esac
+	done
+	return 0
+}
+# The file whose "install snd_hda_intel" line modprobe runs: kmod reads the
+# *.conf files of every modprobe.d folder sorted by name (the first folder's
+# copy of a name wins: /etc, /run, /usr/local/lib, /usr/lib, /lib) and runs
+# only the first such line. Its path, or nothing.
+first_install() {
+	local d f b seen=" " list="" l
+	for d in etc run usr/local/lib usr/lib lib; do
+		[ ! -L "$ROOT/$d" ] || continue	# /lib -> usr/lib: once
+		for f in "$ROOT/$d"/modprobe.d/*.conf; do
+			[ -e "$f" ] || [ -L "$f" ] || continue
+			b=${f##*/}
+			case $seen in *" $b "*) continue ;; esac
+			seen="$seen$b "
+			list="$list$b /$d/modprobe.d/$b"$'\n'
+		done
+	done
+	list=$(printf %s "$list" | LC_ALL=C sort -k1,1)
+	while read -r b f; do
+		[ -n "$f" ] || continue
+		l=$(grep -E '^[[:space:]]*install[[:space:]]+snd[-_]hda[-_]intel([[:space:]]|$)' "$ROOT$f" 2>/dev/null) || l=""
+		if [ -n "$l" ]; then echo "$f"; return 0; fi
+	done <<< "$list"
+	return 0
+}
+# what's wrong with the file whose install line runs, when it is one of the
+# opt-in files but not this version's copy; else nothing
+first_hook_words() {
+	local f b c v src
+	f=$(first_install)
+	case " $OPT_ALL " in *" $f "*) ;; *) return 0 ;; esac
+	b=${f##*/}
+	c=$(opt_card "$f")
+	src=$(src_dir "$c") || return 0
+	if cmp -s "$src/$b" "$ROOT$f"; then return 0; fi
+	v=$(old_version "$ROOT$f")
+	if [ -n "$v" ]; then
+		echo "$f ($v version) comes first: its install line is the only one modprobe runs, for every card, and it hands cards over without the firmware check (an AE-5, or an AE-7 behind a Tsi381, gets no driver while the firmware is missing): sudo $ME --migrate updates it"
+	else
+		echo "$f comes first: its install line is the only one modprobe runs, for every card, and it isn't this version's copy (changed by hand? compare with $src/$b; sudo ae-$c-enable --disable removes it)"
+	fi
+}
+fw_list() { awk '{ printf "%s%s", s, $1; s = ", " } END { print "" }' <<< "$1"; }	# the old paths of a plan
+FW_HOW="sudo ae-get-firmware <Creative's AE-9 installer, AECMDMasterInstaller_3.4.92.00.exe>"
+# ---- end of the shared block
+# is the driver loaded at boot? (packages: /usr/lib/modules-load.d; source
+# installs: /etc/modules-load.d) Nothing else loads it for an AE-5.
+early_load() {
+	local f
+	for f in /etc/modules-load.d/creative-ae9.conf /usr/lib/modules-load.d/creative-ae9.conf; do
+		if [ -e "$ROOT$f" ]; then echo "$f"; return 0; fi
+	done
+	return 0
+}
+# why an AE-5 marked for this driver has no driver: unbound_words <firmware dir>
+unbound_words() {
+	local a
+	if [ ! -d "$SYSMOD" ]; then
+		echo "no driver: this driver isn't loaded (with Secure Boot on, a module signed with a key that isn't enrolled is refused: mokutil --sb-state; or it isn't built for this kernel: dkms status, akmods; dmesg | grep -i creative)"
+		return 0
+	fi
+	a=$(cat "$SYSMOD/parameters/ae5" 2>/dev/null || echo 0)
+	if [ "$a" != 1 ]; then echo "no driver: left alone by this driver (ae5=$a: the support is off)"
+	elif [ -z "$1" ]; then echo "no driver: refused by this driver, the DSP firmware is missing (see firmware above)"
+	else echo "no driver: refused by this driver: dmesg | grep -i 'AE-5'"; fi
+	return 0
+}
+
 status() {
-	local src cards n=0 l
+	local src cards l v el fwd fwp drv f
 	src=$(src_dir) || src=""
+	# the same lines, in the same order, as ae-ae7-enable --status
 	echo "Sound BlasterX AE-5 / AE-5 Plus support (experimental):"
-	echo "  $RULES: $(state_of "$ROOT$RULES" "${src:+$src/00-ae5-override.rules}")"
-	echo "  $CONF: $(state_of "$ROOT$CONF" "${src:+$src/ae5-override.conf}")"
-	if [ -e "$ROOT$RULES" ] && [ -e "$ROOT$CONF" ]; then echo "  state: on (from the next boot, if just switched)"
-	elif [ -e "$ROOT$RULES" ] || [ -e "$ROOT$CONF" ]; then echo "  state: half installed: sudo $ME, or sudo $ME --disable"
-	else echo "  state: off (the in-tree driver runs the AE-5)"; fi
-	driver_has_ae5 || echo "  driver: the installed one has no AE-5 support (no ae5= option)"
+	echo "  $(state_of "$ROOT$RULES" "${src:+$src/00-ae5-override.rules}"): $RULES"
+	echo "  $(state_of "$ROOT$CONF" "${src:+$src/ae5-override.conf}"): $CONF"
 	[ -n "$src" ] || echo "  packaged copies: not found (/usr/share/creative-ae9/ae5/, config/ae5/)"
+	if [ -e "$ROOT$RULES" ] && [ -e "$ROOT$CONF" ] && [ -z "$(fw_dir)" ]; then echo "  state: on, but waiting for the firmware in creative-ae9/ (see firmware below): until then the in-tree driver runs the AE-5"
+	elif [ -e "$ROOT$RULES" ] && [ -e "$ROOT$CONF" ]; then echo "  state: on: this driver runs the AE-5 (ae5=1)"
+	elif [ -e "$ROOT$RULES" ] || [ -e "$ROOT$CONF" ]; then echo "  state: half installed: sudo $ME, or sudo $ME --disable"
+	else echo "  state: off: no AE-5 files in /etc (the in-tree driver runs the AE-5)"; fi
+	echo "  choice: $(rec_words)"
+	if [ -d "$SYSMOD" ]; then
+		v=$(cat "$SYSMOD/version" 2>/dev/null || echo "?")
+		echo "  driver: $v loaded, ae5=$(cat "$SYSMOD/parameters/ae5" 2>/dev/null || echo "(no such option: driver older than 0.15.0)")"
+	elif driver_has_ae5; then echo "  driver: not loaded"
+	else echo "  driver: not loaded, and the installed one has no AE-5 support (no ae5= option)"; fi
+	el=$(early_load)
+	echo "  loaded at boot: ${el:-NO (no modules-load.d/creative-ae9.conf: nothing loads the driver for an AE-5)}"
+	fwd=$(fw_dir)
+	fwp=$(fw_plan)
+	if [ -n "$fwd" ]; then echo "  firmware: installed ($fwd)"
+	elif [ -n "$fwp" ]; then
+		echo "  firmware: only in the old location (from before 0.10.1): $(fw_list "$fwp")"
+		echo "    the driver still finds it there, but the opt-in files look in creative-ae9/ only, so they leave the AE-5 to the in-tree driver: sudo $ME --migrate copies it there (the old copies stay)"
+	else
+		echo "  firmware: NOT INSTALLED: the driver doesn't start an AE-5 without it: $FW_HOW"
+		echo "    until then the opt-in leaves the AE-5 to the in-tree driver"
+	fi
+	f=$(first_hook_words)
+	[ -z "$f" ] || echo "  warning: $f"
 	user_rules_warn "  "
 	cards=$(ae5_cards)
 	if [ -z "$cards" ]; then
-		echo "  cards: no AE-5 or AE-5 Plus in this PC (PCI 1102:0012, subsystem 1102:0051 / 0191)"
+		echo "  Sound BlasterX AE-5 / AE-5 Plus: none found (PCI 1102:0012, subsystem 1102:0051 / 0191)"
 		return 0
 	fi
 	while read -r l; do
+		# shellcheck disable=SC2086 # the four words of ae5_cards
 		set -- $l
-		n=$((n + 1))
-		echo "  card $n: $1, Sound BlasterX ${2//_/ }, driver: $3, driver_override: $4"
+		case $3 in
+		"$MOD") drv="$MOD (this driver)" ;;
+		snd_hda_intel) drv="snd_hda_intel (the in-tree driver)" ;;
+		-) drv=none ;;
+		*) drv=$3 ;;
+		esac
+		echo "  Sound BlasterX ${2//_/ } at $1: driver $drv, driver_override $4"
+		if [ "$3" = - ] && [ "$4" = "$MOD" ]; then echo "    $(unbound_words "$fwd$fwp")"; fi
 	done <<< "$cards"
 	# the PipeWire pair (the packages': config/creative-ae5.conf, 89-ae5-pipewire.rules)
 	local pset=/usr/share/alsa-card-profile/mixer/profile-sets/creative-ae5.conf prule="" f
@@ -200,6 +558,24 @@ rm_one() {
 	fi
 }
 
+REC_PREFIX=""	# "removed-" when the package's removal turns the support off
+do_disable() {	# both files out; the choice recorded
+	local had=0
+	if [ -e "$ROOT$RULES" ] || [ -e "$ROOT$CONF" ]; then had=1; fi
+	rm_one "$RULES"
+	rm_one "$CONF"
+	# "off" is kept when something was turned off or an AE-5 is there;
+	# with neither, only an "on" left over goes
+	if [ "$had" = 1 ] || [ -n "$(ae5_cards)" ] || [ -n "$(rec_get)" ]; then
+		if [ "$had" = 1 ] || [ "$(rec_get)" != on ] || [ -n "$(ae5_cards)" ]; then
+			rec_put "${REC_PREFIX}stock"
+		else
+			rec_clear
+		fi
+	fi
+	udev_reload
+}
+
 case $ACTION in
 status)
 	status
@@ -211,18 +587,64 @@ enable)
 		echo "$ME: no Sound BlasterX AE-5 or AE-5 Plus in this PC (PCI 1102:0012, subsystem 1102:0051 or 0191). Nothing installed. For a card you are about to fit: sudo $ME --force" >&2
 		exit 1
 	fi
+	# images left in the old location: copied where the opt-in files look
+	fw_migrate || true
+	if [ -z "$(fw_dir)" ]; then
+		if [ "$FORCE" != 1 ]; then
+			cat >&2 <<MSG
+$ME: the DSP firmware isn't installed (creative-ae9/ctefx-desktop.bin and
+ctefx-ae9-overlay.bin; ae-get-firmware --check shows it). The driver doesn't
+start an AE-5 without it. Nothing installed. Install it first, then run this
+again:
+  $FW_HOW
+  sudo $ME
+(--force turns the support on anyway: until the firmware is there, the AE-5
+stays with the in-tree driver.)
+MSG
+			exit 1
+		fi
+		echo "warning: the DSP firmware isn't installed: until it is, the AE-5 stays with the in-tree driver ($FW_HOW)" >&2
+	fi
 	put "$src/00-ae5-override.rules" "$RULES"
 	put "$src/ae5-override.conf" "$CONF"
+	# the AE-7's opt-in files from an earlier release too (one install line
+	# runs for every card)
+	refresh_old
+	rec_put on
 	udev_reload
 	driver_has_ae5 || echo "warning: the installed driver has no AE-5 support (no ae5= option): update it before rebooting" >&2
+	f=$(first_hook_words)
+	[ -z "$f" ] || echo "warning: $f" >&2
 	echo "AE-5 support on: reboot to hand the card to $MOD (sudo $ME --disable gives it back to the in-tree driver)."
 	user_rules_warn ""
 	;;
 disable)
 	need_root "$@"
-	rm_one "$RULES"
-	rm_one "$CONF"
-	udev_reload
+	do_disable
 	echo "AE-5 support off: from the next boot the in-tree driver (snd_hda_intel + ca0132) runs the card."
+	;;
+migrate)
+	# firmware left in the old location: copied into creative-ae9/; both
+	# cards' opt-in files from an earlier release (byte for byte): this
+	# version's; a 0.15.1 or older install: the files, no record
+	need_root "$@"
+	fw_migrate || true
+	refresh_old
+	[ "$REFRESHED_RULES" = 0 ] || udev_reload
+	if [ -z "$(rec_get)" ] && { [ -e "$ROOT$RULES" ] || [ -e "$ROOT$CONF" ]; }; then
+		echo "$ME: recording the AE-5's state from before 0.15.2, as the files in /etc show it:"
+		rec_put on
+	fi
+	;;
+onremove)
+	# the package's removal: off if on (recorded as done by the removal)
+	need_root "$@"
+	if [ -e "$ROOT$RULES" ] || [ -e "$ROOT$CONF" ]; then
+		REC_PREFIX=removed-
+		do_disable
+		echo "AE-5 support off: from the next boot the in-tree driver (snd_hda_intel + ca0132) runs the card."
+	elif [ "$(rec_get)" = on ]; then
+		rec_clear
+	fi
 	;;
 esac

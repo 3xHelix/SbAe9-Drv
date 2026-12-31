@@ -110,7 +110,8 @@ didn't check and ran its AE-9 start-up on such a card, writing to the wrong
 registers: if that happened, power off fully once (quick fix 2).
 
 **"Sound Blaster AE-7 found: experimental support is off; see docs/AE7.md
-(run ae9-ae7-enable)" in the kernel log** (0.13.0+): an AE-7 was handed to
+(run ae-ae7-enable)" in the kernel log** (0.13.0+; until 0.15.1 it said
+`ae9-ae7-enable`): an AE-7 was handed to
 this driver, but its AE-7 support isn't turned on (the `ae7` option is 0, the
 default). The driver leaves the card alone. On a **parked** AE-7 (support
 turned off on a card with an ASMedia bridge, or a bridge the script doesn't
@@ -123,13 +124,38 @@ an ASMedia bridge (next entry). If you never ran the script, look for a
 copied or edited override rule as in the entry above.
 
 **"Sound BlasterX AE-5 found: experimental support is off; see docs/AE5.md
-(run ae9-ae5-enable)" in the kernel log** (0.15.0+; "AE-5 Plus" on a Plus):
+(run ae-ae5-enable)" in the kernel log** (0.15.0+; "AE-5 Plus" on a Plus;
+until 0.15.1 it said `ae9-ae5-enable`):
 an AE-5 was handed to this driver, but its AE-5 support isn't turned on
 (the `ae5` option isn't 1; 0 is the default). The driver leaves the card
 alone. Usually one of `ae-ae5-enable`'s two files is missing
 (`ae-ae5-enable --status` shows them). To use the AE-5 with this driver,
 run `sudo ae-ae5-enable` and reboot ([AE5.md](AE5.md)); to give it back
 to the kernel's own driver, `sudo ae-ae5-enable --disable` and reboot.
+
+**"Sound Blaster AE-7: the DSP firmware isn't installed
+(creative-ae9/ctefx-desktop.bin and ctefx-ae9-overlay.bin), so the card is
+left alone"** (0.15.2+; also for the AE-5 and AE-5 Plus): the card's support
+is on, but the driver can't find the DSP firmware, so it doesn't start the
+card. Install it as in the [README](../README.md#firmware)
+(`sudo ae-get-firmware <Creative's AE-9 installer>`; `ae-get-firmware
+--check` must say `ok` for both files) and reboot. Until then an AE-5, or an
+AE-7 with a Tsi381 bridge, stays with the kernel's own driver from the next
+boot (the hand-over files check for the firmware too); an AE-7 with any
+other bridge has no driver at all (the kernel's driver hangs the PC on an
+AE-7 with an ASMedia bridge). `ae-ae7-enable --status` /
+`ae-ae5-enable --status` show the firmware too. If they say `only in the
+old location (from before 0.10.1)`, the images are in the firmware folder
+itself, where `ae9-get-firmware` put them before 0.10.1: the driver still
+finds them there, the hand-over files don't; `sudo ae-ae7-enable --migrate`
+(or `ae-ae5-enable --migrate`) copies them into `creative-ae9/` and leaves
+the old copies alone. If they show `warning: /etc/modprobe.d/ae5-override.conf
+(0.15.0-0.15.1 version) comes first` (or another such file), an earlier
+release's copy of one card's file decides for both cards (modprobe runs one
+`install snd_hda_intel` line, the first of all files by name), without the
+firmware check: `sudo ae-ae7-enable --migrate` replaces it with this
+version's (the package upgrade does this too; a copy you changed by hand
+is left alone and named instead).
 
 **The PC hangs at boot with an AE-7** (the start stops or freezes; the log,
 if you get one, shows `Watchdog detected hard LOCKUP` with `snd_hda_intel`,
@@ -308,6 +334,30 @@ For more detail in the kernel log:
   Closing and reopening the player, or `ae-reload`, brings it back. Cause
   inside the card not found yet; if it happens, run `ae-full-dump` while
   it's silent.
+- **A click at the first sound after a login, `ae-reload` or a driver
+  load, and in VLC sometimes silence until VLC is restarted** (the AE-7
+  and AE-5; the AE-9 in DSP mode): when WirePlumber finds the card,
+  PipeWire test-opens the playback device once for each profile in the
+  card's profile set, at 2 and at 6 channels, then once more for its "Pro
+  Audio" profile with as many channels as the device takes (6). Every
+  change between 2 and 6 channels rebuilds the DSP path, muted, so the
+  kernel log shows "stream now 6 channels (was 2): DSP path rebuilt" and
+  "stream now 2 channels (was 6)" (the AE-9: "SBX: stream now 2 ch (was
+  6)") a few times within about 2 seconds, twice over at a boot whose
+  login screen runs its own PipeWire. That part is expected (it can click
+  too) and nothing plays. The last test-open left the device at 6
+  channels, so the first real stereo stream rebuilt the path once more: the
+  DAC's unmute after it is the click, and that start takes about 0.7 s
+  longer than usual, which VLC 3 can answer with silence (the kernel
+  stream runs and other players are heard; restarting VLC brings it back;
+  see the next entry). PipeWire's stereo output itself is never at 6
+  channels. The profile sets now test-open 5.1 first and stereo last, and
+  `config/52-ae9-acp-probe.conf` (installed by the packages) makes the Pro
+  Audio test-open stereo, so the device is left in stereo and the first
+  sound starts without a rebuild. By hand: copy that file to
+  `~/.config/wireplumber/wireplumber.conf.d/` and run `ae-reload` (or
+  `systemctl --user restart wireplumber`). "Pro Audio" then offers stereo
+  only; use the 5.1 profiles for 6 channels.
 - **A brief gap about half a second into the first track after a
   sample-rate change, in VLC:** VLC drops part of the track when a stream
   takes long to start. Since 0.15.1 a Direct Mode start after a rate

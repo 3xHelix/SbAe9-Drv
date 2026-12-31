@@ -221,7 +221,8 @@ static const char * const spk_ch_names[6] = {
  * Four custom slots (not in Windows) at the end of the list, so saved
  * picks of Creative's profiles keep their numbers: the same format, two
  * 512-tap linear-phase FIRs at 48 kHz (left, right), made from a published
- * measurement by ae9-hp-profile. hp_custom names them ("DT990=Beyerdynamic
+ * measurement by ae9-hp-profile, or two 513-tap FIRs (1026 words: the
+ * DSP's banks whole, dsp.c hpeq_pack()). hp_custom names them ("DT990=Beyerdynamic
  * DT 990 PRO;DT880=..."): slot N loads hp/<KEY>.bin and shows the name; an
  * empty slot shows "Custom N" and loads hp/custom<N>.bin.
  */

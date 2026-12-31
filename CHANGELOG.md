@@ -7,6 +7,106 @@ three cards: two with an ASMedia bridge, one with a Tsi381).
 Since 0.15.0 also the Sound BlasterX AE-5 and AE-5 Plus, experimental and
 opt-in (tested on two AE-5 Plus cards).
 
+## 0.15.2 (2026-12-30)
+
+The AE-7's optical out keeps playing alongside Direct Mode at 44.1 and
+88.2 kHz, no click at the first sound after a load on any card, headphone
+profiles sent whole (1026 words), and a safer AE-7 / AE-5 opt-in: never
+without the DSP firmware, with the card handed to the kernel's driver
+where it can run it, and one fallback line for every card. Card-tested on
+the developer's AE-9, AE-7 (both Tsi381 bridge) and AE-5 Plus.
+
+Works with **SbAe9-SBC v0.32.1** and **SbAe9-AudioMon v0.5.8**. SbAe9-SBC
+v0.32.1 knows the AE-7's optical out keeps playing in Direct Mode at 44.1
+and 88.2 kHz; v0.32.0 works too, but shows a stale "optical silent" reason
+there.
+
+### Sound Blaster AE-7
+- **Optical out keeps playing while Direct Mode plays 44.1 or 88.2 kHz.**
+  Until now the driver silenced the optical out (device 4) whenever
+  Direct Mode played at these rates, without an error, and it stayed
+  silent until a stream at another rate or in DSP mode. That rule rested
+  on the guess that both share one S/PDIF transmitter; a card test showed
+  they don't: the optical out kept its own 48 kHz stream, bit for bit,
+  while Direct Mode played 44.1 and 88.2 kHz, in either start order, and
+  the analog output stayed clean. Native DSD64 still silences the optical
+  out while it plays (not tested yet), and so does the AE-5's Direct Mode
+  at 44.1/88.2 kHz until it's tested on an AE-5. The driver now also
+  reads the optical converter back where it does silence it, and the
+  kernel log and debugfs say when it's silenced. Card-tested on the
+  developer's AE-7 (Tsi381 bridge).
+
+### All cards
+- **Headphone profiles: the right ear's last two coefficients are now
+  sent too.** The card's DSP keeps 513 coefficients per ear. 0.15.1
+  lined both ears up but still sent 1024 words, so the right ear's
+  coefficients 512 and 513 kept whatever the DSP had there (0 when read
+  on an AE-7 after a start-up: one tail coefficient of the filter
+  missing, at most about 0.13 dB of response change). The driver now sends both ears whole,
+  1026 words, with every profile on every card: the 513th coefficient
+  that Creative's 512-per-ear files leave out is the first one again
+  (all of them are symmetric around the middle), for the left ear as
+  since 0.15.1 and now for the right ear too. The upload checks the
+  right ear's last coefficients after it (13 words read back, was 11).
+  Found by Kyrandar, with 1026-word uploads read back in full and a
+  measurement after the DSP's filter on his AE-7 that fits 513
+  coefficients per ear and misses with 512 or 511 (about 1.4 dB RMS,
+  up to 4.5 dB, with full 513-coefficient profiles).
+- **Custom headphone profiles of 513 + 513 coefficients** (1026 words,
+  left then right) are taken as they are: such a file fills both of the
+  DSP's banks exactly and needn't be symmetric. Told apart from the
+  512 + 512 files by its size in the file's header, not by its name.
+  `ae-hp-profile show` and `install` take them (`make` still writes
+  512 + 512, which works with every driver); older drivers refuse them
+  (the profile stays off). Kyrandar's format and his patch.
+  Checked on the developer's AE-7 (all 1026 words read back), AE-9 (the
+  upload's read-back, and by ear) and AE-5 Plus (the upload's read-back).
+- **No click (and no silent first track in VLC) at the first sound after
+  the driver loads.** When a card appeared, PipeWire test-opened every
+  profile, and Pro Audio opened the card with 6 channels, so the first
+  real stream rebuilt the DSP path and the card clicked. A WirePlumber
+  rule (`52-ae9-acp-probe.conf`) now has Pro Audio test-open in stereo,
+  and the card profile sets test-open 5.1 first and stereo last.
+  Card-tested on the developer's AE-9, AE-7 and AE-5 Plus. TROUBLESHOOTING
+  has the details.
+- The old command names (`ae9-reload`, `ae9-ae7-enable`, ...) stay as links
+  to the `ae-` ones until 0.16.0 at the earliest (0.15.1 said "0.15.1
+  only"), so scripts and the apps that still use them keep working.
+- Packaging: the DKMS, AUR and Debian packages copy only the driver's own
+  sources, not a generated Kbuild file from an already built tree (the
+  published packages were not affected). Reported by s3boun3t.
+
+### Checked on an AE-7 since 0.15.1
+- 0.15.1's AE-7 changes, tested then on the AE-5 (the same code), ran on
+  the developer's AE-7: Direct Mode's lock wait at 44.1 kHz (the start of
+  a track plays in full: 6 of 6 beeps, the DAC locked after 331 ms), the
+  headphone profile's left-ear tap, suspend and resume (3 times), and two
+  cold and two warm boots.
+
+### AE-7 and AE-5 opt-in (hand-over to the in-tree driver)
+- **Without the DSP firmware the opt-in no longer leaves a card with no
+  driver.** The driver never starts an AE-7 or AE-5 without the firmware,
+  and the opt-in files now check for it first: until it's installed, an
+  AE-5 and an AE-7 behind a Tsi381 bridge stay with the in-tree driver
+  (an AE-7 behind any other bridge, which the in-tree driver can't run,
+  still gets none). Before, an opted-in card on a system without the
+  firmware ended up with no driver at all.
+- **One fallback line for every card.** With more than one card opted in,
+  only the first card's modprobe fallback was used, so an AE-5 opt-in
+  from 0.15.0-0.15.1 could leave an AE-7 without a driver.
+  Both cards now install the same fallback.
+- **Upgrades replace the opt-in files from earlier releases** (when they
+  are unchanged), and record whether each card was on, so a later
+  removal of the package puts things back as they were.
+- **Firmware installed before 0.10.1** (directly in /lib/firmware) is
+  copied into creative-ae9/ by `ae-ae7-enable` / `ae-ae5-enable` (and
+  `--migrate`); the old copies stay.
+- **`--status` says who has the card and why**: the firmware first, a
+  card waiting for it, a card with no driver, and a warning when another
+  card's fallback comes first.
+- The AE-7 opt-in matches the card's PCI subsystem vendor too, and the
+  driver's notices name `ae-ae7-enable` / `ae-ae5-enable`.
+
 ## 0.15.1 (2026-12-26)
 
 Direct Mode keeps the start of a track on all three cards, faster Direct
