@@ -187,6 +187,10 @@ extern const struct ae9_board ae9_board_ae9, ae9_board_ae7, ae9_board_ae5, ae9_b
  */
 extern int ae9_ae7_opt;
 extern int ae9_ae7_mode;
+/* ae7=2-5 (the test kits' values) run as ae7=1; above it the option is
+ * off, as 0: the probe guard (core.c) takes the card only with 1 to this,
+ * and creative_ae7_bringup_check() checks the same */
+#define AE7_OPT_MAX		5
 /* creative_ae7_core.c: the option ae5= (0 leave an AE-5 alone, the
  * default; 1 run it) */
 extern int ae9_ae5_opt;

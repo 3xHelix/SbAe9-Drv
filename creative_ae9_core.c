@@ -391,8 +391,11 @@ static const struct creative_ae9_bar_layout *ae9_board_lookup(struct pci_dev *pd
 			if (pdev->device != DEVICE_AE7_AE9) {
 				name = "Sound Blaster AE-7";
 				why = "never seen on PCI device 0x0012, so not claimed; please report it";
-			} else if (ae9_ae7_opt > 0) {
-				/* experimental, opt-in: ae7=1 (creative_ae7_core.c) */
+			} else if (ae9_ae7_opt >= 1 && ae9_ae7_opt <= AE7_OPT_MAX) {
+				/* experimental, opt-in: ae7=1, 2-5 run as 1
+				 * (creative_ae7_core.c); any other value is off, as
+				 * the bring-up's check (it used to pass ae7=6 here
+				 * and refuse it there, after the device was enabled) */
 				return &ae9_layout;
 			} else {
 				dev_notice(&pdev->dev, "Sound Blaster AE-7 found: experimental support is off; see docs/AE7.md (run ae-ae7-enable)\n");
@@ -583,7 +586,7 @@ u32 creative_ae9_verb(unsigned int cad, unsigned int nid,
 static int creative_ae9_detect_codecs(struct creative_chip *chip)
 {
 	u16 statests;
-	u32 resp;
+	u32 resp, vid;
 	int ret;
 	int cad;
 
@@ -619,18 +622,29 @@ static int creative_ae9_detect_codecs(struct creative_chip *chip)
 		dev_info(chip->dev,
 			 "Codec %d: vendor/device ID = 0x%08x\n", cad, resp);
 		chip->codec_ok_mask |= BIT(cad);
+		vid = resp;
 
-		/* Get Subsystem ID (node 1, verb 0xF20, param 0x00) */
+		/*
+		 * Get Subsystem ID (node 1, verb 0xF20, param 0x00). A failed
+		 * read is logged (0.15.3; it was a debug line): the AE-7 /
+		 * AE-5 identity checks read it again and refuse the card if
+		 * that fails too, so the log must show the first one. An
+		 * answer equal to the vendor/device ID is likely the previous
+		 * answer read again (an AE-7 on 2026-12-31, loaded in the
+		 * same second it was unloaded: 0x11020011 for both, then no
+		 * answer to the next two reads): the line says so.
+		 */
 		ret = creative_ae9_icw_send_verb(chip,
 			creative_ae9_verb(cad, 1, 0xF20, 0x00), &resp);
 		if (ret < 0) {
-			dev_dbg(chip->dev,
-				"Codec %d: subsys ID probe failed (%d)\n",
-				cad, ret);
+			dev_warn(chip->dev,
+				 "Codec %d: subsystem ID read failed (%d)\n",
+				 cad, ret);
 			continue;
 		}
 		dev_info(chip->dev,
-			 "Codec %d: subsystem ID = 0x%08x\n", cad, resp);
+			 "Codec %d: subsystem ID = 0x%08x%s\n", cad, resp,
+			 resp == vid ? " (the same as the vendor/device ID: perhaps a stale answer)" : "");
 
 		chip->codec_count++;
 	}
@@ -643,11 +657,16 @@ static int creative_ae9_detect_codecs(struct creative_chip *chip)
 	for (cad = 0; cad < HDA_MAX_CODECS; cad++) {
 		if (!(chip->codec_mask & BIT(cad)))
 			continue;
-		if (creative_ae9_icw_send_verb(chip,
-				creative_ae9_verb(cad, 1, 0xF20, 0x00), &resp) == 0)
+		ret = creative_ae9_icw_send_verb(chip,
+				creative_ae9_verb(cad, 1, 0xF20, 0x00), &resp);
+		if (ret == 0)
 			dev_info(chip->dev,
 				 "Codec %d: subsystem ID 200 ms later = 0x%08x\n",
 				 cad, resp);
+		else
+			dev_warn(chip->dev,
+				 "Codec %d: subsystem ID 200 ms later: read failed (%d)\n",
+				 cad, ret);
 	}
 	return chip->codec_count;
 }
@@ -5295,16 +5314,22 @@ static int mic_boost_get(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
 }
 
 /* the AE-5 with Line-In picked: 0 dB, the control's value kept for the
- * switch back (AE9_MIC_BOOST(); creative_ae7_run.c, ae5_input()) */
+ * switch back (AE9_MIC_BOOST(); creative_ae7_run.c, ae5_input()). The step
+ * read under replay_mutex, as the AE-5's input switch reads and sends it:
+ * of a put racing the heartbeat's switch, whichever sends last sends the
+ * control's latest value */
 static void creative_ae9_mic_boost_apply(struct creative_chip *chip)
 {
-	unsigned int v = AE9_MIC_BOOST(chip);
+	unsigned int v;
 	u32 resp;
 
 	if (!chip->corb_buf)
 		return;
+	mutex_lock(&chip->replay_mutex);
+	v = AE9_MIC_BOOST(chip);
 	creative_ae9_corb_send_verb_sync(chip, 0x11236000 | v, &resp);
 	creative_ae9_corb_send_verb_sync(chip, 0x11235000 | v, &resp);
+	mutex_unlock(&chip->replay_mutex);
 }
 
 static int mic_boost_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
@@ -5361,14 +5386,17 @@ static u32 ae9_int_f32(int v)
 
 void creative_ae9_mic_level_apply(struct creative_chip *chip)
 {
-	unsigned int level = AE9_CAP_LEVEL(chip);
-	int db = (int)level - 90;
-	u32 amp = level ? level : 0x80;
-	u32 resp, f = ae9_int_f32(level ? db : -90), zero = 0;
+	unsigned int level;
+	u32 resp, amp, f, zero = 0;
 
 	if (!chip->corb_buf || !chip->dsp_done)
 		return;
 	mutex_lock(&chip->replay_mutex);
+	/* read under the mutex (as creative_ae9_mic_boost_apply()): a put
+	 * racing the AE-5's input switch can't leave the older level last */
+	level = AE9_CAP_LEVEL(chip);
+	amp = level ? level : 0x80;
+	f = ae9_int_f32(level ? (int)level - 90 : -90);
 	creative_ae9_corb_send_verb_sync(chip, 0x10779700, &resp);
 	creative_ae9_corb_send_verb_sync(chip, 0x10736000 | amp, &resp);
 	creative_ae9_corb_send_verb_sync(chip, 0x10779800, &resp);

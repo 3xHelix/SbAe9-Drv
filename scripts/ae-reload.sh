@@ -28,20 +28,34 @@
 # the stop and set again after.
 # A reload doesn't fix everything: when the card's DSP won't start again,
 # only a full power-off does (PSU switch or unplug for 15-30 s).
+# "done: ... back" (0.15.3) comes once the card's mixer controls answer
+# (amixer reads "Card Answering", which every card has), not as soon as
+# the card registers: until udev has set up its device files, amixer and
+# the apps can't open it yet.
 set -u
+# For tests only: AE_RELOAD_ROOT=<dir> reads /sys, /dev/snd and /run/user
+# under <dir> (tools/handover); commands are whatever PATH finds.
+R=${AE_RELOAD_ROOT:-}
+if [ -n "$R" ]; then
+	case $R in /*) ;; *) echo "AE_RELOAD_ROOT must be an absolute path" >&2; exit 2 ;; esac
+	if [ "$R" = / ] || [ ! -d "$R" ]; then
+		echo "AE_RELOAD_ROOT: not a test directory: $R" >&2; exit 2
+	fi
+fi
 MOD=snd-hda-codec-creative-ae9
-SYSMOD=/sys/module/snd_hda_codec_creative_ae9
+SYSMOD=$R/sys/module/snd_hda_codec_creative_ae9
 OURS=(ae9-headroom.service sbae9-sbc-encoder.service)
 PW=(pipewire.socket pipewire-pulse.socket pipewire.service pipewire-pulse.service wireplumber.service)
 SYS=(alsa-state.service)
 WAIT=90		# seconds for the card to come back (a bring-up with retries can take ~70)
+CTL_WAIT=30	# then seconds for its mixer controls to answer (normally well under 1)
 
 CHECK=0 FORCE=0
 for a in "$@"; do
 	case $a in
 	--check) CHECK=1 ;;
 	--force) FORCE=1 ;;
-	-h|--help) sed -n '4,27p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+	-h|--help) sed -n '4,34p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
 	*) echo "unknown option: $a (see --help)" >&2; exit 2 ;;
 	esac
 done
@@ -98,7 +112,7 @@ pw_restore() {	# once PipeWire answers again (up to 10 s)
 
 card_sys() {	# the sound card our driver registered (/sys/class/sound/cardN)
 	local c
-	for c in /sys/class/sound/card[0-9]*; do
+	for c in "$R"/sys/class/sound/card[0-9]*; do
 		[ "$(basename "$(readlink -f "$c/device/driver" 2>/dev/null)")" = "$MOD" ] || continue
 		echo "$c"; return 0
 	done
@@ -111,7 +125,7 @@ card_id() {	# its ALSA id: AE9, or AE7 / AE5 for a Sound Blaster AE-7 / AE-5
 card_nodes() {	# the card's device files, while it exists
 	local c; c=$(card_sys) || return
 	c=${c##*/card}
-	ls /dev/snd/controlC"$c" /dev/snd/pcmC"$c"D* /dev/snd/hwC"$c"D* 2>/dev/null
+	ls "$R"/dev/snd/controlC"$c" "$R"/dev/snd/pcmC"$c"D* "$R"/dev/snd/hwC"$c"D* 2>/dev/null
 }
 holders() {	# processes holding the card (fuser -v lines), none = empty
 	local n; n=$(card_nodes); [ -n "$n" ] || return 0
@@ -122,7 +136,7 @@ holders() {	# processes holding the card (fuser -v lines), none = empty
 }
 
 if [ $CHECK = 1 ]; then
-	[ -d "$SYSMOD" ] && echo "driver: $(cat $SYSMOD/version 2>/dev/null) loaded" || echo "driver: not loaded"
+	[ -d "$SYSMOD" ] && echo "driver: $(cat "$SYSMOD/version" 2>/dev/null) loaded" || echo "driver: not loaded"
 	id=$(card_id) && echo "card: registered ($id)" || echo "card: not registered"
 	h=$(holders); echo "holding the card:"; echo "${h:-  nothing}"
 	exit 0
@@ -161,7 +175,7 @@ sleep 2
 NOTICE=""
 notice_off() { [ -z "$NOTICE" ] || rm -f "$NOTICE"; }
 if [ -n "$DUSER" ] && [ "$DUSER" != root ]; then
-	ndir=/run/user/$(id -u "$DUSER")
+	ndir=$R/run/user/$(id -u "$DUSER")
 	if [ -d "$ndir" ]; then
 		NOTICE=$ndir/ae9-reload
 		trap notice_off EXIT
@@ -199,7 +213,7 @@ $SU modprobe $MOD || { echo "modprobe $MOD failed" >&2; restart; exit 1; }
 ae7_off=0
 if [ "$(cat "$SYSMOD/parameters/ae7" 2>/dev/null)" = 0 ]; then
 	n9=0; n7=0
-	for d in /sys/bus/pci/devices/*; do
+	for d in "$R"/sys/bus/pci/devices/*; do
 		[ "$(cat "$d/vendor" 2>/dev/null):$(cat "$d/device" 2>/dev/null)" = 0x1102:0x0010 ] || continue
 		case $(cat "$d/subsystem_device" 2>/dev/null) in
 		0x0071) n9=$((n9 + 1)) ;;
@@ -225,7 +239,7 @@ fi
 ae5_off=0
 if [ -e "$SYSMOD/parameters/ae5" ] && [ "$(cat "$SYSMOD/parameters/ae5" 2>/dev/null)" != 1 ]; then
 	n9=0; n7=0; n5=0
-	for d in /sys/bus/pci/devices/*; do
+	for d in "$R"/sys/bus/pci/devices/*; do
 		[ "$(cat "$d/vendor" 2>/dev/null)" = 0x1102 ] || continue
 		case $(cat "$d/device" 2>/dev/null):$(cat "$d/subsystem_device" 2>/dev/null) in
 		0x0010:0x0071) n9=$((n9 + 1)) ;;
@@ -258,12 +272,44 @@ for ((i = 0; i < WAIT; i++)); do
 	fi
 	sleep 1
 done
+
+# The card is registered; its controls answer a moment later (udev sets up
+# the device files). Wait for that before PipeWire and alsa-state start
+# again and before saying "back": "Card Answering" (every card has it)
+# read as the user who runs this, as the apps will.
+ans="" ctl=none
+if [ $ok = 1 ]; then
+	id=$(card_id)
+	if command -v amixer >/dev/null; then
+		ctl=late
+		for ((i = 0; i < CTL_WAIT * 2; i++)); do
+			ans=$(amixer -c "$id" cget name='Card Answering' 2>/dev/null | sed -n 's/.*: values=//p')
+			if [ -n "$ans" ]; then ctl=ok; break; fi
+			sleep 0.5
+		done
+	fi
+fi
 restart
 
 if [ $ok = 1 ]; then
 	id=$(card_id)
-	ans=$(amixer -c "$id" cget name='Card Answering' 2>/dev/null | sed -n 's/.*: values=//p')
-	echo "done: driver $(cat $SYSMOD/version 2>/dev/null), card $id back${ans:+ (Card Answering: $ans)}"
+	ver=$(cat "$SYSMOD/version" 2>/dev/null)
+	case $ctl in
+	ok)
+		echo "done: driver $ver, card $id back (Card Answering: $ans)" ;;
+	none)
+		echo "done: driver $ver, card $id back (amixer isn't installed, so its controls weren't checked)" ;;
+	*)
+		cat >&2 <<MSG
+The driver $ver registered the card ($id), but its mixer controls didn't
+answer within $CTL_WAIT s:
+  amixer -c $id cget name='Card Answering'
+Try that again in a moment. If it keeps failing, the kernel log has the
+details:
+  journalctl -k -b | grep creative-ae9 | tail -30
+MSG
+		exit 1 ;;
+	esac
 else
 	cat >&2 <<'MSG'
 The driver loaded, but the card didn't start (its DSP stayed busy).

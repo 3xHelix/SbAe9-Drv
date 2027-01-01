@@ -227,8 +227,14 @@ clock.force-rate 48000` and play again (see [USING.md](USING.md#playback)).
 saves everything the driver can read about the card (streams, controls,
 PipeWire and the card's profile, registers, the DSP's router, the
 driver's recent log, a "Driver state" section, and the PCI path: link,
-power-saving and error counters of the card's bridges) to `~/ae9-dumps/ae9-dump-<time>.txt`, without changing
-anything (before 0.12.14: the current directory). To save them elsewhere:
+power-saving and error counters of the card's bridges) to `~/ae-dumps/ae9-dump-<time>.txt`, without changing
+anything. The name starts with the card's model: `ae9-dump-...`,
+`ae7-dump-...` (AE-7) or `ae5-dump-...` (AE-5 / AE-5 Plus). Until 0.15.2
+every card's went to `~/ae9-dumps/ae9-dump-<time>.txt` (before 0.12.14:
+the current directory); for one release `~/ae9-dumps` still finds the new
+ones (a link to `~/ae-dumps`, made when nothing has that name; a folder you
+already have keeps your older dumps and is left as it is, and the dump says
+where the new file went). To save them elsewhere:
 `AE9_DUMP_DIR=/some/folder ae-full-dump`.
 
 For an issue, `ae-full-dump --report` (0.12.14+) does the same and adds
@@ -237,9 +243,10 @@ version, how it's installed, `ae-get-firmware --check`, PipeWire and
 WirePlumber versions, Driver Health) and `kernel-log.txt` (the driver's
 lines from this boot and the end of the last one, and IOMMU faults that
 point at the card). You get the
-files to read in `~/ae9-dumps/ae9-report-<time>/` and one
-`ae9-report-<time>.tar.gz` of them to attach. Both work on an AE-7 too
-(0.13.0+).
+files to read in `~/ae-dumps/ae9-report-<time>/` and one
+`ae9-report-<time>.tar.gz` of them to attach (`ae7-report-...` on an
+AE-7, `ae5-report-...` on an AE-5). Both work on an AE-7 too (0.13.0+)
+and an AE-5 (0.15.0+).
 
 - It reads everything while audio plays too (AE-9 and AE-7; 0.13.1+), so
   take it while the problem is audible if you can. Tested while playing on
@@ -414,6 +421,13 @@ For more detail in the kernel log:
 
 ## Fixed in earlier versions
 
+- 0.15.3: effects and EQ settings (SBX, Speaker Config, the effects, the
+  EQ) came back at their defaults after a restart or `ae-reload` when they
+  were saved in Direct Mode (the AE-9's default; on the AE-7 / AE-5 after
+  something played in Direct Mode), and the effect levels whenever SBX was
+  off: the driver greyed those controls out, and `alsactl` doesn't put
+  back greyed-out controls. Settings lost that way have to be set once
+  more; from 0.15.3 they stay.
 - 0.12.15: MPD (or another player) straight on `hw:AE9,0` crackled at
   44.1 kHz with its default buffer (500 ms): it got only 2 periods
   (2 x 11024 frames), and the card's DMA reads about 0.7 ms ahead of the

@@ -1357,35 +1357,6 @@ static void fx_scout(struct creative_chip *chip, bool on)
 	fx->scout = on;
 }
 
-/*
- * Two stages, as in Windows: Direct Mode off makes the SBX switch usable,
- * SBX on makes the effect controls usable. The EQ's are usable with Direct
- * Mode off (fx_eq_path). The rest are marked
- * inactive (greyed out in mixers); writes to them are kept for later but
- * don't reach the DSP.
- */
-static void fx_update_active(struct creative_chip *chip)
-{
-	struct creative_ae9_fx *fx = &chip->fx;
-	unsigned int i;
-
-	for (i = 0; i < fx->nkc; i++) {
-		struct snd_kcontrol *kc = fx->kc[i];
-		unsigned int k = PV_K(kc->private_value), old = kc->vd[0].access;
-		bool active = k == K_DIRECT ? true :
-			      k == K_SBX || k >= K_SPK ? !fx->direct :
-			      k == K_EQON || k == K_EQ || k == K_PRESET ? fx_eq_path(chip) :
-			      fx_eff(fx);
-
-		if (active)
-			kc->vd[0].access &= ~SNDRV_CTL_ELEM_ACCESS_INACTIVE;
-		else
-			kc->vd[0].access |= SNDRV_CTL_ELEM_ACCESS_INACTIVE;
-		if (kc->vd[0].access != old)
-			snd_ctl_notify(chip->card, SNDRV_CTL_EVENT_MASK_INFO, &kc->id);
-	}
-}
-
 /* A preset or Scout Mode changed other controls' values: tell the desktop. */
 static void fx_notify_others(struct creative_chip *chip, struct snd_kcontrol *self)
 {
@@ -1398,6 +1369,19 @@ static void fx_notify_others(struct creative_chip *chip, struct snd_kcontrol *se
 }
 
 /*
+ * Two stages, as in Windows: Direct Mode off makes the SBX switch act, SBX
+ * on makes the effect controls act; the EQ's act with Direct Mode off
+ * (fx_eq_path). A control that doesn't act now keeps what it's given, and
+ * the DSP gets it when it does. None is marked inactive (greyed out in
+ * mixers) any more: alsactl saves an inactive control's value marked
+ * "inactive" and never restores it, nor one that is inactive when it
+ * restores (alsa-utils, alsactl/state.c; the kernel itself takes the
+ * write), so what was greyed out at a shutdown came back as the driver's
+ * default, and the next store saved that over the user's: the AE-9's SBX,
+ * effects and EQ after a shutdown in Direct Mode, the AE-7 / AE-5's after
+ * a Direct Mode stream (the AE-5's EQ, 2026-12-31). SbAe9-SBC shows the
+ * two stages itself.
+ *
  * An item past an enumerated control's list is refused (-EINVAL), as every
  * other enumerated put in the driver does; it used to read as "no change"
  * (0). Integers are clamped, switches taken as on/off.
@@ -1495,21 +1479,28 @@ static int fx_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
 		 * the mode switch, from the heartbeat */
 		if (chip->lo_virt && chip->hu_output)
 			creative_ae9_hu_reroute_request(chip);
-		fx_update_active(chip);
 		return 1;
 	case K_SBX:
 		if (!!v == fx->sbx)
 			return 0;
-		/* locked with Direct Mode on, like the head unit's SBX button:
-		 * no change, and a notify so mixers snap back */
-		if (fx->direct) {
+		/*
+		 * The AE-9's Direct Mode (fx.direct is its switch): kept for
+		 * DSP mode, as the effects' and the EQ's settings are, nothing
+		 * sent. alsactl restores SBX after "Direct Mode Switch": while
+		 * this refused it, a shutdown in Direct Mode lost it. The head
+		 * unit's SBX button still does nothing then. The AE-7 / AE-5's
+		 * Direct Mode path (fx.direct follows the last stream's; DSP
+		 * mode at the load, so the restore lands): locked, no change,
+		 * a notify so mixers snap back (their Direct Mode leave reads
+		 * fx.sbx once).
+		 */
+		if (fx->direct && !ae9_has(chip, AE9_CAP_DIRECT)) {
 			snd_ctl_notify(chip->card, SNDRV_CTL_EVENT_MASK_VALUE, &kc->id);
 			return 0;
 		}
 		fx->sbx = !!v;
-		if (!chip->dsp_switch_pending)
+		if (!fx->direct && !chip->dsp_switch_pending)
 			fx_apply_all(chip);
-		fx_update_active(chip);
 		return 1;
 	case K_ON:
 		if (!!v == fx->on[i])
@@ -1662,7 +1653,6 @@ static int fx_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
 		eq |= fx_eq_live(chip);
 		if ((fx_eff(fx) || eq) && !chip->dsp_switch_pending)
 			fx_apply_all(chip);
-		fx_update_active(chip);
 		fx_notify_others(chip, kc);
 		return 1;
 	}
@@ -1766,7 +1756,6 @@ void creative_ae9_fx_sbx_toggle(struct creative_chip *chip)
 	else
 		dev_info(chip->dev, "SBX %s (button; applied when the DSP switch runs)\n",
 			 fx->sbx ? "on" : "off");
-	fx_update_active(chip);
 	for (i = 0; i < fx->nkc; i++)
 		if (PV_K(fx->kc[i]->private_value) == K_SBX)
 			snd_ctl_notify(chip->card, SNDRV_CTL_EVENT_MASK_VALUE,
@@ -1911,7 +1900,6 @@ int creative_ae9_fx_controls_add(struct creative_chip *chip)
 	}
 	if (!err)
 		err = fx_add(chip, "Headphone Profile", K_HPPROF, 0);
-	fx_update_active(chip);
 	return err;
 }
 

@@ -286,13 +286,64 @@ static int creative_ae7_bringup_check(struct creative_chip *chip, bool *do_reset
 	return 0;
 }
 
+/*
+ * Codec 1's subsystem ID for the identity checks below, read after the
+ * codec detect through the immediate-command interface (the CORB isn't
+ * running yet). With the right codec mask, a failed read or an answer
+ * that ok() doesn't take is read once more, AE7_SSID_RETRY_MS later,
+ * with the interface armed again first (the IRS sequence the probe sends
+ * before the codec detect), and both reads are logged; the caller
+ * refuses the card only when the second read fails or is wrong too, so a
+ * wrong card is still refused (after two reads). Seen on an AE-7
+ * (2026-12-31, loaded in the same second it was unloaded): the detect's
+ * subsystem read answered the vendor ID again and the next two reads, 200
+ * ms apart without the interface armed again, got no answer; the card was
+ * refused, and one reload later it came up. A wrong mask is not retried:
+ * a second read can't change it. Returns the last read's result (0 or <0).
+ */
+#define AE7_SSID_RETRY_MS	100
+
+static int ae7_codec1_ssid(struct creative_chip *chip, bool (*ok)(u32 ssid), u32 *ssid)
+{
+	u32 verb = creative_ae9_verb(1, 1, AC_VERB_GET_SUBSYSTEM_ID, 0);
+	int ret;
+
+	*ssid = 0;
+	ret = creative_ae9_icw_send_verb(chip, verb, ssid);
+	if (chip->codec_mask != AE7_CODEC_MASK || (!ret && ok(*ssid)))
+		return ret;
+	if (ret < 0)
+		ae7_warn(chip, "codec 1 subsystem read failed (%d): reading it again in %u ms\n",
+			 ret, AE7_SSID_RETRY_MS);
+	else
+		ae7_warn(chip, "codec 1 subsystem 0x%08x is not an %s's: reading it again in %u ms\n",
+			 *ssid, ae7_short(chip), AE7_SSID_RETRY_MS);
+	msleep(AE7_SSID_RETRY_MS);
+	creative_hda_writeb(chip, AZX_REG_IRS, 0x5);
+	creative_hda_writeb(chip, AZX_REG_IRS, 0x0);
+	creative_hda_writeb(chip, AZX_REG_IRS, 0x4);
+	chip->last_irs_ack = 0x6;
+	*ssid = 0;
+	ret = creative_ae9_icw_send_verb(chip, verb, ssid);
+	if (!ret && ok(*ssid))
+		ae7_info(chip, "codec 1 subsystem 0x%08x on the second read: taken\n", *ssid);
+	else if (ret < 0)
+		ae7_warn(chip, "codec 1 subsystem: the second read failed too (%d)\n", ret);
+	return ret;
+}
+
+static bool ae7_ssid_ok(u32 ssid)
+{
+	return ssid == AE7_CODEC_SSID;
+}
+
 /* after the codec detect: codec 1 alone, with the AE-7's subsystem ID */
 static int creative_ae7_codecs_check(struct creative_chip *chip)
 {
-	u32 ssid = 0;
+	u32 ssid;
 
-	creative_ae9_icw_send_verb(chip, creative_ae9_verb(1, 1, AC_VERB_GET_SUBSYSTEM_ID, 0), &ssid);
-	if (chip->codec_mask == AE7_CODEC_MASK && ssid == AE7_CODEC_SSID)
+	ae7_codec1_ssid(chip, ae7_ssid_ok, &ssid);
+	if (chip->codec_mask == AE7_CODEC_MASK && ae7_ssid_ok(ssid))
 		return 0;
 	ae7_err(chip, "codec mask 0x%x (want 0x%x), codec 1 subsystem 0x%08x (want 0x%08x): stopping\n",
 		chip->codec_mask, AE7_CODEC_MASK, ssid, AE7_CODEC_SSID);
@@ -349,6 +400,12 @@ static int creative_ae5_bringup_check(struct creative_chip *chip, bool *do_reset
 	return 0;
 }
 
+/* an AE-5 codec subsystem: Creative's, with an AE-5 family ID */
+static bool ae5_ssid_ok(u32 ssid)
+{
+	return (ssid >> 16) == PCI_VENDOR_ID_CREATIVE && ae5_family_id(ssid & 0xffff);
+}
+
 /*
  * after the codec detect: codec 1 alone, its subsystem ID an AE-5's
  * (0x11020191 on the AE-5 Plus; 0x11020051 expected on the AE-5, unseen:
@@ -359,11 +416,10 @@ static int creative_ae5_bringup_check(struct creative_chip *chip, bool *do_reset
  */
 static int creative_ae5_codecs_check(struct creative_chip *chip)
 {
-	u32 ssid = 0;
+	u32 ssid;
 
-	creative_ae9_icw_send_verb(chip, creative_ae9_verb(1, 1, AC_VERB_GET_SUBSYSTEM_ID, 0), &ssid);
-	if (chip->codec_mask == AE7_CODEC_MASK && (ssid >> 16) == PCI_VENDOR_ID_CREATIVE &&
-	    ae5_family_id(ssid & 0xffff)) {
+	ae7_codec1_ssid(chip, ae5_ssid_ok, &ssid);
+	if (chip->codec_mask == AE7_CODEC_MASK && ae5_ssid_ok(ssid)) {
 		if (ssid != AE5_CODEC_SSID(chip->board->subsys))
 			dev_info(chip->dev, "AE-5: codec 1 subsystem 0x%08x on PCI subsystem 0x%04x: run as an AE-5 (both are)\n",
 				 ssid, chip->board->subsys);
@@ -542,27 +598,29 @@ static void creative_ae7_spdif_src_recheck(struct creative_chip *chip)
 }
 
 /* ------------------------------------------------------------------ */
-/* AE-5 on-card LEDs (opt-in: ae5_led=1)				  */
+/* AE-5 on-card LEDs (ae5_led, on by default)			  */
 /* ------------------------------------------------------------------ */
 
 /*
- * ae5_led= (read at probe): 0 = no LED controls and GPIO pins 2/3 never
- * written (the default); 1 = the controls "AE-5 On-Card LEDs" (15 bytes:
+ * ae5_led= (read at probe): 1 = the controls "AE-5 On-Card LEDs" (15 bytes:
  * R, G, B per LED, LED 0 first; the kernel's ca0132 name and layout), "LED
- * Switch" and "LED Brightness" (0-100 %), on the card interface. LED 0 is
- * the one farthest from the bracket (the front-panel header's end), LED 4
- * the one nearest it: the five sit behind the logo along the card's top
- * edge, in order. Even then nothing is sent until one of the controls
- * changes: the card keeps the colour it powered up with (red), or the one
- * Windows left (the LEDs hold their colour while the card has power).
+ * Switch" and "LED Brightness" (0-100 %), on the card interface (the
+ * default since 0.15.3); 0 = no LED controls and GPIO pins 2/3 never
+ * written (the default until 0.15.2). LED 0 is the one farthest from the
+ * bracket (the front-panel header's end), LED 4 the one nearest it: the
+ * five sit behind the logo along the card's top edge, in order. With the
+ * controls, nothing is sent until one of them changes: the card keeps the
+ * colour it powered up with (red), or the one Windows left (the LEDs hold
+ * their colour while the card has power), so the default changes nothing
+ * on the card by itself.
  * alsactl restore writes the controls at boot, so a colour set once comes
  * back at every boot; it is sent again after every bring-up (a resume: the
  * card may have lost power). Nothing is sent at shutdown or unload, as
  * Windows: a warm reboot keeps the colour. Card-tested on an AE-5 Plus.
  */
-static bool ae5_led;
+static bool ae5_led = true;
 module_param(ae5_led, bool, 0444);
-MODULE_PARM_DESC(ae5_led, "Sound BlasterX AE-5 / AE-5 Plus: the on-card LED controls (\"AE-5 On-Card LEDs\", \"LED Switch\", \"LED Brightness\"); 0 = none, the LEDs left alone (default), 1 = add them (the LEDs stay as they are until one is written)");
+MODULE_PARM_DESC(ae5_led, "Sound BlasterX AE-5 / AE-5 Plus: the on-card LED controls (\"AE-5 On-Card LEDs\", \"LED Switch\", \"LED Brightness\"); 1 = add them (default; the LEDs stay as they are until one is written), 0 = none, the LEDs never written");
 
 /*
  * ae5_led_global= (debug): the 5-bit global brightness in every LED word's
@@ -2710,6 +2768,22 @@ static void ae7_cv_show(struct seq_file *m, struct creative_chip *chip)
 }
 
 /*
+ * debugfs state's reads through codec 1 (the pins, stream 0x0c's slots):
+ * why not now, or NULL. As core.c's own codec part of the file: not while
+ * the card is suspended, gone, stopped answering or has no rings, and not
+ * while it comes back up from a suspend (ae9_dbg_starting(): the bring-up
+ * sends its ChipIO and 8051 address and data verbs without replay_mutex, so
+ * a read's address verbs could land between one of its addresses and its
+ * data). This board's part of the file is printed before core.c's checks.
+ */
+static const char *ae7_dbg_unreadable(struct creative_chip *chip)
+{
+	if (chip->suspended || creative_ae9_dead(chip) || !chip->corb_buf)
+		return "suspended, gone or not up";
+	return ae9_dbg_starting(chip);
+}
+
+/*
  * debugfs state: the router remap, the last walk's count, and stream
  * 0x0c's slots as the card holds them now (its list walked again, each
  * slot read once), against the map in effect (Windows', or ae7_lanes=)
@@ -2718,6 +2792,7 @@ static void creative_ae7_remap_show(struct seq_file *m, struct creative_chip *ch
 {
 	const u8 *want = chip->ae7.lane_port;
 	bool custom = memcmp(want, ae7_lane_win, AE7_REMAP_SLOTS) != 0;
+	const char *why = ae7_dbg_unreadable(chip);
 	unsigned int k, same = 0;
 	int s;
 
@@ -2728,6 +2803,10 @@ static void creative_ae7_remap_show(struct seq_file *m, struct creative_chip *ch
 	seq_printf(m, "AE-7 router remap: %u of %u slots at the last walk (head 0x%02x, %u ms after the stream's start; %u walk(s) since load); stream 0x0c now:",
 		   chip->ae7.remapped, AE7_REMAP_SLOTS, chip->ae7.remap_head,
 		   chip->ae7.remap_ms, chip->ae7.remap_walks);
+	if (why) {
+		seq_printf(m, " not read now (%s)\n", why);
+		return;
+	}
 	s = ae9_8051_xram_byte(chip, AE7_XRAM_PROC_HEAD);
 	for (k = 0; k <= AE7_REMAP_SLOTS && s >= 0 && s < AE7_RT_SLOTS; k++) {
 		u32 v = 0;
@@ -2776,6 +2855,7 @@ static const char *ae7_rb(char *buf, size_t n, int v)
 static void creative_ae7_pins_show(struct seq_file *m, struct creative_chip *chip)
 {
 	static const u8 nid[] = { 0x0b, 0x0f, 0x10 };
+	bool readable = !ae7_dbg_unreadable(chip);
 	unsigned int i;
 
 	seq_puts(m, "AE-7 pins (read now):");
@@ -2783,7 +2863,7 @@ static void creative_ae7_pins_show(struct seq_file *m, struct creative_chip *chi
 		u32 r = 0;
 		int ret = -ENODEV;
 
-		if (chip->corb_buf && !creative_ae9_dead(chip)) {
+		if (readable) {
 			mutex_lock(&chip->replay_mutex);
 			ret = creative_ae9_corb_send_verb_sync(chip,
 				creative_ae9_verb(1, nid[i], AC_VERB_GET_PIN_WIDGET_CONTROL, 0), &r);

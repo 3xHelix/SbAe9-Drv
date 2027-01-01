@@ -2722,8 +2722,12 @@ static int creative_ae9_opt_prepare(struct snd_pcm_substream *substream)
 	ae9_dma_trace_prep(chip, "optical out", base, substream, chip->opt_bdl_dma, n);
 	chip->opt_format = format;
 	ae9_spdif_out_apply(chip);
+	/* the hold's cause per board: the AE-7's native DSD; the AE-5's Direct
+	 * Mode at 44.1/88.2 kHz (it has no native DSD) */
 	if (READ_ONCE(chip->ae7.spdif_hold))
-		dev_info_ratelimited(chip->dev, "optical out: prepared while native DSD holds the S/PDIF transmitter (on the AE-5 also Direct Mode at 44.1/88.2 kHz): silent until the next PCM playback start (on the AE-5 after Direct 44.1/88.2 kHz: at another rate or in DSP mode)\n");
+		dev_info_ratelimited(chip->dev, "%s", ae9_is_ae5(chip) ?
+				     "optical out: prepared while Direct Mode at 44.1/88.2 kHz holds the S/PDIF transmitter: silent until a playback start at another rate or in DSP mode\n" :
+				     "optical out: prepared while native DSD holds the S/PDIF transmitter: silent until the next PCM playback start\n");
 	return 0;
 }
 

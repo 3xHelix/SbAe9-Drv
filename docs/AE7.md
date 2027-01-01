@@ -304,7 +304,8 @@ If you ran one of the AE-7 test kits:
 4. Reboot.
 
 A kit's `ae7=2` to `ae7=5` left somewhere still works: 0.13.0 treats it as
-`ae7=1`, with one line in the kernel log.
+`ae7=1`, with one line in the kernel log. Any other value (6 or more) counts
+as `ae7=0` (since 0.15.3).
 
 ## Coming from another AE-7 fix
 
@@ -393,7 +394,8 @@ the hand-over fallback must read `works`.
 ## Reporting a problem
 
 `ae-full-dump --report` works on the AE-7 too: it saves a read-only report
-in `~/ae9-dumps/` and one `.tar.gz` of it to attach to an
+in `~/ae-dumps/ae7-report-<time>/` (until 0.15.2 `~/ae9-dumps/ae9-report-...`)
+and one `ae7-report-<time>.tar.gz` of it to attach to an
 [issue](https://github.com/3xHelix/SbAe9-Drv/issues). It reads everything
 while audio plays too, so take it while the problem is audible if you can.
 Put "AE-7" in the issue's title, and say what you did right before it went

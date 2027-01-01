@@ -6,16 +6,15 @@ AE-7** and the **Sound BlasterX AE-5 / AE-5 Plus**. The kernel's own driver
 doesn't run the AE-9 at all; this one does, by sending the card what
 Creative's Windows driver sends it, step by step.
 
-**Latest: v0.15.2** (2026-12-30) · [Changelog](CHANGELOG.md) ·
+**Latest: v0.15.3** (2026-12-31) · [Changelog](CHANGELOG.md) ·
 [Releases](https://github.com/3xHelix/SbAe9-Drv/releases) · works with
-[SbAe9-SBC](https://github.com/3xHelix/SbAe9-SBC) v0.32.1 and
+[SbAe9-SBC](https://github.com/3xHelix/SbAe9-SBC) v0.33.0 and
 [SbAe9-AudioMon](https://github.com/3xHelix/SbAe9-AudioMon) v0.5.9
 
-New in v0.15.2: on the AE-7, optical out keeps playing alongside Direct
-Mode at 44.1/88.2 kHz; no click at the first sound after the driver loads;
-headphone profiles sent whole (found by Kyrandar); and a safer AE-7/AE-5
-opt-in that never leaves a card without a driver when the DSP firmware is
-missing.
+New in v0.15.3: effects and EQ settings come back after a restart on every
+card (they were lost when saved in Direct Mode or with SBX off); the
+AE-5's on-card LED controls are there by default; and small fixes for the
+AE-5's Mic Gain, the AE-7/AE-5 start-up, `ae-reload` and `ae-full-dump`.
 
 ## Supported cards
 
@@ -61,7 +60,8 @@ DAC's DSD decoder through MPD (`hw:AE9,0`, `dop "no"`), with no conversion
 switch). Details: **[docs/AE7.md](docs/AE7.md)**.
 
 **AE-5 / AE-5 Plus:** Line-In and Front Microphone, the front-panel
-header's headphones, and the on-card LEDs (opt-in: `ae5_led=1`). Not done:
+header's headphones, and the on-card LEDs (controls by default since
+0.15.3; the LEDs keep their colour until you set one). Not done:
 the RGB strip header. Details: **[docs/AE5.md](docs/AE5.md)**.
 
 ## Install
@@ -210,7 +210,7 @@ features in detail: **[docs/USING.md](docs/USING.md)**.
 - **[SbAe9-AudioMon](https://github.com/3xHelix/SbAe9-AudioMon)**: level
   meters for every AE-9 input and output, with a debug log.
 
-Driver v0.15.2 pairs with SbAe9-SBC v0.32.1 and SbAe9-AudioMon v0.5.9. Older
+Driver v0.15.3 pairs with SbAe9-SBC v0.33.0 and SbAe9-AudioMon v0.5.9. Older
 app versions still work, with fewer controls; the AE-5 needs SbAe9-SBC
 v0.31.0 or later. Earlier pairings are in the [changelog](CHANGELOG.md).
 
@@ -221,7 +221,8 @@ v0.31.0 or later. Earlier pairings are in the [changelog](CHANGELOG.md).
 - **The card is dark, or didn't start:** power off fully (PSU off for
   15-30 s). A warm reboot isn't enough.
 - **Report it:** `ae-full-dump --report` saves a read-only report (in
-  `~/ae9-dumps/`) and a `.tar.gz` to attach to an
+  `~/ae-dumps/`, named by the card: `ae9-report-...`, `ae7-report-...`,
+  `ae5-report-...`) and a `.tar.gz` to attach to an
   [issue](https://github.com/3xHelix/SbAe9-Drv/issues). It can run while
   audio plays.
 

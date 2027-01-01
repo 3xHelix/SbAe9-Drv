@@ -231,16 +231,14 @@ void creative_ae7_fx_apply(struct creative_chip *chip)
 }
 
 /*
- * fx.direct mirrors the AE-7's path (ae7.direct, under path_mutex): the
- * SBX controls are inactive in Direct Mode, as on the AE-9
+ * fx.direct mirrors the AE-7's path (ae7.direct, under path_mutex): no
+ * effects in Direct Mode, as on the AE-9, and the SBX switch locked there
+ * (fx_put(), which says why no control is greyed out)
  */
 void creative_ae7_fx_direct(struct creative_chip *chip, bool direct)
 {
 	lockdep_assert_held(&chip->ae7.path_mutex);
-	if (chip->fx.direct == direct)
-		return;
 	WRITE_ONCE(chip->fx.direct, direct);
-	fx_update_active(chip);
 }
 
 /*
@@ -264,7 +262,6 @@ void creative_ae7_probe_done(struct creative_chip *chip)
 	fx->hp_loaded = 0;
 	fx->hp_on = false;
 	chip->hp_tries = 0;
-	fx_update_active(chip);
 	chip->ae7.fx_armed = true;
 	chip->ae7.fx_pending = true;
 	chip->ae7.cal_pending = true;

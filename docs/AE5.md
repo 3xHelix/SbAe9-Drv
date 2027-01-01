@@ -27,7 +27,7 @@ AE-7's code with the AE-5's values. Start with the volume low.
 | Driver reload (`ae-reload`) | tested |
 | A second AE-5 Plus: playback in DSP mode, Direct Mode at all six rates, optical out | tested |
 | The original AE-5 (subsystem `0x0051`) | **not tested** (its IDs assumed from the Plus's): owners, please send the start-up lines ([below](#an-original-ae-5-subsystem-0x0051)) |
-| The on-card LEDs (opt-in, `ae5_led=1`, see [OPTIONS.md](OPTIONS.md)): colours, brightness, switch, suspend / resume, reload | tested |
+| The on-card LEDs (controls on by default since 0.15.3, `ae5_led`, see [OPTIONS.md](OPTIONS.md)): colours, brightness, switch, suspend / resume, reload | tested |
 | The LED strip header | **not done** |
 | Restarting into Windows | clean after this driver; after the kernel's driver, see [below](#restarting-into-windows) |
 
@@ -137,8 +137,10 @@ gives it back when you turn it off.
 
 ## Not yet
 
-- The RGB strip header. The on-card LEDs are opt-in (`ae5_led=1`, see
-  [OPTIONS.md](OPTIONS.md)); without it they stay as the card left them.
+- The RGB strip header. The on-card LEDs have their controls by default
+  (since 0.15.3; `ae5_led=0` takes them away, see [OPTIONS.md](OPTIONS.md));
+  until one of them is written the driver leaves the LEDs as the card left
+  them.
 - Plug detection beyond reports: the read-only "... Plugged" controls show
   the plugs, but the output never switches on its own.
 - A headset mic on the card's Headphone Jack (Creative's AE-5 guide
@@ -222,7 +224,8 @@ after the kernel's driver do one of these:
 
 ## Reporting a problem
 
-Please attach `ae-full-dump` output and the kernel log
+Please attach `ae-full-dump --report`'s `.tar.gz` (it has the dump and the
+kernel log; saved as `~/ae-dumps/ae5-report-<time>.tar.gz`)
 ([issues](https://github.com/3xHelix/SbAe9-Drv/issues)).
 
 ### An original AE-5 (subsystem `0x0051`)

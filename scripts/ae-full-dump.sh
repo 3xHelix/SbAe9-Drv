@@ -8,12 +8,18 @@
 # I2S clocks, DSP DMA, DBGCNTL), the driver's own router dump (0.15+) and
 # the driver's recent log.
 #
-#   ae-full-dump              -> ~/ae9-dumps/ae9-dump-<time>.txt (asks for sudo)
+#   ae-full-dump              -> ~/ae-dumps/ae9-dump-<time>.txt (asks for sudo)
 #   AE9_DUMP_DIR=dir ae-full-dump   -> dir/ae9-dump-<time>.txt
-#   ae-full-dump --report     -> ~/ae9-dumps/ae9-report-<time>/ (the dump,
+#   ae-full-dump --report     -> ~/ae-dumps/ae9-report-<time>/ (the dump,
 #       system.txt: versions and install, kernel-log.txt: the driver's lines
 #       from this boot) and ae9-report-<time>.tar.gz of it, to attach to an
 #       issue
+# The names start with the card's model: ae9-, ae7- (Sound Blaster AE-7) or
+# ae5- (AE-5 / AE-5 Plus), e.g. ~/ae-dumps/ae7-dump-<time>.txt (0.15.3; until
+# then ~/ae9-dumps/ae9-... for every card). For one release ~/ae9-dumps still
+# finds them: when nothing by that name exists, it's made a link to
+# ae-dumps; a real ~/ae9-dumps folder (older dumps) is left as it is, and
+# the run says where the new files went.
 #   ALLOW_PLAYING_CHIPIO=0 ae-full-dump -> skips the ChipIO sections while
 #       a stream runs (they're read while playing by default)
 #   ae-full-dump --card AE7   -> that card (an ALSA id or number) when the
@@ -56,7 +62,7 @@ H=$(getent passwd "$U" | cut -d: -f6)
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 if [ -n "${AE9_DUMP_DIR:-}" ]; then LOGS=$AE9_DUMP_DIR
 elif [ -d "$REPO/.tmp" ]; then LOGS=$REPO/.tmp/logs	# a development checkout
-else LOGS=$H/ae9-dumps; fi
+else LOGS=$H/ae-dumps; fi
 CMD=/sys/kernel/debug/creative_ae9/cmd
 P=/sys/module/snd_hda_codec_creative_ae9/parameters
 # 0.14.1+: creative_ae9/ goes with the first card bound; another card still
@@ -141,17 +147,6 @@ if [ -n "$WANTCARD" ] && [ -z "$SCARD" ]; then
 	echo "no card \"$WANTCARD\" on this driver; it runs: $(for c in "${CARDS[@]}"; do printf '%s (%s) ' "$(cat /sys/class/sound/$c/id)" "${c#card}"; done)" >&2
 	exit 1
 fi
-# a folder we make is the user's; one that exists (AE9_DUMP_DIR=/tmp, a shared
-# mount) keeps its owner
-[ -d "$LOGS" ] || { mkdir -p "$LOGS" && chown "$U": "$LOGS"; } || exit 1
-STAMP=$(date +%Y%m%d-%H%M%S)
-if [ $REPORT = 1 ]; then
-	RDIR=$LOGS/ae9-report-$STAMP
-	mkdir -p "$RDIR" || exit 1
-	OUT=$RDIR/ae9-dump-$STAMP.txt
-else
-	OUT=$LOGS/ae9-dump-$STAMP.txt
-fi
 [ -z "$SCARD" ] && [ ${#CARDS[@]} -gt 0 ] && { SCARD=${CARDS[0]}; ID=$(cat "/sys/class/sound/$SCARD/id"); }
 [ -n "$SCARD" ] || echo "note: no card registered by the driver; the ALSA sections stay empty" >&2
 # the card's PCI device; none registered: the driver's only one, or the one
@@ -180,6 +175,32 @@ case $(cat "/sys/bus/pci/devices/$PCI/subsystem_device" 2>/dev/null) in
 esac
 [ -z "$SCARD" ] && [ $BOARD = AE-7 ] && ID=AE7
 [ -z "$SCARD" ] && [ $BOARD = AE-5 ] && ID=AE5
+# ---- the folder and the file names (tools/handover's dump section runs this block)
+# a folder we make is the user's; one that exists (AE9_DUMP_DIR=/tmp, a shared
+# mount) keeps its owner
+[ -d "$LOGS" ] || { mkdir -p "$LOGS" && chown "$U": "$LOGS"; } || exit 1
+# the old folder's name (until 0.15.2), for one release: a link to the new
+# folder when nothing has that name; a real folder of older dumps is left
+# alone, and the run says where the new files went (OLDNOTE)
+OLDNOTE=""
+if [ -n "$H" ] && [ "$LOGS" = "$H/ae-dumps" ]; then
+	if [ ! -e "$H/ae9-dumps" ] && [ ! -L "$H/ae9-dumps" ]; then
+		ln -s ae-dumps "$H/ae9-dumps" && chown -h "$U": "$H/ae9-dumps"
+	elif [ -d "$H/ae9-dumps" ] && [ ! -L "$H/ae9-dumps" ]; then
+		OLDNOTE="note: dumps go to $H/ae-dumps since 0.15.3; your older ones stay in $H/ae9-dumps"
+	fi
+fi
+# named by the model (0.15.3): ae9-, ae7- or ae5-
+case $BOARD in AE-7) PFX=ae7 ;; AE-5) PFX=ae5 ;; *) PFX=ae9 ;; esac
+STAMP=$(date +%Y%m%d-%H%M%S)
+if [ $REPORT = 1 ]; then
+	RDIR=$LOGS/$PFX-report-$STAMP
+	mkdir -p "$RDIR" || exit 1
+	OUT=$RDIR/$PFX-dump-$STAMP.txt
+else
+	OUT=$LOGS/$PFX-dump-$STAMP.txt
+fi
+# ---- end of the folder and the file names
 # NODBG: with two cards, the debugfs sections would read the other one, or
 # nobody knows which: skip them. DBGWHY says it.
 NODBG=0 DBGWHY=""
@@ -535,7 +556,7 @@ chown "$U": "$OUT"
 # a line in the kernel log (dmesg / journalctl -k), so a later log shows
 # that a dump was taken, when, and where it went
 echo "<5>ae9-full-dump: saved ${OUT##*/} (driver $(cat /sys/module/snd_hda_codec_creative_ae9/version 2>/dev/null) $(cat /sys/module/snd_hda_codec_creative_ae9/srcversion 2>/dev/null))" > /dev/kmsg 2>/dev/null
-[ $REPORT = 1 ] || { echo "saved $OUT"; exit 0; }
+[ $REPORT = 1 ] || { echo "saved $OUT"; [ -z "$OLDNOTE" ] || echo "$OLDNOTE"; exit 0; }
 
 # --report: what the issue checklist asks for, beside the dump
 {
@@ -583,9 +604,10 @@ echo "--- previous boot: the driver's last 40 lines"
 journalctl -k -b -1 -o short-monotonic --no-hostname --no-pager 2>/dev/null |
 	grep -iE "creative.ae9" | grep -vE "dbg verb|hu_debug" | tail -40
 } | redact > "$RDIR/kernel-log.txt"
-TGZ=$LOGS/ae9-report-$STAMP.tar.gz
+TGZ=$LOGS/$PFX-report-$STAMP.tar.gz
 chown -R "$U": "$RDIR"
-tar -C "$LOGS" --owner=0 --group=0 --numeric-owner -czf "$TGZ" "ae9-report-$STAMP"
+tar -C "$LOGS" --owner=0 --group=0 --numeric-owner -czf "$TGZ" "$PFX-report-$STAMP"
 chown "$U": "$TGZ"
 echo "saved $RDIR/ (to read)"
 echo "and   $TGZ (attach this one to your issue)"
+[ -z "$OLDNOTE" ] || echo "$OLDNOTE"

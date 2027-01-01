@@ -868,7 +868,7 @@ static int ae5_input(struct creative_chip *chip)
 	u8 in = chip->ae7.input;
 	bool line = in == AE5_IN_LINE;
 	u8 sw = in == AE5_IN_FRONT_MIC ? AE7_SW_ON : 0;
-	unsigned int boost = AE9_MIC_BOOST(chip), level = AE9_CAP_LEVEL(chip);
+	unsigned int boost, level = AE9_CAP_LEVEL(chip);
 	u8 pin12 = line ? AC_PINCTL_IN_EN : AC_PINCTL_IN_EN | AC_PINCTL_VREF_80;
 	struct ae9_blk b;
 	int bad, mode, pbad;
@@ -895,6 +895,12 @@ static int ae5_input(struct creative_chip *chip)
 	}
 	blk_chipio_write(&b, 0x18b098, m098);
 	blk_chipio_write(&b, 0x18b09c, m09c);
+	/* Mic Gain read here, under replay_mutex, not at the start: "Mic Gain
+	 * Capture Volume"'s put doesn't take path_mutex, and a put that came
+	 * during the steps above (the switch chip, the mic mode: tens of ms)
+	 * had its step overwritten by the older one read before them; its
+	 * own send (creative_ae9_mic_boost_apply()) reads under the same mutex */
+	boost = AE9_MIC_BOOST(chip);
 	blk_send(&b, 0x12, AC_VERB_SET_AMP_GAIN_MUTE, AC_AMP_SET_INPUT | AC_AMP_SET_LEFT | boost);
 	blk_send(&b, 0x12, AC_VERB_SET_AMP_GAIN_MUTE, AC_AMP_SET_INPUT | AC_AMP_SET_RIGHT | boost);
 	blk_end(&b, "AE-5: input select (the mic block, Mic Gain)");

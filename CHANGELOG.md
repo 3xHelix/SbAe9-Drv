@@ -7,6 +7,113 @@ three cards: two with an ASMedia bridge, one with a Tsi381).
 Since 0.15.0 also the Sound BlasterX AE-5 and AE-5 Plus, experimental and
 opt-in (tested on two AE-5 Plus cards).
 
+## 0.15.3 (2026-12-31)
+
+Effects and EQ settings now come back after a restart on every card (they
+were lost when saved in Direct Mode or with SBX off), the AE-5's on-card
+LED controls are there by default, and small fixes: an AE-5 Mic Gain
+change no longer gets lost, the AE-7 and AE-5 read their codec ID again
+before refusing the card, `ae-reload` says "back" only once the card's
+controls answer, and `ae-full-dump` names its files by the card.
+Card-tested on the developer's AE-9, AE-7 (both Tsi381 bridge) and AE-5
+Plus.
+
+Works with **SbAe9-SBC v0.33.0** and **SbAe9-AudioMon v0.5.9**.
+
+### All cards
+- **Effects and EQ settings come back after a restart.** The driver greyed
+  out the effects controls that don't act at the moment: all of them with
+  Direct Mode on, and the effects with SBX off. `alsactl`, which saves the
+  mixer at shutdown and puts it back at boot, saves a greyed-out control
+  as inactive and never puts it back. So whatever was greyed out when the
+  settings were saved came back at its default after the next restart (or
+  `ae-reload`), and the next save kept the default: on the AE-9 a shutdown
+  in Direct Mode (its default) lost SBX, Speaker Config, the effects and
+  the EQ; on the AE-7 and AE-5 a shutdown after something played in Direct
+  Mode lost the same; on every card the effect levels were lost when SBX
+  was off. This has been so since the effects controls came in (November
+  2026). No control is greyed out any more: a control that doesn't act
+  keeps what it's given, and the DSP gets it once it acts, as before. On
+  the AE-9, "SBX Switch" set with Direct Mode on is now kept for DSP mode
+  instead of refused (nothing is sent to the card then, and the SBX light
+  stays dark until Direct Mode goes off); the AE-7 and AE-5 still lock it
+  while Direct Mode plays, and the head unit's SBX button still does
+  nothing in Direct Mode. Settings already lost have to be set once more.
+  Card-tested on the developer's AE-5 Plus (the EQ back after a reload and
+  after a cold boot with the power off) and AE-9 (SBX kept in Direct Mode
+  through a reload).
+- **`ae-reload` says "back" only once the card's controls answer.** It
+  printed "done: ..., card ... back" as soon as the card registered, a
+  moment before its mixer controls could be opened (a script that read a
+  control right after needed `sleep 3`). It now waits, up to 30 s, until
+  `amixer` reads the card's "Card Answering" control, and only then starts
+  PipeWire and alsa-state again and says "back"; if the controls don't
+  answer in time it says so, with the command to try, and exits with 1.
+- **`ae-full-dump` saves to `~/ae-dumps/`, the files named by the card:**
+  `ae9-dump-<time>.txt`, `ae7-dump-<time>.txt` or `ae5-dump-<time>.txt`,
+  and `--report` likewise (`ae7-report-<time>/` and
+  `ae7-report-<time>.tar.gz` on an AE-7). Until now every card's went to
+  `~/ae9-dumps/ae9-...`. For one release `~/ae9-dumps` still finds the new
+  files: when nothing has that name it's made a link to `~/ae-dumps`; a
+  `~/ae9-dumps` folder you already have keeps your older dumps, is left as
+  it is, and the dump says where the new file went. `AE9_DUMP_DIR` and the
+  `ae9-full-dump` name work as before.
+- The kernel log now shows a failed codec subsystem read at load, and one
+  that answers the vendor ID again ("perhaps a stale answer"); both were
+  silent before.
+
+### Sound BlasterX AE-5 / AE-5 Plus
+- **The on-card LED controls are there by default.** `ae5_led` now
+  defaults to 1, so "AE-5 On-Card LEDs", "LED Switch" and "LED
+  Brightness" exist without setting the option. The driver still writes
+  nothing to the LEDs until one of the controls is written: they keep
+  their power-on colour (or the one Windows left) as before. `ae5_led=0`
+  takes the controls away and leaves the LEDs alone, as the old default
+  did. Card-tested on the developer's AE-5 Plus (colours, brightness, the
+  switch, a reload; and the controls there with no option set, a saved
+  colour put back at load).
+- **Mic Gain changed while the driver switches the input keeps its
+  value.** When "Multipurpose Input Select" changes (Microphone, Line-In,
+  Front Microphone), the driver switches the input and sends the Mic Gain
+  again at the end. A Mic Gain change in the middle of that switch (tens
+  of milliseconds) was sent, then overwritten with the old value: the
+  control showed the new gain while the card kept the old one (up to 20 dB
+  apart) until the next change. Now the last value set is the one the card
+  keeps. Card-tested on the developer's AE-5 Plus (three runs of 50 input
+  switches, each with a gain change inside it: the card always ended at
+  the control's value).
+- The kernel log line for an optical out started while Direct Mode at
+  44.1/88.2 kHz holds the S/PDIF transmitter names that cause; it named
+  native DSD first, which the AE-5 doesn't have. The wording only.
+
+### Sound Blaster AE-7 and AE-5
+- **A codec ID read that fails at load is read again before the card is
+  refused.** An AE-7 loaded in the same second it was unloaded once got
+  the codec's vendor ID back for its subsystem ID, then no answer, and
+  the driver refused the card ("codec 1 subsystem 0x00000000 ... stopping")
+  until the next reload. When codec 1's subsystem read fails or isn't the
+  card's, the driver now waits 100 ms, sets the codec command interface up
+  again as at the start of the load, and reads it once more; it refuses the
+  card only if that read fails or is wrong too, so another card is still
+  refused. Both reads are logged. Card-tested with 20 reloads each on the
+  developer's AE-7 and AE-5 Plus (all came back; the stale answer showed up
+  once on the AE-7, the card came up).
+- **Reading the driver's debug status while the card comes back from a
+  suspend no longer gets in the way of its start-up.** `ae-full-dump` (or
+  reading the debugfs `state` file) during a resume read the card's pins
+  and router slots while the start-up was still sending its own commands,
+  so a read could land in the middle of one of them and the start-up could
+  fail or come up wrong. Those lines now say "not read now" until the card
+  is up, as the rest of the file already did. Card-tested on the developer's AE-7 (3 suspends
+  with the status read in a loop: each start-up clean).
+
+### Sound Blaster AE-7
+- **`ae7=` takes only the values it knows.** With `ae7=6` or more the
+  driver took the card, set it up halfway and then refused it, touching
+  the card's controller on the way out. Anything but 1-5 now counts as 0
+  (the support off, with the usual line in the kernel log), as the AE-5's
+  `ae5=` has since 0.15.0.
+
 ## 0.15.2 (2026-12-30)
 
 The AE-7's optical out keeps playing alongside Direct Mode at 44.1 and

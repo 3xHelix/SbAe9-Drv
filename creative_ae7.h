@@ -213,7 +213,8 @@ struct ae7_rate {
 #define AE7_MODE_6CH		3	/* test: 6 channels, DSP mode only (kit 5's) */
 #define AE7_MODE_DIRECT		4	/* ae7=1: stereo or 6 channels in DSP mode, stereo in
 					 * Direct Mode at 44.1/48/88.2/96/192/384 kHz */
-#define AE7_OPT_MAX		5	/* ae7=2-5 (the test kits' values) run as ae7=1 */
+/* AE7_OPT_MAX (ae7=2-5, the test kits' values, run as ae7=1): creative_ae9_board.h,
+ * beside the option, for the probe guard too */
 
 /*
  * Native DSD64 (pcm_dsd, Direct Mode; creative_ae7_pcm.c, creative_ae7_dsd_start()):

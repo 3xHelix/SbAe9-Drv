@@ -10,7 +10,7 @@
 %global srcname SbAe9-Drv
 
 Name:           %{kmod_name}-kmod
-Version:        0.15.2
+Version:        0.15.3
 Release:        1%{?dist}
 Summary:        Kernel module for the Creative Sound Blaster AE-9
 License:        GPL-2.0-or-later
@@ -58,6 +58,13 @@ done
 %{?akmod_install}
 
 %changelog
+* Thu Dec 31 2026 3xHelix <86426476+3xHelix@users.noreply.github.com> - 0.15.3-1
+- Driver 0.15.3: effects and EQ settings come back after a restart (no
+  control greyed out, so alsactl restores them all); AE-5 on-card LED
+  controls by default (ae5_led=1); AE-5 Mic Gain kept through an input
+  switch; AE-7/AE-5 codec ID read again before a refusal; ae-reload waits
+  for the controls; ae-full-dump saves to ~/ae-dumps (see CHANGELOG)
+
 * Wed Dec 30 2026 3xHelix <86426476+3xHelix@users.noreply.github.com> - 0.15.2-1
 - Driver 0.15.2: AE-7 optical out keeps playing alongside Direct Mode at
   44.1/88.2 kHz; no click at the first sound after a load (WirePlumber

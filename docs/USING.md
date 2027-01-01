@@ -194,7 +194,11 @@ Two stages, as in Windows.
   (2.0 or 2.1, default 2.1 as Windows) tells the DSP your speaker setup.
 - With both, the "FX Surround / Dialog Plus / Smart Volume / Crystalizer /
   Bass" switches and volumes (0-100), "FX Smart Volume Mode" and "Scout Mode
-  Switch" act; otherwise they are greyed out and keep their values.
+  Switch" act; otherwise they don't act but keep their values, also through a
+  restart (alsactl saves them; they aren't greyed out, since alsactl skips
+  greyed-out controls). On the AE-9 "SBX Switch" set with Direct Mode on is
+  kept for DSP mode too; on the AE-7 / AE-5 it stays locked from a stream in
+  Direct Mode until the next one in DSP mode.
 - **The EQ** ("EQ Switch", "EQ Preset" with Windows' 20 presets, Flat to
   Stadium, "EQ Pre-gain" and ten bands, 31 Hz-16 kHz, -12..+12 dB) **acts with
   Direct Mode off, SBX on or off** (on the AE-7 too, since 0.14.0). Scout

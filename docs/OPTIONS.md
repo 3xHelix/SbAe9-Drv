@@ -122,7 +122,8 @@ head-unit poll, volume display and knob.
   `/etc/modprobe.d/ae7-override.conf`, next to the file that hands the card
   to this driver); setting the option alone doesn't hand the card over. The
   test kits' values 2 to 5 are treated as 1 in 0.13.0, with one line in the
-  kernel log. With 1 the driver still refuses an AE-7 when the DSP
+  kernel log; anything else (6 or more) is treated as 0 (since 0.15.3;
+  before, the driver took the card and then refused it). With 1 the driver still refuses an AE-7 when the DSP
   firmware isn't installed (0.15.2; one line in the kernel log). The AE-9
   ignores it. Since 0.13.0.
 - `ae7_dsd` (0, writable at runtime, applied at the next stream open;
@@ -147,15 +148,17 @@ head-unit poll, volume display and knob.
   firmware isn't installed (0.15.2; one line in the kernel log). The AE-9
   and the AE-7 ignore it. Tested on two AE-5 Plus cards (what was and
   wasn't: [AE5.md](AE5.md)).
-- `ae5_led` (0): the AE-5's five on-card LEDs (behind the logo) as three
+- `ae5_led` (1; 0 until 0.15.2): the AE-5's five on-card LEDs (behind the logo) as three
   controls on the card interface: `AE-5 On-Card LEDs` (15 bytes: red,
   green, blue for each of the five LEDs, LED 0 first; LED 0 is the one
   farthest from the bracket, LED 4 the one nearest it; the kernel's ca0132
   driver uses the same name and layout), `LED Switch` (off = black, as
   Windows' Lighting off) and `LED Brightness` (0-100 %, scales the colours,
-  as Windows does). 0 = no controls, the LEDs are never written; 1 = the
-  controls, but the LEDs keep whatever they show (red after a power-on, or
-  the colour Windows left) until one of the controls changes. `alsactl`
+  as Windows does). 1 (the default since 0.15.3) = the controls, but the
+  driver writes nothing to the LEDs until one of the controls changes: they
+  keep whatever they show (red after a power-on, or the colour Windows
+  left), so the default alone changes nothing you can see; 0 = no
+  controls, the LEDs are never written. `alsactl`
   saves them with the rest, so a colour set once comes back at every boot
   (alsa-restore), and the driver sends it again after a resume. Nothing is
   sent at shutdown: a warm reboot keeps the colour. Static colours only (the
