@@ -6,7 +6,7 @@
 %global srcname SbAe9-Drv
 
 Name:           creative-ae9
-Version:        0.15.3
+Version:        0.15.4
 Release:        1%{?dist}
 Summary:        Creative Sound Blaster AE-9 driver: boot setup, firmware helper, tools
 License:        GPL-2.0-or-later
@@ -162,6 +162,12 @@ udevadm control --reload >/dev/null 2>&1 || :
 %{_datadir}/%{name}/
 
 %changelog
+* Fri Jan 01 2027 3xHelix <86426476+3xHelix@users.noreply.github.com> - 0.15.4-1
+- Driver 0.15.4 (tools and docs; the driver itself as 0.15.3): ae-ae5-enable
+  and ae-ae7-enable bring the initramfs up to date when they turn a card's
+  support on or off (a stale initramfs left an AE-5 with no driver after
+  --disable); new --initramfs and --no-initramfs (see CHANGELOG)
+
 * Thu Dec 31 2026 3xHelix <86426476+3xHelix@users.noreply.github.com> - 0.15.3-1
 - Driver 0.15.3: effects and EQ settings come back after a restart (no
   control greyed out, so alsactl restores them all); AE-5 on-card LED

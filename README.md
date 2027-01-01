@@ -6,15 +6,18 @@ AE-7** and the **Sound BlasterX AE-5 / AE-5 Plus**. The kernel's own driver
 doesn't run the AE-9 at all; this one does, by sending the card what
 Creative's Windows driver sends it, step by step.
 
-**Latest: v0.15.3** (2026-12-31) · [Changelog](CHANGELOG.md) ·
+**Latest: v0.15.4** (2027-01-01) · [Changelog](CHANGELOG.md) ·
 [Releases](https://github.com/3xHelix/SbAe9-Drv/releases) · works with
 [SbAe9-SBC](https://github.com/3xHelix/SbAe9-SBC) v0.33.0 and
 [SbAe9-AudioMon](https://github.com/3xHelix/SbAe9-AudioMon) v0.5.9
 
-New in v0.15.3: effects and EQ settings come back after a restart on every
-card (they were lost when saved in Direct Mode or with SBX off); the
-AE-5's on-card LED controls are there by default; and small fixes for the
-AE-5's Mic Gain, the AE-7/AE-5 start-up, `ae-reload` and `ae-full-dump`.
+New in v0.15.4: `ae-ae5-enable` and `ae-ae7-enable` bring the initramfs up
+to date when they turn a card's support on or off (turning the AE-5 off
+could leave it with no driver at all on Fedora, openSUSE or RHEL). The
+driver itself is 0.15.3's. New in v0.15.3: effects and EQ settings come
+back after a restart on every card; the AE-5's on-card LED controls are
+there by default; small fixes for the AE-5's Mic Gain, the AE-7/AE-5
+start-up, `ae-reload` and `ae-full-dump`.
 
 ## Supported cards
 
@@ -210,7 +213,7 @@ features in detail: **[docs/USING.md](docs/USING.md)**.
 - **[SbAe9-AudioMon](https://github.com/3xHelix/SbAe9-AudioMon)**: level
   meters for every AE-9 input and output, with a debug log.
 
-Driver v0.15.3 pairs with SbAe9-SBC v0.33.0 and SbAe9-AudioMon v0.5.9. Older
+Driver v0.15.4 pairs with SbAe9-SBC v0.33.0 and SbAe9-AudioMon v0.5.9. Older
 app versions still work, with fewer controls; the AE-5 needs SbAe9-SBC
 v0.31.0 or later. Earlier pairings are in the [changelog](CHANGELOG.md).
 

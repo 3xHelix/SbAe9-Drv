@@ -421,6 +421,16 @@ For more detail in the kernel log:
 
 ## Fixed in earlier versions
 
+- 0.15.4: after `sudo ae-ae5-enable --disable` the AE-5 could have no
+  driver at all (no sound card) on Fedora, openSUSE or RHEL: the initramfs
+  still had the opt-in rule (dracut copies `/etc/udev/rules.d` and
+  `/etc/modprobe.d` into it), which handed the card to this driver, and
+  the driver, with the support off, left it alone. The same could happen
+  with `ae-ae7-enable`'s "off". From 0.15.4 both scripts rebuild the
+  initramfs images whose copies differ from `/etc`. If you turned a card
+  off with 0.15.3 or older and it has no driver: `sudo ae-ae5-enable
+  --initramfs` (or `sudo ae-ae7-enable --initramfs`, or `sudo dracut -f`),
+  then reboot.
 - 0.15.3: effects and EQ settings (SBX, Speaker Config, the effects, the
   EQ) came back at their defaults after a restart or `ae-reload` when they
   were saved in Direct Mode (the AE-9's default; on the AE-7 / AE-5 after

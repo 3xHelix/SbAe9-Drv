@@ -16,9 +16,16 @@
 %else
 %global wp04 0
 %endif
+# openSUSE's rpm-config-SUSE (modulesload.attr) turns every module named in
+# a modules-load.d file into "Requires: (kmod(<module>.ko) if kernel)". Here
+# DKMS builds the module after the install and no package provides it, so
+# zypper refused the package on any system with a kernel (0.15.3 and
+# earlier: the GitHub .rpm and COPR's Tumbleweed / Leap 16 builds). No
+# requirements from that file.
+%global __requires_exclude_from ^(/usr)?/lib/modules-load\.d/.*$
 
 Name:           creative-ae9-dkms
-Version:        0.15.3
+Version:        0.15.4
 Release:        1
 Summary:        Creative Sound Blaster AE-9 driver (DKMS)
 License:        GPL-2.0-or-later
@@ -188,6 +195,14 @@ udevadm control --reload >/dev/null 2>&1 || :
 /usr/share/creative-ae9/
 
 %changelog
+* Fri Jan 01 2027 3xHelix <86426476+3xHelix@users.noreply.github.com> - 0.15.4-1
+- Driver 0.15.4 (tools and docs; the driver itself as 0.15.3): ae-ae5-enable
+  and ae-ae7-enable bring the initramfs up to date when they turn a card's
+  support on or off (a stale initramfs left an AE-5 with no driver after
+  --disable); new --initramfs and --no-initramfs; openSUSE: no
+  kmod() requirement from modules-load.d, so zypper installs it again
+  (see CHANGELOG)
+
 * Thu Dec 31 2026 3xHelix <86426476+3xHelix@users.noreply.github.com> - 0.15.3-1
 - Driver 0.15.3: effects and EQ settings come back after a restart (no
   control greyed out, so alsactl restores them all); AE-5 on-card LED

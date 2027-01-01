@@ -19,7 +19,7 @@ AE-7's code with the AE-5's values. Start with the volume low.
 | The mic (Mic In / Line In jack as a microphone), Voice Clarity, Noise Reduction | tested |
 | Mic Monitor | tested |
 | Headphone profiles | tested (by ear, 2026-12-26) |
-| Line Out Virtualization (the Front jack plays, the headphone jack is muted) | tested |
+| Line Out Virtualization (the Front jack plays, the headphone jack is muted) | tested (by ear; again 2027-01-01) |
 | Multipurpose Input Select: Microphone, Line-In (stereo, without the mic bias), Front Microphone (0.15.1) | tested |
 | The front-panel header: front headphones and mic, the cable and plug reports (0.15.1) | tested |
 | PipeWire profile set | tested |
@@ -68,10 +68,12 @@ gives it back when you turn it off.
   selected and Direct Mode off, the headphone mix (SBX's virtualizer, the
   headphone profile) plays on the Front jack and the headphone jack is
   muted, for headphones on an external amp. The level is the headphones'
-  volume: turn it down before switching it on. Both heard on the card:
-  the Front jack plays the virtualized mix and the headphone jack is
-  silent. Headphones on the case's front panel keep playing; Windows does
-  the same (seen in a capture). Switching it off can give one click.
+  volume: turn it down before switching it on. Both heard on the card
+  (checked by ear again on 2027-01-01): with it on, the Front jack plays
+  the virtualized mix and the card's headphone jack is silent; off, the
+  headphones play again. Headphones on the case's front panel keep
+  playing; Windows does the same (seen in a capture). Switching it off can
+  give one click.
 - **Mic Monitor Playback Switch**: the card's DSP plays the Mic In jack on
   the output with no delay (the AE-9's monitor, the same DSP and message;
   Sound Blaster Command offers only Windows' "Listen to this device" on
@@ -194,6 +196,21 @@ removal, and `--status` shows it. The driver takes a card only by its AE-5 subsy
 IDs and then checks the card's own IDs again (its board ID and its codec's
 subsystem ID) before it runs it: the Recon3D, Z and ZxR, which share the
 AE-5's PCI device ID, are never taken for an AE-5.
+
+The initramfs (0.15.4): dracut (Fedora, openSUSE, RHEL) copies
+`/etc/udev/rules.d` and `/etc/modprobe.d` into it, and an initramfs built
+before "off" kept the opt-in rule: at the next boot it handed the AE-5 to
+this driver, which (off by then) left it alone, so the card had no driver
+at all. "On" and "off" now look into each installed kernel's initramfs and
+rebuild, with your distribution's tool (`dracut`, `update-initramfs`,
+`mkinitcpio`), the ones whose copies differ from `/etc` (it can take a
+minute each; nothing is rebuilt when they agree). `--no-initramfs` leaves
+them alone; `sudo ae-ae5-enable --initramfs` does only this step, for
+example after an "off" with 0.15.3 or older (or run `sudo dracut -f` and
+reboot). If a rebuild fails, the change in `/etc` is made all the same,
+the command to run is printed and the exit status is 1: run it (or the
+same `ae-ae5-enable` command again) before rebooting. `--status` (with
+sudo, which can read the images) says whether they are up to date.
 
 ## Checking that it works
 

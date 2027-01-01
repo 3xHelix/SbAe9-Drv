@@ -21,9 +21,15 @@
 #   sudo ae-ae5-enable --on-remove  for the packages (removal): with the
 #                                    support on, turns it off as --disable
 #                                    does, recorded as done by the removal
+#   sudo ae-ae5-enable --initramfs  rebuild the initramfs images that
+#                                    have an out-of-date copy of the
+#                                    hand-over files (on and off do it
+#                                    themselves)
 #   --force                          with on: also with no AE-5 in the PC
 #                                    (for a card you are about to fit), or
 #                                    without the DSP firmware
+#   --no-initramfs                   with on, off, --migrate, --on-remove:
+#                                    leave the initramfs as it is
 #   -h, --help                       this text
 #
 # "On" copies two files from /usr/share/creative-ae9/ae5/ (a source install:
@@ -36,6 +42,16 @@
 # and reloads udev's rules. "Off" removes them. Either takes effect at the
 # next boot. An AE-9 or AE-7 needs neither, and nothing here changes how
 # they run. Running it again is harmless (each step checks first).
+#
+# The initramfs (0.15.4): dracut (Fedora, openSUSE, RHEL) copies both
+# folders into it, initramfs-tools and mkinitcpio copy /etc/modprobe.d, and
+# an image built before keeps the old files (after "off", an opt-in rule
+# left in it kept the AE-5 from any driver). So on and off then check each
+# installed kernel's initramfs and rebuild, with the distribution's tool
+# (dracut, update-initramfs, mkinitcpio), only the images whose copies
+# differ from /etc. If a rebuild fails, the change in /etc stays made, the
+# command to run is printed and the exit status is 1; running the same
+# command again retries only what is left.
 #
 # "On" needs the DSP firmware (ae-get-firmware): the driver doesn't start an
 # AE-5 without it (0.15.2), and without it the opt-in files leave the AE-5
@@ -76,18 +92,23 @@ REC=/etc/creative-ae9/ae5
 # the header above, from its 4th line to the first line that isn't a comment
 usage() { awk 'NR < 4 { next } /^#/ { sub(/^# ?/, ""); print; next } { exit }' "$0"; }
 
-ACTION=enable FORCE=0
+ACTION=enable FORCE=0 NO_IRD=0
 for a in "$@"; do
 	case $a in
 	--disable) ACTION=disable ;;
 	--status) ACTION=status ;;
 	--migrate) ACTION=migrate ;;
 	--on-remove) ACTION=onremove ;;
+	--initramfs) ACTION=initramfs ;;
 	--force) FORCE=1 ;;
+	--no-initramfs) NO_IRD=1 ;;
 	-h|--help) usage; exit 0 ;;
 	*) echo "$ME: unknown option: $a (see --help)" >&2; exit 2 ;;
 	esac
 done
+if [ "$NO_IRD" = 1 ] && [ "$ACTION" = initramfs ]; then
+	echo "$ME: --initramfs and --no-initramfs contradict each other (see --help)" >&2; exit 2
+fi
 
 need_root() {
 	[ -n "$ROOT" ] && return 0
@@ -215,7 +236,8 @@ rec_words() {
 }
 
 # ---- shared with ae-ae5-enable / ae-ae7-enable: keep this block the same in both
-# (tools/handover checks it). Needs ROOT, ME, CARD (ae5 or ae7) and PUT_TMP.
+# (tools/handover checks it). Needs ROOT, ME, CARD (ae5 or ae7), PUT_TMP and
+# NO_IRD (--no-initramfs).
 
 # where a card's packaged opt-in files are: src_dir [ae5|ae7] (default: this
 # script's card)
@@ -432,6 +454,237 @@ first_hook_words() {
 }
 fw_list() { awk '{ printf "%s%s", s, $1; s = ", " } END { print "" }' <<< "$1"; }	# the old paths of a plan
 FW_HOW="sudo ae-get-firmware <Creative's AE-9 installer, AECMDMasterInstaller_3.4.92.00.exe>"
+# The initramfs (0.15.4). dracut (Fedora, RHEL, openSUSE: host-only images)
+# copies every file in /etc/udev/rules.d and /etc/modprobe.d into the
+# initramfs; initramfs-tools (Debian, Ubuntu) and mkinitcpio (Arch, its
+# modconf hook) copy /etc/modprobe.d. An image built before an "on" or
+# "off" keeps the files as they were: after "off" the AE-5's opt-in rule in
+# the initramfs still marked the card for this driver, which refused it
+# (ae5=0 by then), so the card had no driver at all until the image was
+# rebuilt (card test 2027-01-01). So on, off and --initramfs (and --migrate,
+# --on-remove, --remove-kit-files when they changed one of these files)
+# compare each installed kernel's initramfs with /etc for the files below,
+# and rebuild, with the distribution's own tool, only the images that
+# differ. --no-initramfs leaves the images alone and prints the command.
+IRD_FILES="$OPT_ALL /etc/udev/rules.d/00-ae7-park.rules /etc/modprobe.d/ae7-park.conf /etc/udev/rules.d/00-ae7-kit-override.rules /etc/modprobe.d/ae7-kit.conf"
+ird_snap() {	# each file's sha256, or -, one "<file> <sum>" line per file
+	local f h
+	for f in $IRD_FILES; do
+		h=-
+		if [ -f "$ROOT$f" ]; then h=$(sha256sum < "$ROOT$f" | cut -d' ' -f1); fi
+		echo "$f $h"
+	done
+}
+IRD_START=$(ird_snap)	# as the run began
+ird_changed() {	# the files this run put, changed or removed, one per line
+	paste -d' ' <(printf '%s\n' "$IRD_START") <(ird_snap) | awk '$2 != $4 { print $1 }'
+}
+# a tool's path, from the usual places (on a test root: only the root's own,
+# never the PC's); false if there is none
+ird_which() {
+	local d
+	for d in /usr/sbin /usr/bin /sbin /bin; do
+		if [ -x "$ROOT$d/$1" ]; then echo "$ROOT$d/$1"; return 0; fi
+	done
+	[ -z "$ROOT" ] || return 1
+	PATH=$PATH:/usr/sbin:/sbin command -v "$1" 2>/dev/null
+}
+ird_tool() {	# the tool that builds the images here (restore-stock-audio.sh's order), or nothing
+	local t
+	for t in update-initramfs mkinitcpio dracut; do
+		if ird_which "$t" >/dev/null; then echo "$t"; return 0; fi
+	done
+	return 0
+}
+# the images to check, "<kernel> <image>" per line: mkinitcpio's by preset
+# ("-" for the kernel), else one per installed kernel ("-" for the image
+# when none is found: a unified kernel image, or none built)
+ird_images() {
+	local m k f i
+	if [ "$1" = mkinitcpio ]; then
+		for f in "$ROOT"/boot/initramfs-*.img; do
+			if [ -f "$f" ]; then echo "- ${f#"$ROOT"}"; fi
+		done
+		return 0
+	fi
+	for m in "$ROOT"/lib/modules/*/; do
+		k=${m%/}; k=${k##*/}
+		[ -e "$ROOT/boot/vmlinuz-$k" ] || [ -e "$m/vmlinuz" ] || continue
+		i=-
+		for f in "$ROOT/boot/initramfs-$k.img" "$ROOT/boot/initrd.img-$k" "$ROOT/boot/initrd-$k" \
+			"$ROOT"/boot/*/"$k"/initrd "$ROOT"/efi/*/"$k"/initrd "$ROOT"/boot/efi/*/"$k"/initrd; do
+			if [ -f "$f" ]; then i=${f#"$ROOT"}; break; fi
+		done
+		echo "$k $i"
+	done
+	return 0
+}
+# the paths in an image, one per line, without a leading / or ./ (the last
+# word of each listing line); status 1: it can't be read, 2: no tool here
+# to look inside (lsinitrd, lsinitramfs, lsinitcpio)
+ird_list() {
+	local t p out
+	for t in lsinitrd lsinitramfs lsinitcpio; do
+		p=$(ird_which "$t") || continue
+		out=$("$p" "$ROOT$1" 2>/dev/null) || return 1
+		awk '{ print $NF }' <<< "$out" | sed 's#^\./##; s#^/##'
+		return 0
+	done
+	return 2
+}
+# what in an image differs from /etc, one "<file>: <how>" line per file;
+# nothing when it agrees; status as ird_list's. A file's content is
+# compared where lsinitrd can print it (dracut); elsewhere a file both have
+# counts as old only when this run changed it, and the image wasn't
+# rebuilt since (ird_stale <image> rebuilt).
+ird_stale() {
+	local img=$1 list ch="" f p lsi="" rc=0
+	list=$(ird_list "$img") || rc=$?
+	[ "$rc" = 0 ] || return "$rc"
+	[ "${2:-}" = rebuilt ] || ch=$(ird_changed)
+	lsi=$(ird_which lsinitrd) || lsi=""
+	for f in $IRD_FILES; do
+		p=${f#/}
+		if grep -qxF "$p" <<< "$list"; then
+			if [ ! -e "$ROOT$f" ]; then echo "$f: still in it (gone from /etc)"
+			elif [ -n "$lsi" ]; then
+				if [ "$("$lsi" -f "$p" "$ROOT$img" 2>/dev/null | sha256sum)" != "$(sha256sum < "$ROOT$f")" ]; then
+					echo "$f: an older copy in it"
+				fi
+			elif grep -qxF "$f" <<< "$ch"; then echo "$f: an older copy in it (changed in /etc just now)"
+			fi
+		elif [ -e "$ROOT$f" ] && awk -v d="${p%/*}/" 'index($0, d) == 1 && length($0) > length(d) && substr($0, length($0)) != "/" { f = 1 } END { exit !f }' <<< "$list"; then
+			# the image has other files from that folder (not just the
+			# folder): the tool copies it
+			echo "$f: not in it yet"
+		fi
+	done
+	return 0
+}
+ird_cmd() {	# the command that rebuilds one image: ird_cmd <tool> <kernel> <image>
+	case $1 in
+	update-initramfs) echo "update-initramfs -u -k $2" ;;
+	mkinitcpio) echo "mkinitcpio -P" ;;
+	dracut) echo "dracut --force $3 $2" ;;
+	esac
+}
+ird_run() {	# run it (on a test root: the root's own tool, on the root's image)
+	local p
+	p=$(ird_which "$1") || return 127
+	case $1 in
+	update-initramfs) "$p" -u -k "$2" ;;
+	mkinitcpio) "$p" -P ;;
+	dracut) "$p" --force "$ROOT$3" "$2" ;;
+	esac
+}
+# ird_sync always|changed: check the images, rebuild the ones that differ;
+# "changed" looks only when this run changed one of the files. False if a
+# rebuild failed (the command to run is printed).
+ird_sync() {
+	local ch tool imgs k i r rc stale="" none="" n=0 cmd out bad=0 left done_=""
+	ch=$(ird_changed)
+	[ "$1" = always ] || [ -n "$ch" ] || return 0
+	if [ "$NO_IRD" = 1 ]; then
+		[ -z "$ch" ] || echo "initramfs: not checked (--no-initramfs). If it carries /etc/udev/rules.d or /etc/modprobe.d (dracut's does: Fedora, openSUSE, RHEL), update it before rebooting: sudo $ME --initramfs"
+		return 0
+	fi
+	if [ -e "$ROOT/run/ostree-booted" ]; then
+		[ -z "$ch" ] || echo "initramfs: not checked (Fedora Atomic: the image's initramfs doesn't carry /etc unless rpm-ostree initramfs-etc tracks these files)"
+		return 0
+	fi
+	tool=$(ird_tool)
+	if [ -z "$tool" ]; then
+		if [ -z "$ch" ]; then :
+		elif [ -n "$ROOT" ]; then echo "(test root: no initramfs tool, not checked)"
+		else echo "initramfs: no update-initramfs, mkinitcpio or dracut here: not checked. If your initramfs carries /etc/udev/rules.d or /etc/modprobe.d, rebuild it before rebooting."
+		fi
+		return 0
+	fi
+	imgs=$(ird_images "$tool")
+	while read -r k i; do
+		[ -n "$k" ] || continue
+		if [ "$i" = - ]; then none="$none $k"; continue; fi
+		n=$((n + 1))
+		rc=0
+		r=$(ird_stale "$i") || rc=$?
+		case $rc in
+		1) echo "initramfs: can't read $i: not checked" >&2; continue ;;
+		2)	# nothing here to look inside: rebuilt when this run changed a file
+			[ -n "$ch" ] || continue
+			r="(no lsinitrd, lsinitramfs or lsinitcpio to look inside; changed just now: $(tr '\n' ' ' <<< "$ch" | sed 's/ $//'))" ;;
+		esac
+		[ -n "$r" ] || continue
+		echo "initramfs $i: out of date:"
+		printf '%s\n' "$r" | sed 's/^/  /'
+		stale="$stale$k $i"$'\n'
+	done <<< "$imgs"
+	[ -z "$none" ] || echo "initramfs: none found in /boot for kernel(s)$none (named otherwise, or a unified kernel image): not checked"
+	if [ -z "$stale" ]; then
+		[ "$n" = 0 ] || echo "initramfs: up to date ($n image(s), $tool): it has the hand-over files as /etc has them"
+		return 0
+	fi
+	# mkinitcpio: one run builds every preset's images, so all are checked after
+	if [ "$tool" = mkinitcpio ]; then
+		k=- i=-
+		cmd=$(ird_cmd "$tool" "$k" "$i")
+		echo "initramfs: rebuilding (sudo $cmd; this can take a minute)..."
+		rc=0
+		out=$(ird_run "$tool" "$k" "$i" 2>&1) || rc=$?
+		if [ "$rc" = 0 ]; then done_=$(awk '$2 != "-"' <<< "$imgs")
+		else bad=1; fi
+	else
+		while read -r k i; do
+			[ -n "$k" ] || continue
+			cmd=$(ird_cmd "$tool" "$k" "$i")
+			echo "initramfs: rebuilding (sudo $cmd; this can take a minute)..."
+			rc=0
+			out=$(ird_run "$tool" "$k" "$i" 2>&1) || rc=$?
+			if [ "$rc" = 0 ]; then done_="$done_$k $i"$'\n'; continue; fi
+			bad=1
+			printf '%s\n' "$out" | tail -n 15 | sed 's/^/  /' >&2
+			echo "$ME: couldn't rebuild $i ($cmd: exit $rc). The change in /etc is made, but the image still has the files as they were: before rebooting, run: sudo $cmd (or sudo $ME --initramfs)" >&2
+		done <<< "$stale"
+	fi
+	if [ "$tool" = mkinitcpio ] && [ "$bad" = 1 ]; then
+		printf '%s\n' "$out" | tail -n 15 | sed 's/^/  /' >&2
+		echo "$ME: couldn't rebuild the initramfs ($cmd: exit $rc). The change in /etc is made, but the images still have the files as they were: before rebooting, run: sudo $cmd (or sudo $ME --initramfs)" >&2
+	fi
+	# each rebuilt image checked again, once (a tool that leaves a file out
+	# is named, not run again)
+	while read -r k i; do
+		[ -n "$k" ] || continue
+		rc=0
+		left=$(ird_stale "$i" rebuilt) || rc=$?
+		[ "$rc" = 0 ] || continue
+		if [ -n "$left" ]; then
+			echo "warning: $i still differs from /etc after the rebuild (the initramfs tool's own settings?):" >&2
+			printf '%s\n' "$left" | sed 's/^/  /' >&2
+		else
+			echo "initramfs: rebuilt $i: it has the hand-over files as /etc has them"
+		fi
+	done <<< "$done_"
+	return "$bad"
+}
+# --status: one line on the images (read only; root only can read them)
+ird_status() {
+	local tool k i r rc n=0 bad="" unread=0
+	if [ -e "$ROOT/run/ostree-booted" ]; then echo "initramfs: Fedora Atomic (built without /etc unless rpm-ostree initramfs-etc tracks files): not checked"; return 0; fi
+	tool=$(ird_tool)
+	if [ -z "$tool" ]; then echo "initramfs: no update-initramfs, mkinitcpio or dracut here: not checked"; return 0; fi
+	while read -r k i; do
+		[ -n "$k" ] && [ "$i" != - ] || continue
+		n=$((n + 1))
+		if [ ! -r "$ROOT$i" ]; then unread=1; continue; fi
+		rc=0
+		r=$(ird_stale "$i") || rc=$?
+		[ "$rc" = 0 ] || { unread=1; continue; }
+		[ -z "$r" ] || bad="$bad $i ($(printf '%s\n' "$r" | sed 's/: .*//' | tr '\n' ' ' | sed 's/ $//'))"
+	done <<< "$(ird_images "$tool")"
+	if [ -n "$bad" ]; then echo "initramfs: OUT OF DATE:$bad: sudo $ME --initramfs rebuilds it"
+	elif [ "$n" = 0 ]; then echo "initramfs: none found ($tool)"
+	elif [ "$unread" = 1 ]; then echo "initramfs: $n image(s) ($tool), not checked (root only: sudo $ME --status)"
+	else echo "initramfs: up to date ($n image(s), $tool)"; fi
+}
 # ---- end of the shared block
 # is the driver loaded at boot? (packages: /usr/lib/modules-load.d; source
 # installs: /etc/modules-load.d) Nothing else loads it for an AE-5.
@@ -486,6 +739,7 @@ status() {
 		echo "  firmware: NOT INSTALLED: the driver doesn't start an AE-5 without it: $FW_HOW"
 		echo "    until then the opt-in leaves the AE-5 to the in-tree driver"
 	fi
+	echo "  $(ird_status)"
 	f=$(first_hook_words)
 	[ -z "$f" ] || echo "  warning: $f"
 	user_rules_warn "  "
@@ -647,4 +901,13 @@ onremove)
 		rec_clear
 	fi
 	;;
+initramfs)
+	need_root "$@"
+	;;
+esac
+# the initramfs (0.15.4): on, off and --initramfs always check it; the
+# packages' --migrate and --on-remove only when they changed a file
+case $ACTION in
+enable|disable|initramfs) ird_sync always || exit 1 ;;
+migrate|onremove) ird_sync changed || exit 1 ;;
 esac

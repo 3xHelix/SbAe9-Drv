@@ -7,6 +7,56 @@ three cards: two with an ASMedia bridge, one with a Tsi381).
 Since 0.15.0 also the Sound BlasterX AE-5 and AE-5 Plus, experimental and
 opt-in (tested on two AE-5 Plus cards).
 
+## 0.15.4 (2027-01-01)
+
+A small tools and docs release: the AE-5's and AE-7's on/off commands now
+bring the initramfs up to date, so turning the AE-5 off no longer leaves it
+with no driver at all on Fedora, openSUSE or RHEL, and the DKMS package
+installs on openSUSE again. The driver itself is
+0.15.3's (only its version number changed). Tested with the real
+`dracut`, `update-initramfs` and `mkinitcpio` (Fedora, Debian, Ubuntu,
+Arch, in containers); the round trip on a card follows.
+
+Works with **SbAe9-SBC v0.33.0** and **SbAe9-AudioMon v0.5.9**.
+
+### AE-5 and AE-7 (experimental)
+- **`ae-ae5-enable` and `ae-ae7-enable` update the initramfs.** The
+  initramfs is a copy of part of your system that starts before it, and
+  dracut (Fedora, openSUSE, RHEL) puts `/etc/udev/rules.d` and
+  `/etc/modprobe.d` into it. `sudo ae-ae5-enable --disable` removed the
+  AE-5's opt-in files from `/etc`, but the initramfs still had them: at
+  the next boot it handed the card to this driver, which (with the support
+  off) left it alone, so there was no sound card at all until the
+  initramfs was rebuilt (`sudo dracut -f`). Found on the developer's AE-5
+  Plus. Now "on" and "off" (and the AE-7's park, `--stock` and
+  `--remove-kit-files`) look into every installed kernel's initramfs and
+  rebuild, with your distribution's tool (`dracut`, `update-initramfs`,
+  `mkinitcpio`), only the ones whose copies differ from `/etc`; each
+  rebuild can take a minute. Removing the package with the support on does
+  the same. If a rebuild fails, the command to run is printed and the
+  command exits with 1 (the change in `/etc` is made; run it again, or the
+  printed command, before rebooting). New: `--initramfs` does only this
+  step, `--no-initramfs` skips it, and `--status` (with sudo) says whether
+  the initramfs is up to date. **If you turned an AE-5 or AE-7 off with
+  0.15.3 or older and it has no driver now:** `sudo ae-ae5-enable
+  --initramfs` (or `sudo ae-ae7-enable --initramfs`, or `sudo dracut -f`),
+  then reboot.
+- `scripts/restore-stock-audio.sh` (source installs) also checks the other
+  installed kernels' initramfs images, not only the running kernel's.
+
+### Packaging
+- **openSUSE: the DKMS package installs again.** openSUSE's package build
+  added a requirement for a kernel package providing the module
+  (`kmod(snd_hda_codec_creative_ae9.ko) if kernel`), which nothing
+  provides (DKMS builds the module after the install), so `zypper`
+  refused the 0.15.3 `.rpm` (and COPR's Tumbleweed and Leap 16 builds) on
+  any system with a kernel and offered to remove the kernel instead. The
+  requirement is gone; nothing else in the package changed.
+
+### Docs
+- The AE-5's Line Out Virtualization (the Front jack plays, the card's
+  headphone jack is silent) checked by ear once more.
+
 ## 0.15.3 (2026-12-31)
 
 Effects and EQ settings now come back after a restart on every card (they

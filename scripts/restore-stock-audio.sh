@@ -22,7 +22,9 @@
 # plus older file names from earlier versions of this project, and the
 # "*.off-vfio" copies scripts/toggle-ae9-mode.sh sets aside. Then clears an
 # AE-7's driver_override (not a parked one's) and an AE-5's, runs depmod, rebuilds the
-# initramfs and checks nothing of ours is left.
+# initramfs (the running kernel's; 0.15.4: also any other installed kernel's
+# that still has the AE-7's or AE-5's hand-over files) and checks nothing of
+# ours is left.
 #
 # Note: the stock snd_hda_intel + snd_hda_codec_ca0132 don't support the
 # AE-9; after this the card is simply back to having no working driver.
@@ -127,6 +129,11 @@ echo "[1/4] Removing files..."
 # opt-in files then still keep the AE-7 from snd_hda_intel).
 AE7_ARGS=(--disable)
 [ "$STOCK" = 0 ] || AE7_ARGS+=(--stock)
+# the initramfs is rebuilt below ([3/4]), once, with everything removed;
+# the two scripts leave it alone here (0.15.4)
+IRD_ARGS=()
+grep -q -- '--no-initramfs' "$AE7_ENABLE" && IRD_ARGS=(--no-initramfs)
+AE7_ARGS+=("${IRD_ARGS[@]}")
 AE7_OUT=$(bash "$AE7_ENABLE" "${AE7_ARGS[@]}" 2>&1); AE7_RC=$?
 printf '%s\n' "$AE7_OUT" | sed 's/^/  /'
 if [ "$AE7_RC" != 0 ]; then
@@ -138,7 +145,7 @@ fi
 AE5_ENABLE=$(cd "$(dirname "$0")" && pwd)/ae-ae5-enable
 if [ -f "$AE5_ENABLE" ] && { [ -e /etc/udev/rules.d/00-ae5-override.rules ] || [ -e /etc/modprobe.d/ae5-override.conf ]; }; then
     unset AE5_ENABLE_ROOT
-    bash "$AE5_ENABLE" --disable 2>&1 | sed 's/^/  /'
+    bash "$AE5_ENABLE" --disable "${IRD_ARGS[@]}" 2>&1 | sed 's/^/  /'
 fi
 PARKED=0
 if [ -e /etc/udev/rules.d/00-ae7-park.rules ] || [ -e /etc/modprobe.d/ae7-park.conf ]; then PARKED=1; fi
@@ -194,6 +201,13 @@ elif command -v dracut >/dev/null 2>&1; then
     fi
 else
     INITRD="no update-initramfs, mkinitcpio or dracut found"
+fi
+# the other installed kernels' images: rebuilt where they still have the
+# AE-7's or AE-5's hand-over files (0.15.4; the running kernel's was just
+# rebuilt, so it is only checked)
+if [ "$INITRD" = ok ] && [ "${#IRD_ARGS[@]}" -gt 0 ]; then
+    bash "$AE7_ENABLE" --initramfs 2>&1 | sed 's/^/  /'
+    [ "${PIPESTATUS[0]}" = 0 ] || INITRD="ae-ae7-enable --initramfs failed (above)"
 fi
 
 echo "[4/4] Checking..."

@@ -250,7 +250,11 @@ no saved volume for them. Turn up slowly from there.
    changed is left alone): of all these files, modprobe runs one
    `install snd_hda_intel` line for every card, and the AE-5's sorts
    first. It also writes down the choice in
-   `/etc/creative-ae9/ae7` (see [Going back](#going-back)).
+   `/etc/creative-ae9/ae7` (see [Going back](#going-back)). Since 0.15.4,
+   "on" and "off" also bring each installed kernel's initramfs up to date
+   where it has copies of these files that differ from `/etc` (dracut,
+   on Fedora, openSUSE and RHEL, copies `/etc/udev/rules.d` and
+   `/etc/modprobe.d` into it): see [Going back](#going-back).
 4. **Reboot.** A full power-off (PSU off or unplugged for 15-30 s) is the
    safest first start, as for the AE-9.
 
@@ -367,6 +371,20 @@ the hand-over fallback must read `works`.
   driver and restores stock `snd_hda_intel`, and also removes the AE-7's
   opt-in files and any test kit leftovers; an ASMedia AE-7 is parked
   (`restore-stock-audio.sh --stock` hands it to the kernel's driver).
+- **The initramfs** (0.15.4): an initramfs built before an "on" or "off"
+  keeps the files as they were (dracut copies `/etc/udev/rules.d` and
+  `/etc/modprobe.d` into it; `update-initramfs` and `mkinitcpio` copy
+  `/etc/modprobe.d`). After "off" on an AE-5, the opt-in rule left in it
+  kept the card from any driver. So `sudo ae-ae7-enable`, `--disable`
+  (also with `--stock`), the package removal and `--remove-kit-files` look
+  into each installed kernel's initramfs and rebuild, with your
+  distribution's tool, the ones whose copies of the opt-in, park and test
+  kit files differ from `/etc` (a minute or so each; nothing when they
+  agree). `--no-initramfs` leaves them alone; `sudo ae-ae7-enable
+  --initramfs` does only this step (for example after an "on" or "off"
+  with 0.15.3 or older). If a rebuild fails, the change in `/etc` is made
+  all the same, the command is printed and the exit status is 1: run it
+  before rebooting.
 - **Your choice is written down** (0.15.2): each `sudo ae-ae7-enable` and
   `--disable` also writes `/etc/creative-ae9/ae7`: `on`, `park` (off,
   parked) or `stock` (off, the kernel's driver), with the date. For a
